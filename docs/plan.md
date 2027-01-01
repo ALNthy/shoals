@@ -2,7 +2,7 @@
 
 > 状态：定稿（2027-01-01）。后续所有实现（人工或 AI）以本文件为准。
 > 规范有歧义时：先列问题，不要自行假设。
-> 变更记录：2027-01-01 初版（M0–M3 详细任务单；M4+ 先列验收标准）；2027-01-01 项目名定为 shoals（同步目录树根名）；2027-01-01 v0.5 验收：M0–M10 全部实现并通过验收（fmt/clippy/test/前端类型检查与构建/rqbit 互通 6 项）。
+> 变更记录：2027-01-01 初版（M0–M3 详细任务单；M4+ 先列验收标准）；2027-01-01 项目名定为 shoals（同步目录树根名）；2027-01-01 v0.5 验收：M0–M10 全部实现并通过验收（fmt/clippy/test/前端类型检查与构建/rqbit 互通 6 项）；2027-01-01 新增 §9 后续路线图（v0.6–v1.0，M11–M35，规划）。
 
 ## 0. 一页概览
 
@@ -49,6 +49,13 @@
 | v0.3 | M6–M7 | 本地 daemon + HTTP API + Web UI（多 torrent） |
 | v0.4 | M8–M9 | 入站/做种 + magnet |
 | v0.5 | M10 | DHT + UDP tracker + PEX |
+| v0.6 | M11–M17 | 生命周期闭环：暂停/恢复、serve 做种、文件选择/优先级/顺序下载、限速、队列、多 tracker tier、断点缓存 |
+| v0.7 | M18–M22 | 网络互通：IPv6 与通告地址、Fast 扩展、LSD/UPnP/NAT-PMP、web seed、SOCKS5 |
+| v0.8 | M23–M26 | 现代协议与性能：v2/hybrid、MSE、uTP、磁盘 I/O 与性能基准 |
+| v0.9 | M27–M31 | 持久化与体验：配置与会话恢复、Web UI 完善 + E2E、远程访问鉴权、fuzz/安全加固、CLI 完善 |
+| v1.0 | M32–M35 | 稳定与发布：API/输出稳定、发布工程、互操作矩阵与压测、文档 |
+
+> v0.6–v1.0 为规划（2027-01-01，范围与验收要点见 §9），开工前逐项细化任务单；M11 起编号沿用。
 
 | # | 里程碑 | 估算 | 任务单状态 |
 |---|---|---|---|
@@ -64,7 +71,7 @@
 | M9 | magnet（BEP 9/10） | 2–3 天 | 仅验收标准 |
 | M10 | DHT + UDP tracker + PEX | 4–6 天 | 仅验收标准 |
 
-> 实现状态（2027-01-01）：M0–M10 已全部实现并通过 v0.5 验收（`cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`、`web` 的 `vue-tsc --noEmit` + `npm run build`、ignored 的 rqbit 互通测试 6 项全部通过）；v0.5 之后的范围见 §8 Backlog。
+> 实现状态（2027-01-01）：M0–M10 已全部实现并通过 v0.5 验收（`cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`、`web` 的 `vue-tsc --noEmit` + `npm run build`、ignored 的 rqbit 互通测试 6 项全部通过）；v0.5 之后的规划见 §9 路线图（v0.6–v1.0）。
 
 估算假设：熟悉 Rust、每天 4–6 小时、含测试；仅作相对参考。
 
@@ -505,8 +512,133 @@ Have: 0-1
 
 ## 8. Backlog（v0.3 之后按需）
 
+> 以下为 v0.5 时记录的 backlog；除明确「不做」的项（多用户、前端组件库/状态管理库）外，均已在 §9 路线图排期（v0.6–v1.0），新想法继续追加于此。
+
 - pause/resume、限速、多 tracker 层级策略（BEP 12 tier 语义）、IPv6 开关、`--ipv4-only` 等选项。
 - v2/hybrid（BEP 52）、Fast 扩展（BEP 6）、MSE、uTP、web seed（BEP 19）。
 - 远程访问与鉴权、多用户、配置持久化、断点缓存优化。
 - 前端：状态管理、组件库、E2E（Playwright）、i18n。
 - 打包发布：Windows 单 exe + 内嵌 dist、Linux 发布包。
+
+## 9. 后续路线图（v0.6–v1.0 · 完整 BT 下载器）
+
+> 状态：规划（2027-01-01）。v0.5 之后的里程碑，编号自 M11 续。执行约定同 §4/§6：一次只交一个里程碑；开工前在 §9 对应条目基础上补详细任务单（列出歧义点、依赖与新依赖清单，新增依赖须写入任务单，§4 第 7 条）；先写测试再实现；完成后更新 §2 实现状态并逐条跑验收命令。§0 中「至少到 v0.5」的范围外项按本路线图分批纳入。
+
+### 9.1 「完整」的定义（v1.0 完成标准）
+
+- **协议**：v1 + hybrid/v2（BEP 52）；HTTP(S)/UDP tracker；DHT（IPv4 + IPv6）；PEX、LSD（BEP 14）；Fast 扩展（BEP 6）；ut_metadata、ut_pex；web seed（BEP 19）；MSE；uTP（BEP 29）。
+- **传输与控制**：多 tracker tier（BEP 12）、上下行限速、队列与并发上限、文件选择/优先级/顺序下载、CLI 与守护进程都能做种、UPnP/NAT-PMP 端口映射、SOCKS5 代理、IPv6 与 `--ipv4-only`。
+- **可靠性**：断点缓存（fastresume）、重启/崩溃恢复、fuzz 与威胁用例、资源上限有文档、24h soak 通过。
+- **体验**：CLI/API/Web 覆盖全部操作；配置与会话持久化；Web 可用性（文件选择、排序搜索、设置、深浅主题、i18n、E2E）；预编译发布产物。
+- **工程**：`/api/v1` 与 CLI 输出稳定；Linux + Windows CI 全绿（含前端）；互操作矩阵与性能基准有记录。
+
+### 9.2 里程碑明细
+
+每个里程碑开工前细化任务单；估算口径同 §2（熟悉 Rust、每天 4–6 小时、含测试，仅作相对参考）。
+
+#### v0.6 可靠与可控（M11–M17，约 17–26 天）
+
+- **M11 pause/resume**（2–3 天）
+  - 范围：引擎暂停/恢复——暂停即取消下载任务、断开全部 peer、announce `stopped`、保留已落盘数据；恢复重走启动流程并重校验。serve 的 `POST /torrents/{id}/pause|resume` 替换 501；DTO `state` 增加 `paused`；SSE 状态事件；Web 列表/详情暂停、恢复按钮。
+  - 验收：暂停后无 peer 流量且 `state=paused`，恢复后继续完成；对已完成/暂停中/不存在任务的重复调用语义明确并有测试；Web 按钮可用；重启 serve 不保留 paused（M27 持久化）。
+- **M12 守护进程做种**（3–5 天）
+  - 范围：`btd serve` 新增 BT 监听端口 `--listen-port`（默认 6881，`0` 随机；与 HTTP 的 `--port` 区分）；单端口共享监听，握手读出 `info_hash` 后路由到对应 torrent 的入站队列（engine 提供注入入站连接的接口，不再自己 bind）；完成任务保持做种；`state` 增加 `seeding`；上传字节/`up_bps` 进 DTO；Web 展示。
+  - 验收：rqbit 从 `btd serve` 完整下载且哈希一致（ignored 互通测试）；未知 info_hash 立即关闭；多 torrent 共享端口互不干扰；删除/暂停时释放路由。
+- **M13 文件选择、优先级与顺序下载**（4–6 天）
+  - 范围：按文件选择（下载/跳过）与优先级（高/正常/跳过）贯穿 metainfo/engine/picker/storage（跳过的文件不请求、不写盘；跨文件 piece 的边界规则在任务单定义）；`--sequential` 顺序下载；API 更新文件选择、Web 文件勾选；续传重校验只覆盖选中文件。
+  - 验收：只写选中文件且跨文件 piece 哈希通过；优先级影响 picker 顺序的单测；顺序下载按 piece index 推进；Web 勾选生效；rqbit 互通不回归。
+- **M14 限速**（2–3 天）
+  - 范围：令牌桶限速（全局 + 每 torrent × 上行/下行），出站 peer 下载与入站上传统一计费；CLI `--max-down`/`--max-up`、API 动态修改、Web 设置。
+  - 验收：本地吞吐在目标容差内（±15%）；做种上传同样受限；动态调整即时生效；不限速时无回归。
+- **M15 队列与并发上限**（2–3 天）
+  - 范围：Session 级最大同时下载/做种数（`--max-active-downloads`/`--max-active-seeds`），超出进入 `queued`；任务完成/暂停/删除后自动提升下一个；API/Web 可调；与 `paused` 交互明确定义。
+  - 验收：N+1 个任务时第 N+1 个 `queued`，释放后自动开始；并发上限单测；重启不保留（M27 持久化）。
+- **M16 多 tracker tier（BEP 12）**（2–3 天）
+  - 范围：`Metainfo` 保留 `announce-list` tier 结构；层内随机/轮换、层间顺序尝试、失败切换、每 tracker 独立退避与 interval；`--tracker` 追加 tracker。
+  - 验收：mock tracker 多 tier 测试（首层全失败切次层、层内轮换、退避恢复）；单 tracker 行为不回归。
+- **M17 断点缓存（fastresume）**（2–3 天）
+  - 范围：校验通过后原子写缓存（以 info_hash 为键：位图 + 每文件 size/mtime + piece 数）；启动时文件与缓存匹配则跳过全量 SHA-1 重校验；不匹配/损坏/版本变化回退重校验；与 M13 文件选择兼容；状态目录位置在 M27 统一。
+  - 验收：重启跳过重校验直接续传；改动/截断/替换文件能检测并重校验；缓存损坏不 panic。
+
+#### v0.7 网络互通（M18–M22，约 13–20 天）
+
+- **M18 IPv6 与通告地址**（3–4 天）
+  - 范围：双栈监听（策略在任务单定）、出站拨号 IPv6（`peers6`、DHT/手动地址）、`--ipv4-only`；`--announce-ip`/`--announce-port`；DHT 通告地址不再写死 `127.0.0.1`；DHT IPv6（BEP 32）在本里程碑或其后单独确认。
+  - 验收：IPv6 回环的下载/做种/mock tracker 测试；`--ipv4-only` 不拨 IPv6；rqbit 互通不回归；纯 IPv4 环境行为不变。
+- **M19 Fast 扩展（BEP 6）**（2–3 天）
+  - 范围：握手保留位、have all/have none、suggest/allow deny/reject；reject 后重新排队且避免死循环；兼容现有 bitfield/have 流。
+  - 验收：mock 对端协议单测；reject 不丢任务、无无限重试；rqbit 互通不回归。
+- **M20 LSD 与端口映射**（3–5 天）
+  - 范围：LSD（BEP 14）与 UPnP/NAT-PMP 端口映射（获取、续期、释放），均可开关；映射失败不影响下载。
+  - 验收：本机/回环 mock 测试（LSD 收发、NAT 报文与续期）；关闭开关零副作用。
+- **M21 web seed（BEP 19）**（3–5 天）
+  - 范围：解析 `url-list`；HTTP(S) Range 下载（并发上限、重试/降权）与 peer 下载共享 picker，遵守「SHA-1 通过才写盘/标记/广播」不变量；同一 piece 不重复下载。
+  - 验收：本地 HTTP mock 源单独与混合下载；源错误/慢速/截断时回退；rqbit 互通不回归。
+- **M22 SOCKS5 代理**（2–3 天）
+  - 范围：出站 TCP（peer、HTTP(S) tracker）经 SOCKS5；DHT UDP 是否经 SOCKS5 UDP ASSOCIATE 由任务单定；`--socks5`（含可选认证）。
+  - 验收：本地 mock SOCKS5 测试；未启用时路径不变；错误信息清晰。
+
+#### v0.8 现代协议与性能（M23–M26，约 17–27 天）
+
+- **M23 BEP 52 v2/hybrid**（5–8 天）
+  - 范围：v2 `.torrent`（`meta version 2`、file tree、merkle piece layers）与 hybrid 解析；v2 info_hash 与 magnet `btmh`；SHA-256 校验与存储偏移；hybrid 走 v1 层或双栈由任务单定；DHT v2（截断 info_hash）可选。
+  - 验收：fixturegen 扩展生成 v2/hybrid 夹具；v2 与 hybrid 下载完成；错误 merkle 被拒；magnet v2 下载；与支持 v2 的对端互通（如有）。
+- **M24 MSE 加密**（3–5 天）
+  - 范围：PE 握手与 RC4 流加密；出站策略（禁用/尽力/强制）、入站同时接受明文与加密；握手失败回退明文。
+  - 验收：mock 对端加密/明文双通；策略开关测试；明文互通不回归。
+- **M25 uTP（BEP 29）**（5–8 天）
+  - 范围：UDP 传输（状态机、重传/超时、LEDBAT 拥塞控制）与 TCP 并存；端口复用策略在任务单定。开工前先评估并给出裁剪方案（可后置到 v1.0 之后）。
+  - 验收：本地回环 uTP 下载；丢包/乱序 mock 测试；TCP 路径不回归。
+- **M26 性能与磁盘 I/O**（4–6 天）
+  - 范围：磁盘缓存/批处理读写、SHA-1 移出主循环并在 blocking 线程池、消息解析减拷贝；criterion 基准（dev 依赖写入任务单）；大种/高并发/长时压测。
+  - 验收：基准对比 v0.5 有记录；§3.3 内存上界不变；soak 无泄漏/无增长；无行为回归。
+
+#### v0.9 持久化、体验与安全（M27–M31，约 14–23 天）
+
+- **M27 配置与会话持久化**（3–5 天）
+  - 范围：daemon 状态目录（torrent 列表、文件选择、限速、暂停/排队状态、fastresume 缓存）；可选 TOML 配置文件（新增 `toml` 依赖；优先级 CLI > 配置文件 > 默认，无配置文件行为不变）；启动恢复任务列表与状态；原子写保证崩溃一致性。
+  - 验收：强杀后重启恢复列表/选择并跳过已校验 piece 的重校验；配置非法值报错清晰；无状态目录时行为与 v0.5 等价。
+- **M28 Web UI 完善**（4–6 天）
+  - 范围：文件选择与优先级、排序/搜索、暂停/恢复/限速/设置页、详情 peer/tracker 列表、深色主题、i18n（至少中/英）、可访问性；Playwright E2E（npm dev 依赖，CI 增加 e2e job 或本地跑）。
+  - 验收：`vue-tsc --noEmit`、build、E2E 全绿；保持不引 UI 组件库/状态库；1 Hz 更新与断线重连不回归。
+- **M29 远程访问与鉴权**（2–4 天）
+  - 范围：显式 `--bind` 才允许非 loopback（默认仍 `127.0.0.1`）；API token 鉴权（含 SSE 与静态资源）；Origin/CSRF 与请求限流；安全文档（推荐反向代理 TLS）。
+  - 验收：默认行为不变；开启鉴权后无 token 返回 401（含 SSE）；鉴权与 Origin 测试；文档安全须知。
+- **M30 安全加固与 fuzz**（3–5 天）
+  - 范围：cargo-fuzz 目标（bencode/metainfo/magnet/message/dht/pex/ut_metadata）；威胁用例（路径穿越/symlink/磁盘耗尽/超大分配/慢速攻击/连接泛洪/重复块与恶意 bitfield）；`cargo audit` 进 CI；资源上限审计文档。
+  - 验收：fuzz 目标可跑（CI 定时或 smoke）；威胁用例全绿且不 panic；audit 无未处理告警。
+- **M31 CLI 完善与诊断**（2–3 天）
+  - 范围：`--json` 覆盖全部子命令；`btd doctor`（环境/端口/网络诊断）；进度输出统一；汇总 `download` 新参数（限速、选择、顺序、ipv4-only、socks5）。
+  - 验收：CLI 快照测试更新；退出码约定（§4 第 9 条）保持；`--json` 时 stdout 仅 JSON。
+
+#### v1.0 稳定与发布（M32–M35，约 8–13 天）
+
+- **M32 API 与输出稳定**（1–2 天）
+  - 范围：`/api/v1` 定稿（DTO/SSE schema、错误码表、版本化与弃用策略）；CLI 人类可读输出与 JSON 稳定承诺。
+  - 验收：契约测试（schema 快照）；文档与实现一致。
+- **M33 发布工程**（2–3 天）
+  - 范围：GitHub Releases 预编译产物（Linux/Windows，Windows 单 exe 内嵌 `web/dist`）+ SHA256 校验；tag 触发 CI 构建；CHANGELOG 与 SemVer；安装说明；Docker 镜像可选。
+  - 验收：打 tag 产出可下载可运行；按文档从干净环境可安装运行。
+- **M34 互操作矩阵与压测**（3–5 天）
+  - 范围：rqbit/Transmission/qBittorrent/Deluge 互操作测试（可离线部分自动化，其余手动清单）；公网 tracker/magnet/DHT 手动验收清单（不进 CI）；24h soak 与性能基准记录进 docs。
+  - 验收：矩阵记录（通过项/已知限制）；离线互操作测试全绿。
+- **M35 文档**（2–3 天）
+  - 范围：README 重写、用户手册（CLI/API/Web）、协议支持矩阵（BEP 列表与已知限制）、架构与贡献指南、第三方依赖与许可证声明。
+  - 验收：覆盖全部公开接口与参数且与实现一致。
+
+### 9.3 优先级与裁剪
+
+- **P0 v0.6**：日常可用闭环；完成后即为「功能完整的客户端」。
+- **P1 v0.7**：公网/局域网互通与现代种源。
+- **P2 v0.8**：现代协议与性能；M24（MSE）、M25（uTP）风险最高，评估后可裁剪或后置。
+- **P3 v0.9–v1.0**：产品化、持久化与发布。
+- 任何里程碑开工前若工作量超估算，先拆分/调整再动手；不得违反 §3.4 不变量。
+
+### 9.4 原决策的变更与保留
+
+- §0「至少到 v0.5 不做」的 pause/resume、限速、UPnP/NAT-PMP、v2/hybrid、MSE、uTP、web seed、远程访问：在 v0.6–v0.9 依次纳入。
+- §1「配置：CLI 参数为主；无配置文件」→ M27 引入可选配置文件，CLI 优先级最高，无配置文件时行为不变。
+- §1「API 只监听 127.0.0.1」→ M29 提供显式 `--bind` 与鉴权，默认仍只绑 loopback。
+- 仍不做：桌面端（Tauri/Electron）、移动端、多用户/账号体系、插件系统、前端 UI 组件库与状态管理库。
+
+总估算约 70–110 天（口径同 §2，仅作相对参考）。
