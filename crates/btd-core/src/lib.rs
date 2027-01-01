@@ -14,3 +14,12 @@ pub mod storage;
 pub mod tracker;
 
 pub use error::{Error, Result};
+
+/// `.torrent` 输入的最大字节数（10 MiB，见 `docs/plan.md` §3.3）。
+pub const MAX_TORRENT_SIZE: usize = 10 * 1024 * 1024;
+
+/// bencode 嵌套深度上限（顶层容器算第 1 层，见 `docs/plan.md` §3.3）。
+pub const MAX_BENCODE_DEPTH: usize = 64;
+
+/// piece 长度上限（256 MiB，见 `docs/plan.md` §3.3）。
+pub const MAX_PIECE_LENGTH: u64 = 256 * 1024 * 1024;
