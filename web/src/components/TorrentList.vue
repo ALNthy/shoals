@@ -11,6 +11,8 @@ defineProps<{
 const emit = defineEmits<{
   (e: 'request-add'): void
   (e: 'delete', id: number, deleteFiles: boolean): void
+  (e: 'pause', id: number): void
+  (e: 'resume', id: number): void
 }>()
 
 /** 正在确认删除的 torrent id（null 表示没有确认框）。 */
@@ -85,7 +87,25 @@ function confirmDelete(id: number): void {
             <button class="btn danger" @click="confirmDelete(t.id)">确认删除</button>
             <button class="btn ghost" @click="cancelDelete">取消</button>
           </template>
-          <button v-else class="btn ghost danger-text" @click="askDelete(t.id)">删除</button>
+          <template v-else>
+            <button
+              v-if="t.state === 'paused'"
+              class="btn ghost"
+              @click="emit('resume', t.id)"
+            >
+              恢复
+            </button>
+            <button
+              v-else-if="
+                t.state === 'queued' || t.state === 'verifying' || t.state === 'downloading'
+              "
+              class="btn ghost"
+              @click="emit('pause', t.id)"
+            >
+              暂停
+            </button>
+            <button class="btn ghost danger-text" @click="askDelete(t.id)">删除</button>
+          </template>
         </div>
       </li>
     </ul>

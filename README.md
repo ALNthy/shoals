@@ -59,8 +59,9 @@ cargo run -p btd -- serve --port 3030 --out <dir>
   - `GET /session`：版本与默认下载目录；
   - `GET /torrents`：摘要列表；`POST /torrents`：multipart 上传 `.torrent`（字段 `file`，≤ 10 MiB）；
   - `GET /torrents/{id}`：详情（摘要 + 文件列表）；`DELETE /torrents/{id}?delete_files=false`：移除；
-  - `GET /events`：SSE（1 Hz `snapshot` + 即时 `added`/`completed`/`error`/`removed`）。
-- pause/resume 尚未实现（`POST /torrents/{id}/pause|resume` 返回 501）；错误统一为 `{code, message}` JSON；校验 `Host`/`Origin` 只允许本机；Ctrl-C 优雅退出并取消所有任务。
+  - `POST /torrents/{id}/pause`：暂停（M11：取消任务、断开 peer、尽力 announce `stopped`、保留已落盘数据；对已暂停幂等）；`POST /torrents/{id}/resume`：恢复（重新启动并重校验已有数据；仅 `paused` 允许）；成功均返回 200 + 详情 DTO，不存在 404，状态不合法 409 `invalid_state`；重启 serve 不保留 `paused`；
+  - `GET /events`：SSE（1 Hz `snapshot` + 即时 `added`/`completed`/`error`/`removed`/`paused`/`resumed`），`state` 增加 `paused`。
+- 错误统一为 `{code, message}` JSON；校验 `Host`/`Origin` 只允许本机；Ctrl-C 优雅退出并取消所有任务。
 - 说明：M8 的入站/做种目前由 `btd download --port ... --seed` 提供；`btd serve` 暂不做种（多个 torrent 共享监听端口需按 info_hash 路由，尚未实现）。
 
 ## Web 前端（web）
@@ -75,7 +76,7 @@ npm run dev   # Vite 把 /api（含 SSE）代理到 127.0.0.1:3030
 ```
 
 - 构建与校验：`cd web && npm ci && npx vue-tsc --noEmit && npm run build`（产物在 `web/dist`，已 gitignore）；生产环境由 `btd serve` 托管 `web/dist`（SPA 回退 `index.html`；`/assets/` 下 hash 资源长缓存，HTML `no-cache`）。
-- 功能：列表页（进度条、速度、状态、错误；添加按钮与拖拽上传 `.torrent`；带确认的删除，可选同时删除文件）；详情页（进度、速率、peer 数、文件列表）；1 Hz SSE 快照实时更新；断线时提示并以指数退避自动重连（期间回退轮询）。
+- 功能：列表页（进度条、速度、状态、错误；添加按钮与拖拽上传 `.torrent`；暂停/恢复按钮；带确认的删除，可选同时删除文件）；详情页（进度、速率、peer 数、文件列表；暂停/恢复按钮）；1 Hz SSE 快照实时更新；断线时提示并以指数退避自动重连（期间回退轮询）。
 
 ## 生成测试夹具（fixturegen）
 

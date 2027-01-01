@@ -5,6 +5,8 @@ import {
   ApiError,
   deleteTorrent,
   listTorrents,
+  pauseTorrent,
+  resumeTorrent,
   subscribeEvents,
   type ConnectionState,
   type TorrentSummary,
@@ -158,6 +160,26 @@ async function handleDelete(id: number, deleteFiles: boolean): Promise<void> {
   }
 }
 
+/** 暂停 torrent。 */
+async function handlePause(id: number): Promise<void> {
+  errorBanner.value = null
+  try {
+    upsert(await pauseTorrent(id))
+  } catch (err) {
+    errorBanner.value = err instanceof ApiError ? err.message : '暂停失败'
+  }
+}
+
+/** 恢复已暂停的 torrent。 */
+async function handleResume(id: number): Promise<void> {
+  errorBanner.value = null
+  try {
+    upsert(await resumeTorrent(id))
+  } catch (err) {
+    errorBanner.value = err instanceof ApiError ? err.message : '恢复失败'
+  }
+}
+
 onMounted(() => {
   window.addEventListener('hashchange', onHashChange)
   unsubscribe = subscribeEvents({
@@ -169,6 +191,8 @@ onMounted(() => {
       torrents.delete(id)
       if (routeId.value === id) window.location.hash = '#/'
     },
+    onPaused: upsert,
+    onResumed: upsert,
     onConnection: handleConnection,
   })
   void refreshList().finally(() => {
@@ -215,13 +239,21 @@ onBeforeUnmount(() => {
     </div>
 
     <main class="content">
-      <TorrentDetail v-if="routeId !== null" :torrent-id="routeId" :summary="selected" />
+      <TorrentDetail
+        v-if="routeId !== null"
+        :torrent-id="routeId"
+        :summary="selected"
+        @pause="handlePause"
+        @resume="handleResume"
+      />
       <TorrentList
         v-else
         :torrents="sortedTorrents"
         :loading="loading"
         @request-add="chooseFile"
         @delete="handleDelete"
+        @pause="handlePause"
+        @resume="handleResume"
       />
     </main>
 

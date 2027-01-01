@@ -8,6 +8,11 @@ const props = defineProps<{
   summary: TorrentSummary | null
 }>()
 
+const emit = defineEmits<{
+  (e: 'pause', id: number): void
+  (e: 'resume', id: number): void
+}>()
+
 /** 详情接口返回的文件列表等静态信息（进入页面时拉取一次）。 */
 const detail = ref<TorrentDetail | null>(null)
 const loading = ref(true)
@@ -42,6 +47,14 @@ watch(
   },
   { immediate: true },
 )
+
+function onPauseClick(): void {
+  if (live.value) emit('pause', live.value.id)
+}
+
+function onResumeClick(): void {
+  if (live.value) emit('resume', live.value.id)
+}
 </script>
 
 <template>
@@ -58,6 +71,21 @@ watch(
         <span class="badge" :class="`state-${live.state}`">{{ stateLabel(live.state) }}</span>
       </h2>
       <p class="hash" :title="live.info_hash">{{ live.info_hash }}</p>
+
+      <div
+        v-if="
+          live.state === 'paused' ||
+          live.state === 'queued' ||
+          live.state === 'verifying' ||
+          live.state === 'downloading'
+        "
+        class="detail-actions"
+      >
+        <button v-if="live.state === 'paused'" class="btn ghost" @click="onResumeClick">
+          恢复
+        </button>
+        <button v-else class="btn ghost" @click="onPauseClick">暂停</button>
+      </div>
 
       <div
         class="progress big"

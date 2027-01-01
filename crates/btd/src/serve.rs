@@ -6,11 +6,14 @@
 //!   - `GET  /session`：版本与默认下载目录；
 //!   - `GET  /torrents`：摘要列表；`POST /torrents`：multipart 上传 `.torrent`（≤ 10 MiB）；
 //!   - `GET  /torrents/{id}`：详情（摘要 + 文件列表）；`DELETE /torrents/{id}?delete_files=false`：移除；
-//!   - `GET  /events`：SSE（1 Hz `snapshot` + 即时 `added`/`completed`/`error`/`removed`）。
-//!   - pause/resume 尚未实现：`POST /torrents/{id}/pause|resume` 返回 501。
+//!   - `POST /torrents/{id}/pause|resume`：暂停/恢复（M11）——暂停取消任务（断开 peer、尽力
+//!     announce `stopped`）并保留已落盘数据；恢复重新启动引擎并重校验；成功后返回详情 DTO；
+//!   - `GET  /events`：SSE（1 Hz `snapshot` + 即时 `added`/`completed`/`error`/`removed`/`paused`/`resumed`）。
 //! - 并发模型：`Session` 是一个 actor 任务，独占 `BTreeMap<u64, Entry>`（每个 entry 持有
-//!   `Arc<TorrentHandle>` 与运行 `TorrentEngine` 的后台任务）；API 处理器经 mpsc 向它发命令；
-//!   状态变化与 1 Hz 快照经 `broadcast` 广播给 SSE 订阅者；速度由 Session 按已校验字节增量计算。
+//!   `Arc<TorrentHandle>`、元数据、当前取消令牌与运行 `TorrentEngine` 的后台任务）；API 处理器
+//!   经 mpsc 向它发命令；状态变化与 1 Hz 快照经 `broadcast` 广播给 SSE 订阅者；速度由 Session
+//!   按已校验字节增量计算。暂停后旧任务只可能退出、不再改写状态（`paused` 为受保护状态）；
+//!   恢复用保存的元数据新建取消令牌与任务。
 //! - 安全：只绑 loopback；校验 `Host`/`Origin` 白名单（防 DNS rebinding）；上传大小上限；
 //!   错误统一 `{code, message}` JSON（见 [`ApiError`]）。
 
@@ -19,7 +22,7 @@ use std::convert::Infallible;
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
@@ -142,6 +145,7 @@ enum TorrentState {
     Downloading = 2,
     Done = 3,
     Error = 4,
+    Paused = 5,
 }
 
 impl TorrentState {
@@ -153,6 +157,7 @@ impl TorrentState {
             TorrentState::Downloading => "downloading",
             TorrentState::Done => "done",
             TorrentState::Error => "error",
+            TorrentState::Paused => "paused",
         }
     }
 
@@ -163,6 +168,7 @@ impl TorrentState {
             2 => TorrentState::Downloading,
             3 => TorrentState::Done,
             4 => TorrentState::Error,
+            5 => TorrentState::Paused,
             _ => TorrentState::Queued,
         }
     }
@@ -218,10 +224,10 @@ struct TorrentHandle {
     out_dir: PathBuf,
     state: AtomicU8,
     error: Mutex<Option<String>>,
-    progress: OnceLock<Arc<Progress>>,
+    /// 当前运行引擎的进度计数；暂停时保留上一次的值，恢复重建引擎后替换。
+    progress: Mutex<Option<Arc<Progress>>>,
     down_bps: AtomicU64,
     up_bps: AtomicU64,
-    cancel: CancellationToken,
 }
 
 impl TorrentHandle {
@@ -236,10 +242,9 @@ impl TorrentHandle {
             out_dir,
             state: AtomicU8::new(TorrentState::Queued as u8),
             error: Mutex::new(None),
-            progress: OnceLock::new(),
+            progress: Mutex::new(None),
             down_bps: AtomicU64::new(0),
             up_bps: AtomicU64::new(0),
-            cancel: CancellationToken::new(),
         }
     }
 
@@ -247,18 +252,67 @@ impl TorrentHandle {
         self.state.store(state as u8, Ordering::Relaxed);
     }
 
+    /// 仅当当前状态不是 `paused` 时切换到 `state`；返回是否切换成功。
+    ///
+    /// 暂停由 Session actor 写入 `paused` 并取消任务；旧任务退出时仍可能走到完成/失败分支。
+    /// `paused` 是受保护状态：旧任务不得覆盖它，恢复时会用新任务重新得出结果。
+    fn set_state_unless_paused(&self, state: TorrentState) -> bool {
+        let mut current = self.state.load(Ordering::Relaxed);
+        loop {
+            if current == TorrentState::Paused as u8 {
+                return false;
+            }
+            match self.state.compare_exchange_weak(
+                current,
+                state as u8,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => current = actual,
+            }
+        }
+    }
+
     fn state(&self) -> TorrentState {
         TorrentState::from_u8(self.state.load(Ordering::Relaxed))
     }
 
-    /// 记录失败原因并切换到 `error` 状态。
-    fn fail(&self, message: String) {
-        let mut guard = self
-            .error
+    /// 记录当前运行引擎的进度计数。
+    fn set_progress(&self, progress: Arc<Progress>) {
+        *self
+            .progress
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        *guard = Some(message);
-        self.set_state(TorrentState::Error);
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(progress);
+    }
+
+    /// 读取当前（或暂停前最后一次）引擎的进度计数。
+    fn current_progress(&self) -> Option<Arc<Progress>> {
+        self.progress
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// 记录失败原因并切换到 `error` 状态；暂停中不覆盖状态并返回 false。
+    fn fail(&self, message: String) -> bool {
+        {
+            let mut guard = self
+                .error
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *guard = Some(message);
+        }
+        if self.set_state_unless_paused(TorrentState::Error) {
+            true
+        } else {
+            // 暂停与失败竞态：丢弃失败信息，恢复后重试。
+            *self
+                .error
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+            false
+        }
     }
 
     fn error_text(&self) -> Option<String> {
@@ -269,14 +323,12 @@ impl TorrentHandle {
     }
 
     fn downloaded_bytes(&self) -> u64 {
-        self.progress
-            .get()
+        self.current_progress()
             .map_or(0, |progress| progress.downloaded_bytes())
     }
 
     fn uploaded_bytes(&self) -> u64 {
-        self.progress
-            .get()
+        self.current_progress()
             .map_or(0, |progress| progress.uploaded_bytes())
     }
 
@@ -288,8 +340,13 @@ impl TorrentHandle {
         } else {
             (downloaded_bytes as f64 / total_bytes as f64).clamp(0.0, 1.0)
         };
-        let peers = self.progress.get().map_or(0, |p| p.peers_connected());
         let state = self.state();
+        // 暂停时旧引擎任务已被取消，peer 计数不会再递减；对外统一显示 0。
+        let peers = if state == TorrentState::Paused {
+            0
+        } else {
+            self.current_progress().map_or(0, |p| p.peers_connected())
+        };
         TorrentSummary {
             id: self.id,
             name: self.name.clone(),
@@ -353,6 +410,17 @@ enum RemoveError {
     Closed,
 }
 
+/// 暂停/恢复命令的错误。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ControlError {
+    /// 指定 id 不存在。
+    NotFound,
+    /// 当前状态不允许该操作。
+    InvalidState(TorrentState),
+    /// Session 已关闭。
+    Closed,
+}
+
 /// Session actor 的命令（API 处理器经 mpsc 发送）。
 enum SessionCommand {
     Add {
@@ -363,6 +431,14 @@ enum SessionCommand {
         id: u64,
         delete_files: bool,
         reply: oneshot::Sender<Result<(), RemoveError>>,
+    },
+    Pause {
+        id: u64,
+        reply: oneshot::Sender<Result<TorrentDetail, ControlError>>,
+    },
+    Resume {
+        id: u64,
+        reply: oneshot::Sender<Result<TorrentDetail, ControlError>>,
     },
     List {
         reply: oneshot::Sender<Vec<TorrentSummary>>,
@@ -387,7 +463,14 @@ struct Session {
 /// Session actor 中的一个条目。
 struct Entry {
     handle: Arc<TorrentHandle>,
-    join: JoinHandle<()>,
+    /// 解析后的元数据（恢复时重新启动引擎用）。
+    metainfo: Arc<Metainfo>,
+    /// 引擎配置（peer_id 在一次添加期间保持不变）。
+    config: EngineConfig,
+    /// 当前后台任务的取消令牌（恢复时换成新的）。
+    cancel: CancellationToken,
+    /// 当前后台任务句柄；暂停并等待结束后为 None。
+    join: Option<JoinHandle<()>>,
     /// 上次计算速度时的已校验字节数。
     last_bytes: u64,
     /// 上次计算速度时的已上传字节数。
@@ -454,6 +537,34 @@ impl Session {
             return Err(RemoveError::Closed);
         }
         rx.await.unwrap_or(Err(RemoveError::Closed))
+    }
+
+    /// 暂停 torrent：取消并等待当前任务结束后返回详情（对已暂停的幂等）。
+    async fn pause(&self, id: u64) -> Result<TorrentDetail, ControlError> {
+        let (reply, rx) = oneshot::channel();
+        if self
+            .cmd_tx
+            .send(SessionCommand::Pause { id, reply })
+            .await
+            .is_err()
+        {
+            return Err(ControlError::Closed);
+        }
+        rx.await.unwrap_or(Err(ControlError::Closed))
+    }
+
+    /// 恢复已暂停的 torrent：重新启动任务（会重校验已有数据）并返回详情。
+    async fn resume(&self, id: u64) -> Result<TorrentDetail, ControlError> {
+        let (reply, rx) = oneshot::channel();
+        if self
+            .cmd_tx
+            .send(SessionCommand::Resume { id, reply })
+            .await
+            .is_err()
+        {
+            return Err(ControlError::Closed);
+        }
+        rx.await.unwrap_or(Err(ControlError::Closed))
     }
 
     /// 全部 torrent 摘要（按 id 升序）。
@@ -530,23 +641,23 @@ async fn session_actor(
                             info_hash.clone(),
                             default_out_dir.as_ref().clone(),
                         ));
+                        let metainfo = Arc::new(metainfo);
                         // 每个 torrent 使用一次性随机 peer_id；候选来自 metainfo 的 trackers。
                         let config = EngineConfig {
                             peer_id: btd_core::tracker::generate_peer_id(),
                             ..EngineConfig::default()
                         };
-                        let join = tokio::spawn(run_torrent(
-                            Arc::clone(&handle),
-                            metainfo,
-                            config,
-                            events.clone(),
-                        ));
+                        let cancel = CancellationToken::new();
+                        let join = spawn_torrent(&handle, &metainfo, &config, &cancel, &events);
                         let summary = handle.summary();
                         entries.insert(
                             id,
                             Entry {
                                 handle,
-                                join,
+                                metainfo,
+                                config,
+                                cancel,
+                                join: Some(join),
                                 last_bytes: 0,
                                 last_uploaded: 0,
                                 last_instant: Instant::now(),
@@ -557,18 +668,85 @@ async fn session_actor(
                         let _ = reply.send(Ok(summary));
                     }
                     SessionCommand::Remove { id, delete_files, reply } => {
-                        let Some(entry) = entries.remove(&id) else {
+                        let Some(mut entry) = entries.remove(&id) else {
                             let _ = reply.send(Err(RemoveError::NotFound));
                             continue;
                         };
-                        entry.handle.cancel.cancel();
-                        let _ = tokio::time::timeout(TASK_STOP_TIMEOUT, entry.join).await;
+                        entry.cancel.cancel();
+                        if let Some(join) = entry.join.take() {
+                            let _ = tokio::time::timeout(TASK_STOP_TIMEOUT, join).await;
+                        }
                         if delete_files {
                             delete_torrent_files(&entry.handle).await;
                         }
                         tracing::info!(id, info_hash = %entry.handle.info_hash, "torrent 已移除");
                         let _ = events.send(SessionEvent::json("removed", &serde_json::json!({ "id": id })));
                         let _ = reply.send(Ok(()));
+                    }
+                    SessionCommand::Pause { id, reply } => {
+                        let Some(entry) = entries.get_mut(&id) else {
+                            let _ = reply.send(Err(ControlError::NotFound));
+                            continue;
+                        };
+                        let state = entry.handle.state();
+                        match state {
+                            TorrentState::Paused => {
+                                // 幂等：已在暂停状态，不重复发事件。
+                                let _ = reply.send(Ok(entry.handle.detail()));
+                            }
+                            TorrentState::Done | TorrentState::Error => {
+                                let _ = reply.send(Err(ControlError::InvalidState(state)));
+                            }
+                            TorrentState::Queued
+                            | TorrentState::Verifying
+                            | TorrentState::Downloading => {
+                                // 先写入受保护的 paused 状态再取消任务，旧任务随后退出时不会覆盖。
+                                entry.handle.set_state(TorrentState::Paused);
+                                entry.cancel.cancel();
+                                if let Some(join) = entry.join.take() {
+                                    let _ = tokio::time::timeout(TASK_STOP_TIMEOUT, join).await;
+                                }
+                                entry.handle.down_bps.store(0, Ordering::Relaxed);
+                                entry.handle.up_bps.store(0, Ordering::Relaxed);
+                                entry.last_bytes = entry.handle.downloaded_bytes();
+                                entry.last_uploaded = entry.handle.uploaded_bytes();
+                                entry.last_instant = Instant::now();
+                                tracing::info!(id, info_hash = %entry.handle.info_hash, "torrent 已暂停");
+                                let summary = entry.handle.summary();
+                                let _ = events.send(SessionEvent::json("paused", &summary));
+                                let _ = reply.send(Ok(entry.handle.detail()));
+                            }
+                        }
+                    }
+                    SessionCommand::Resume { id, reply } => {
+                        let Some(entry) = entries.get_mut(&id) else {
+                            let _ = reply.send(Err(ControlError::NotFound));
+                            continue;
+                        };
+                        let state = entry.handle.state();
+                        if state != TorrentState::Paused {
+                            let _ = reply.send(Err(ControlError::InvalidState(state)));
+                            continue;
+                        }
+                        // 换新的取消令牌并重新启动任务（重校验已有数据）。
+                        entry.cancel = CancellationToken::new();
+                        entry.handle.set_state(TorrentState::Verifying);
+                        entry.join = Some(spawn_torrent(
+                            &entry.handle,
+                            &entry.metainfo,
+                            &entry.config,
+                            &entry.cancel,
+                            &events,
+                        ));
+                        entry.handle.down_bps.store(0, Ordering::Relaxed);
+                        entry.handle.up_bps.store(0, Ordering::Relaxed);
+                        entry.last_bytes = entry.handle.downloaded_bytes();
+                        entry.last_uploaded = entry.handle.uploaded_bytes();
+                        entry.last_instant = Instant::now();
+                        tracing::info!(id, info_hash = %entry.handle.info_hash, "torrent 已恢复");
+                        let summary = entry.handle.summary();
+                        let _ = events.send(SessionEvent::json("resumed", &summary));
+                        let _ = reply.send(Ok(entry.handle.detail()));
                     }
                     SessionCommand::List { reply } => {
                         let list: Vec<TorrentSummary> =
@@ -581,11 +759,13 @@ async fn session_actor(
                     }
                     SessionCommand::Shutdown { reply } => {
                         for entry in entries.values() {
-                            entry.handle.cancel.cancel();
+                            entry.cancel.cancel();
                         }
                         let drained = std::mem::take(&mut entries);
-                        for (_, entry) in drained {
-                            let _ = tokio::time::timeout(TASK_STOP_TIMEOUT, entry.join).await;
+                        for (_, mut entry) in drained {
+                            if let Some(join) = entry.join.take() {
+                                let _ = tokio::time::timeout(TASK_STOP_TIMEOUT, join).await;
+                            }
                         }
                         let _ = reply.send(());
                         break;
@@ -621,14 +801,40 @@ async fn session_actor(
     }
 }
 
+/// 为条目启动一次 `run_torrent` 后台任务（添加与恢复共用）。
+fn spawn_torrent(
+    handle: &Arc<TorrentHandle>,
+    metainfo: &Arc<Metainfo>,
+    config: &EngineConfig,
+    cancel: &CancellationToken,
+    events: &broadcast::Sender<SessionEvent>,
+) -> JoinHandle<()> {
+    tokio::spawn(run_torrent(
+        Arc::clone(handle),
+        (**metainfo).clone(),
+        config.clone(),
+        cancel.clone(),
+        events.clone(),
+    ))
+}
+
 /// 后台任务：对一个已添加的 torrent 运行 `TorrentEngine`，并广播完成/失败事件。
+///
+/// 任务可能在任意 await 点被暂停/移除/关闭取消：取消后不再改写状态或广播事件；对状态的写入
+/// 统一走 [`TorrentHandle::set_state_unless_paused`]，保证暂停期间旧任务不会覆盖 `paused`。
 async fn run_torrent(
     handle: Arc<TorrentHandle>,
     metainfo: Metainfo,
     config: EngineConfig,
+    cancel: CancellationToken,
     events: broadcast::Sender<SessionEvent>,
 ) {
-    handle.set_state(TorrentState::Verifying);
+    if cancel.is_cancelled() {
+        return;
+    }
+    if !handle.set_state_unless_paused(TorrentState::Verifying) {
+        return;
+    }
     let engine = match TorrentEngine::new(metainfo, &handle.out_dir, config).await {
         Ok(engine) => engine,
         Err(err) => {
@@ -636,35 +842,45 @@ async fn run_torrent(
             return;
         }
     };
-    let _ = handle.progress.set(engine.progress());
-    handle.set_state(TorrentState::Downloading);
-    match engine.run(handle.cancel.clone()).await {
+    // 重校验期间被暂停：放弃本次结果，保留暂停前的进度显示。
+    if cancel.is_cancelled() {
+        return;
+    }
+    handle.set_progress(engine.progress());
+    // 若此刻已被暂停，状态保持 paused；run() 会立刻观察到取消并返回 Cancelled。
+    let _ = handle.set_state_unless_paused(TorrentState::Downloading);
+    match engine.run(cancel).await {
         Ok(stats) => {
-            handle.set_state(TorrentState::Done);
-            tracing::info!(
-                id = handle.id,
-                info_hash = %handle.info_hash,
-                pieces = stats.pieces,
-                downloaded = stats.downloaded_pieces,
-                resumed = stats.resumed_pieces,
-                "torrent 下载完成"
-            );
-            let summary = handle.summary();
-            let _ = events.send(SessionEvent::json("completed", &summary));
+            // 若完成与暂停竞态（暂停先写入状态），不覆盖 paused，也不广播 completed；
+            // 恢复后会重新运行并得出完成结果。
+            if handle.set_state_unless_paused(TorrentState::Done) {
+                tracing::info!(
+                    id = handle.id,
+                    info_hash = %handle.info_hash,
+                    pieces = stats.pieces,
+                    downloaded = stats.downloaded_pieces,
+                    resumed = stats.resumed_pieces,
+                    "torrent 下载完成"
+                );
+                let summary = handle.summary();
+                let _ = events.send(SessionEvent::json("completed", &summary));
+            }
         }
-        // 主动取消（移除/关闭）不是错误，也不广播 error 事件。
+        // 主动取消（暂停/移除/关闭）不是错误，也不广播 error 事件。
         Err(EngineError::Cancelled) => {}
         Err(err) => fail_and_notify(&handle, &events, err.to_string()),
     }
 }
 
-/// 记录失败状态并广播 `error` 事件。
+/// 记录失败状态并广播 `error` 事件；暂停中不覆盖状态也不广播。
 fn fail_and_notify(
     handle: &TorrentHandle,
     events: &broadcast::Sender<SessionEvent>,
     message: String,
 ) {
-    handle.fail(message);
+    if !handle.fail(message) {
+        return;
+    }
     let summary = handle.summary();
     tracing::warn!(id = handle.id, info_hash = %handle.info_hash, error = ?summary.error, "torrent 失败");
     let _ = events.send(SessionEvent::json("error", &summary));
@@ -751,12 +967,8 @@ impl ApiError {
         Self::new(StatusCode::FORBIDDEN, "forbidden", "Host/Origin 不被允许")
     }
 
-    fn not_implemented() -> Self {
-        Self::new(
-            StatusCode::NOT_IMPLEMENTED,
-            "not_implemented",
-            "pause/resume 尚未实现",
-        )
+    fn invalid_state(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::CONFLICT, "invalid_state", message)
     }
 
     fn internal(message: impl Into<String>) -> Self {
@@ -873,14 +1085,44 @@ async fn delete_torrent(
     }
 }
 
-/// `POST /api/v1/torrents/{id}/pause`：尚未实现（501）。
-async fn pause_not_implemented() -> ApiError {
-    ApiError::not_implemented()
+/// `POST /api/v1/torrents/{id}/pause`：暂停 torrent（取消任务、断开 peer、保留文件）。
+async fn pause_torrent(
+    State(state): State<AppState>,
+    id: Result<AxumPath<u64>, PathRejection>,
+) -> Result<Json<TorrentDetail>, ApiError> {
+    let AxumPath(id) = id.map_err(|_| ApiError::bad_request("torrent id 必须是正整数"))?;
+    state
+        .session
+        .pause(id)
+        .await
+        .map(Json)
+        .map_err(|err| control_error(id, "暂停", err))
 }
 
-/// `POST /api/v1/torrents/{id}/resume`：尚未实现（501）。
-async fn resume_not_implemented() -> ApiError {
-    ApiError::not_implemented()
+/// `POST /api/v1/torrents/{id}/resume`：恢复已暂停的 torrent（重新启动并重校验）。
+async fn resume_torrent(
+    State(state): State<AppState>,
+    id: Result<AxumPath<u64>, PathRejection>,
+) -> Result<Json<TorrentDetail>, ApiError> {
+    let AxumPath(id) = id.map_err(|_| ApiError::bad_request("torrent id 必须是正整数"))?;
+    state
+        .session
+        .resume(id)
+        .await
+        .map(Json)
+        .map_err(|err| control_error(id, "恢复", err))
+}
+
+/// 把暂停/恢复命令的错误映射为统一 JSON 错误。
+fn control_error(id: u64, action: &str, err: ControlError) -> ApiError {
+    match err {
+        ControlError::NotFound => ApiError::not_found(format!("torrent {id} 不存在")),
+        ControlError::InvalidState(state) => ApiError::invalid_state(format!(
+            "torrent {id} 当前状态为 {}，无法{action}",
+            state.as_str()
+        )),
+        ControlError::Closed => ApiError::internal("会话已关闭"),
+    }
 }
 
 /// 未匹配的 API 路径：统一 JSON 404。
@@ -888,7 +1130,7 @@ async fn api_not_found() -> ApiError {
     ApiError::not_found("未知的 API 路径")
 }
 
-/// `GET /api/v1/events`：SSE 事件流（`snapshot` 1 Hz + 即时 `added`/`completed`/`error`/`removed`）。
+/// `GET /api/v1/events`：SSE 事件流（`snapshot` 1 Hz + 即时 `added`/`completed`/`error`/`removed`/`paused`/`resumed`）。
 async fn events_handler(
     State(state): State<AppState>,
 ) -> Sse<impl tokio_stream::Stream<Item = Result<Event, Infallible>>> {
@@ -1001,8 +1243,8 @@ fn build_router(session: Session, web_dir: PathBuf) -> Router {
                 .layer(DefaultBodyLimit::max(UPLOAD_BODY_LIMIT)),
         )
         .route("/torrents/{id}", get(get_torrent).delete(delete_torrent))
-        .route("/torrents/{id}/pause", post(pause_not_implemented))
-        .route("/torrents/{id}/resume", post(resume_not_implemented))
+        .route("/torrents/{id}/pause", post(pause_torrent))
+        .route("/torrents/{id}/resume", post(resume_torrent))
         .route("/events", get(events_handler))
         .fallback(api_not_found)
         .with_state(AppState { session });
@@ -1020,6 +1262,8 @@ fn build_router(session: Session, web_dir: PathBuf) -> Router {
 mod tests {
     use super::*;
     use sha1::{Digest, Sha1};
+    use std::net::SocketAddr;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
     use btd_core::bencode::Node;
@@ -1137,6 +1381,158 @@ mod tests {
             ("pieces", Node::bytes(pieces)),
         ]);
         Node::dict(vec![("info", info)]).encode()
+    }
+
+    /// 构造带 announce URL 的单文件 torrent（真实 piece 哈希）。
+    fn build_torrent_with_announce(
+        name: &str,
+        data: &[u8],
+        piece_length: u32,
+        announce: &str,
+    ) -> Vec<u8> {
+        let pieces: Vec<u8> = data
+            .chunks(piece_length as usize)
+            .flat_map(|chunk| <[u8; 20]>::from(Sha1::digest(chunk)))
+            .collect();
+        let info = Node::dict(vec![
+            ("length", Node::integer(data.len() as i64)),
+            ("name", Node::bytes(name)),
+            ("piece length", Node::integer(i64::from(piece_length))),
+            ("pieces", Node::bytes(pieces)),
+        ]);
+        Node::dict(vec![("announce", Node::bytes(announce)), ("info", info)]).encode()
+    }
+
+    /// 启动一个“沉默 peer”：接受 TCP 连接并读取字节，但从不回应握手。
+    /// 返回其地址、连接建立通知与连接关闭通知（读到 EOF 或出错时触发）。
+    async fn start_silent_peer() -> (
+        SocketAddr,
+        mpsc::UnboundedReceiver<()>,
+        mpsc::UnboundedReceiver<()>,
+    ) {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("绑定沉默 peer 失败");
+        let addr = listener.local_addr().expect("获取地址失败");
+        let (accepted_tx, accepted_rx) = mpsc::unbounded_channel();
+        let (closed_tx, closed_rx) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let accepted_tx = accepted_tx.clone();
+                let closed_tx = closed_tx.clone();
+                let _ = accepted_tx.send(());
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    loop {
+                        match stream.read(&mut buf).await {
+                            Ok(0) | Err(_) => {
+                                let _ = closed_tx.send(());
+                                break;
+                            }
+                            Ok(_) => {}
+                        }
+                    }
+                });
+            }
+        });
+        (addr, accepted_rx, closed_rx)
+    }
+
+    /// 极简 HTTP tracker：记录每次 announce 的 `event` 参数，并返回固定的 compact peer 列表。
+    async fn start_mock_tracker(peer: SocketAddr) -> (String, mpsc::UnboundedReceiver<String>) {
+        let SocketAddr::V4(peer_v4) = peer else {
+            panic!("测试仅支持 IPv4 peer");
+        };
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("绑定 mock tracker 失败");
+        let addr = listener.local_addr().expect("获取地址失败");
+        let (event_tx, event_rx) = mpsc::unbounded_channel();
+        let mut body = Vec::new();
+        body.extend_from_slice(b"d8:intervali60e5:peers6:");
+        body.extend_from_slice(&peer_v4.ip().octets());
+        body.extend_from_slice(&peer_v4.port().to_be_bytes());
+        body.push(b'e');
+        let body = Arc::new(body);
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let event_tx = event_tx.clone();
+                let body = Arc::clone(&body);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let mut request = Vec::new();
+                    loop {
+                        match stream.read(&mut buf).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => {
+                                request.extend_from_slice(&buf[..n]);
+                                if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    let text = String::from_utf8_lossy(&request);
+                    let event = text
+                        .split_whitespace()
+                        .nth(1)
+                        .and_then(|target| target.split('?').nth(1))
+                        .and_then(|query| {
+                            query
+                                .split('&')
+                                .find_map(|pair| pair.strip_prefix("event="))
+                        })
+                        .unwrap_or("")
+                        .to_string();
+                    let _ = event_tx.send(event);
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(header.as_bytes()).await;
+                    let _ = stream.write_all(&body).await;
+                });
+            }
+        });
+        (format!("http://{addr}/announce"), event_rx)
+    }
+
+    /// 处于“下载中且不会完成”的测试 torrent（mock tracker 返回沉默 peer）。
+    struct StallingTorrent {
+        id: u64,
+        data: Vec<u8>,
+        closed_rx: mpsc::UnboundedReceiver<()>,
+        tracker_rx: mpsc::UnboundedReceiver<String>,
+    }
+
+    /// 上传一个会一直停在 downloading 状态的 torrent，并等到 engine 实际连上沉默 peer。
+    async fn upload_stalling_torrent(
+        server: &TestServer,
+        client: &reqwest::Client,
+    ) -> StallingTorrent {
+        let (peer_addr, mut accepted_rx, closed_rx) = start_silent_peer().await;
+        let (tracker_url, tracker_rx) = start_mock_tracker(peer_addr).await;
+        let data = sample_data(40_000, 77);
+        let torrent = build_torrent_with_announce("pause.bin", &data, 16384, &tracker_url);
+        let created: serde_json::Value = upload(client, &server.base, &torrent)
+            .await
+            .json()
+            .await
+            .expect("JSON");
+        let id = created["id"].as_u64().expect("id");
+        let detail = wait_for_state(client, &server.base, id, "downloading").await;
+        assert_eq!(detail["state"], "downloading", "应进入下载中：{detail}");
+        // 等到 engine 连上沉默 peer（此时 tracker 的 started announce 已完成）。
+        tokio::time::timeout(Duration::from_secs(5), accepted_rx.recv())
+            .await
+            .expect("等待 peer 连接超时")
+            .expect("连接通知通道关闭");
+        StallingTorrent {
+            id,
+            data,
+            closed_rx,
+            tracker_rx,
+        }
     }
 
     /// 通过 multipart 上传 `.torrent`（字段名 file）。
@@ -1502,7 +1898,327 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unknown_routes_and_unimplemented_return_json() {
+    async fn pause_disconnects_peers_and_resume_completes() {
+        let server = start_test_server().await;
+        let client = reqwest::Client::new();
+        let mut stalling = upload_stalling_torrent(&server, &client).await;
+
+        // 下载中不允许 resume。
+        let response = client
+            .post(format!(
+                "{}/api/v1/torrents/{}/resume",
+                server.base, stalling.id
+            ))
+            .send()
+            .await
+            .expect("请求失败");
+        assert_error_json(response, 409, "invalid_state").await;
+
+        // 暂停：200 + 详情，状态 paused，速度与 peers 归零。
+        let response = client
+            .post(format!(
+                "{}/api/v1/torrents/{}/pause",
+                server.base, stalling.id
+            ))
+            .send()
+            .await
+            .expect("请求失败");
+        assert_eq!(response.status(), 200);
+        let paused: serde_json::Value = response.json().await.expect("JSON");
+        assert_eq!(paused["id"], stalling.id);
+        assert_eq!(paused["state"], "paused");
+        assert_eq!(paused["down_bps"], 0);
+        assert_eq!(paused["up_bps"], 0);
+        assert_eq!(paused["peers"], 0);
+        assert_eq!(paused["progress"], 0.0);
+        assert_eq!(paused["files"].as_array().map(Vec::len), Some(1));
+
+        // peer 连接被关闭（沉默 peer 读到 EOF）。
+        tokio::time::timeout(Duration::from_secs(5), stalling.closed_rx.recv())
+            .await
+            .expect("等待 peer 断开超时")
+            .expect("断开通知通道关闭");
+
+        // tracker 收到 stopped。
+        let stopped = tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(event) = stalling.tracker_rx.recv().await {
+                if event == "stopped" {
+                    return true;
+                }
+            }
+            false
+        })
+        .await
+        .expect("等待 stopped announce 超时");
+        assert!(stopped, "暂停应 announce stopped");
+
+        // 幂等：再次 pause 仍是 200 paused。
+        let response = client
+            .post(format!(
+                "{}/api/v1/torrents/{}/pause",
+                server.base, stalling.id
+            ))
+            .send()
+            .await
+            .expect("请求失败");
+        assert_eq!(response.status(), 200);
+        let again: serde_json::Value = response.json().await.expect("JSON");
+        assert_eq!(again["state"], "paused");
+
+        // 暂停后状态保持 paused（不会因 peer 超时变成 error）。
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let detail: serde_json::Value = client
+            .get(format!("{}/api/v1/torrents/{}", server.base, stalling.id))
+            .send()
+            .await
+            .expect("请求失败")
+            .json()
+            .await
+            .expect("JSON");
+        assert_eq!(detail["state"], "paused");
+
+        // 补全数据后恢复：返回非 paused，重新校验后完成。
+        std::fs::write(server.out_dir.path().join("pause.bin"), &stalling.data)
+            .expect("写入完整数据失败");
+        let response = client
+            .post(format!(
+                "{}/api/v1/torrents/{}/resume",
+                server.base, stalling.id
+            ))
+            .send()
+            .await
+            .expect("请求失败");
+        assert_eq!(response.status(), 200);
+        let resumed: serde_json::Value = response.json().await.expect("JSON");
+        assert_eq!(resumed["id"], stalling.id);
+        assert_ne!(resumed["state"], "paused");
+        assert!(
+            matches!(
+                resumed["state"].as_str(),
+                Some("verifying" | "downloading" | "done")
+            ),
+            "恢复后的状态异常：{resumed}"
+        );
+
+        let done = wait_for_state(&client, &server.base, stalling.id, "done").await;
+        assert_eq!(done["state"], "done", "恢复后应完成：{done}");
+        assert_eq!(done["progress"], 1.0);
+        assert_eq!(done["downloaded_bytes"], stalling.data.len() as u64);
+
+        // 完成后不能暂停或恢复。
+        for action in ["pause", "resume"] {
+            let response = client
+                .post(format!(
+                    "{}/api/v1/torrents/{}/{action}",
+                    server.base, stalling.id
+                ))
+                .send()
+                .await
+                .expect("请求失败");
+            assert_error_json(response, 409, "invalid_state").await;
+        }
+        server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn pause_and_resume_validate_state_and_ids() {
+        let server = start_test_server().await;
+        let client = reqwest::Client::new();
+
+        // 不存在 / 非法 id。
+        for action in ["pause", "resume"] {
+            let response = client
+                .post(format!("{}/api/v1/torrents/999/{action}", server.base))
+                .send()
+                .await
+                .expect("请求失败");
+            assert_error_json(response, 404, "not_found").await;
+
+            let response = client
+                .post(format!(
+                    "{}/api/v1/torrents/not-a-number/{action}",
+                    server.base
+                ))
+                .send()
+                .await
+                .expect("请求失败");
+            assert_error_json(response, 400, "invalid_request").await;
+        }
+
+        // 已完成的 torrent：pause / resume 都 409。
+        let data = sample_data(1000, 44);
+        std::fs::write(server.out_dir.path().join("done.bin"), &data).expect("写入失败");
+        let torrent = build_torrent("done.bin", &data, 16384);
+        let created: serde_json::Value = upload(&client, &server.base, &torrent)
+            .await
+            .json()
+            .await
+            .expect("JSON");
+        let id = created["id"].as_u64().expect("id");
+        let detail = wait_for_state(&client, &server.base, id, "done").await;
+        assert_eq!(detail["state"], "done");
+        for action in ["pause", "resume"] {
+            let response = client
+                .post(format!("{}/api/v1/torrents/{id}/{action}", server.base))
+                .send()
+                .await
+                .expect("请求失败");
+            assert_error_json(response, 409, "invalid_state").await;
+        }
+
+        // 出错的 torrent：pause / resume 都 409。
+        let missing = sample_data(500, 55);
+        let torrent = build_torrent("missing.bin", &missing, 16384);
+        let created: serde_json::Value = upload(&client, &server.base, &torrent)
+            .await
+            .json()
+            .await
+            .expect("JSON");
+        let id = created["id"].as_u64().expect("id");
+        let detail = wait_for_state(&client, &server.base, id, "error").await;
+        assert_eq!(detail["state"], "error");
+        for action in ["pause", "resume"] {
+            let response = client
+                .post(format!("{}/api/v1/torrents/{id}/{action}", server.base))
+                .send()
+                .await
+                .expect("请求失败");
+            assert_error_json(response, 409, "invalid_state").await;
+        }
+        server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn delete_works_on_paused_torrent() {
+        let server = start_test_server().await;
+        let client = reqwest::Client::new();
+        let stalling = upload_stalling_torrent(&server, &client).await;
+
+        let response = client
+            .post(format!(
+                "{}/api/v1/torrents/{}/pause",
+                server.base, stalling.id
+            ))
+            .send()
+            .await
+            .expect("请求失败");
+        assert_eq!(response.status(), 200);
+
+        let response = client
+            .delete(format!(
+                "{}/api/v1/torrents/{}?delete_files=false",
+                server.base, stalling.id
+            ))
+            .send()
+            .await
+            .expect("请求失败");
+        assert_eq!(response.status(), 204);
+
+        let response = client
+            .get(format!("{}/api/v1/torrents/{}", server.base, stalling.id))
+            .send()
+            .await
+            .expect("请求失败");
+        assert_error_json(response, 404, "not_found").await;
+        server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn pause_and_resume_emit_sse_events_and_snapshots() {
+        let server = start_test_server().await;
+        let client = reqwest::Client::new();
+
+        let response = client
+            .get(format!("{}/api/v1/events", server.base))
+            .send()
+            .await
+            .expect("连接 SSE 失败");
+        assert_eq!(response.status(), 200);
+        let mut stream = Box::pin(response.bytes_stream());
+        let mut buffer = String::new();
+
+        let stalling = upload_stalling_torrent(&server, &client).await;
+        read_sse_until(&mut stream, &mut buffer, |text| {
+            text.contains("event: added") && text.contains("event: snapshot")
+        })
+        .await;
+
+        let response = client
+            .post(format!(
+                "{}/api/v1/torrents/{}/pause",
+                server.base, stalling.id
+            ))
+            .send()
+            .await
+            .expect("请求失败");
+        assert_eq!(response.status(), 200);
+        read_sse_until(&mut stream, &mut buffer, |text| {
+            text.contains("event: paused")
+        })
+        .await;
+        read_sse_until(&mut stream, &mut buffer, |text| {
+            has_snapshot_with_state(text, stalling.id, "paused")
+        })
+        .await;
+
+        std::fs::write(server.out_dir.path().join("pause.bin"), &stalling.data)
+            .expect("写入完整数据失败");
+        let response = client
+            .post(format!(
+                "{}/api/v1/torrents/{}/resume",
+                server.base, stalling.id
+            ))
+            .send()
+            .await
+            .expect("请求失败");
+        assert_eq!(response.status(), 200);
+        read_sse_until(&mut stream, &mut buffer, |text| {
+            text.contains("event: resumed") && text.contains("event: completed")
+        })
+        .await;
+
+        let events = parse_sse_events(&buffer);
+        let names: Vec<&str> = events.iter().map(|(name, _)| name.as_str()).collect();
+        for expected in ["added", "paused", "resumed", "completed"] {
+            assert!(
+                names.contains(&expected),
+                "应包含 {expected} 事件：{names:?}"
+            );
+        }
+        let paused = events
+            .iter()
+            .find(|(name, _)| name == "paused")
+            .expect("应有 paused 事件");
+        let paused: serde_json::Value = serde_json::from_str(&paused.1).expect("JSON");
+        assert_eq!(paused["id"], stalling.id);
+        assert_eq!(paused["state"], "paused");
+        let resumed = events
+            .iter()
+            .find(|(name, _)| name == "resumed")
+            .expect("应有 resumed 事件");
+        let resumed: serde_json::Value = serde_json::from_str(&resumed.1).expect("JSON");
+        assert_eq!(resumed["id"], stalling.id);
+        assert_ne!(resumed["state"], "paused");
+        server.stop().await;
+    }
+
+    /// 累计 SSE 缓冲中是否存在包含指定 id 且状态为 `state` 的 `snapshot`。
+    fn has_snapshot_with_state(buffer: &str, id: u64, state: &str) -> bool {
+        parse_sse_events(buffer)
+            .iter()
+            .filter(|(name, _)| name == "snapshot")
+            .filter_map(|(_, data)| serde_json::from_str::<serde_json::Value>(data).ok())
+            .any(|value| {
+                value.as_array().is_some_and(|items| {
+                    items
+                        .iter()
+                        .any(|item| item["id"] == id && item["state"] == state)
+                })
+            })
+    }
+
+    #[tokio::test]
+    async fn unknown_routes_and_missing_resources_return_json() {
         let server = start_test_server().await;
         let client = reqwest::Client::new();
 
@@ -1519,7 +2235,7 @@ mod tests {
                 .send()
                 .await
                 .expect("请求失败");
-            assert_error_json(response, 501, "not_implemented").await;
+            assert_error_json(response, 404, "not_found").await;
         }
 
         let response = client

@@ -33,6 +33,8 @@ export function stateLabel(state: string): string {
       return '校验中'
     case 'downloading':
       return '下载中'
+    case 'paused':
+      return '已暂停'
     case 'done':
       return '已完成'
     case 'seeding':

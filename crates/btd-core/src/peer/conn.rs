@@ -236,22 +236,31 @@ async fn run_peer_session(
     cancel: &CancellationToken,
 ) -> PeerCloseKind {
     // 1. 连接与握手（失败计入连接退避，不发 Connected 事件）。
-    let stream = match timeout(config.connect_timeout, TcpStream::connect(addr)).await {
-        Ok(Ok(stream)) => stream,
-        _ => return PeerCloseKind::DialFailed,
+    // 取消（暂停/移除/关闭）时立即中断连接与握手并关闭套接字：否则沉默的对端会一直占着
+    // 连接直到 connect/handshake 超时，暂停后仍有残留连接与流量。
+    let stream = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return PeerCloseKind::DialFailed,
+        result = timeout(config.connect_timeout, TcpStream::connect(addr)) => match result {
+            Ok(Ok(stream)) => stream,
+            _ => return PeerCloseKind::DialFailed,
+        },
     };
     let (mut reader, mut writer) = stream.into_split();
-    let handshake_result = timeout(config.handshake_timeout, async {
-        let mut own = Handshake::new(metainfo.info_hash, own_peer_id);
-        if config.pex_enabled {
-            // BEP 10：置扩展协议位（reserved[5] |= 0x10），随后发送扩展握手声明 ut_pex。
-            own.reserved[5] |= 0x10;
-        }
-        writer.write_all(&own.encode()).await?;
-        writer.flush().await?;
-        handshake::read_handshake(&mut reader, &metainfo.info_hash, &own_peer_id).await
-    })
-    .await;
+    let handshake_result = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return PeerCloseKind::DialFailed,
+        result = timeout(config.handshake_timeout, async {
+            let mut own = Handshake::new(metainfo.info_hash, own_peer_id);
+            if config.pex_enabled {
+                // BEP 10：置扩展协议位（reserved[5] |= 0x10），随后发送扩展握手声明 ut_pex。
+                own.reserved[5] |= 0x10;
+            }
+            writer.write_all(&own.encode()).await?;
+            writer.flush().await?;
+            handshake::read_handshake(&mut reader, &metainfo.info_hash, &own_peer_id).await
+        }) => result,
+    };
     match handshake_result {
         Ok(Ok(_remote_handshake)) => {}
         _ => return PeerCloseKind::DialFailed,

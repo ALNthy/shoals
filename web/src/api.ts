@@ -3,7 +3,14 @@
 // - SSE 订阅（`/api/v1/events`）：断线后按指数退避重连，并把连接状态回调给 UI。
 
 /** torrent 状态（与后端 `state` 字段一致）。 */
-export type TorrentState = 'queued' | 'verifying' | 'downloading' | 'done' | 'seeding' | 'error'
+export type TorrentState =
+  | 'queued'
+  | 'verifying'
+  | 'downloading'
+  | 'paused'
+  | 'done'
+  | 'seeding'
+  | 'error'
 
 /** 摘要 DTO。 */
 export interface TorrentSummary {
@@ -108,6 +115,16 @@ export async function deleteTorrent(id: number, deleteFiles: boolean): Promise<v
   await request<void>(`/api/v1/torrents/${id}?delete_files=${query}`, { method: 'DELETE' })
 }
 
+/** 暂停 torrent；返回更新后的详情（对已暂停的重复调用幂等）。 */
+export function pauseTorrent(id: number): Promise<TorrentDetail> {
+  return request<TorrentDetail>(`/api/v1/torrents/${id}/pause`, { method: 'POST' })
+}
+
+/** 恢复已暂停的 torrent；返回更新后的详情（重新启动并重校验）。 */
+export function resumeTorrent(id: number): Promise<TorrentDetail> {
+  return request<TorrentDetail>(`/api/v1/torrents/${id}/resume`, { method: 'POST' })
+}
+
 /** SSE 连接状态。 */
 export type ConnectionState = 'connecting' | 'connected' | 'disconnected'
 
@@ -123,6 +140,10 @@ export interface EventHandlers {
   onError(torrent: TorrentSummary): void
   /** torrent 被移除。 */
   onRemoved(id: number): void
+  /** torrent 已暂停。 */
+  onPaused(torrent: TorrentSummary): void
+  /** 已暂停的 torrent 恢复运行。 */
+  onResumed(torrent: TorrentSummary): void
   /** 连接状态变化（用于断线提示与轮询回退）。 */
   onConnection(state: ConnectionState): void
 }
@@ -205,6 +226,14 @@ export function subscribeEvents(handlers: EventHandlers): () => void {
       if (isRecord(data) && typeof data.id === 'number') {
         handlers.onRemoved(data.id)
       }
+    })
+    es.addEventListener('paused', (event) => {
+      const torrent = asSummary(parseJson((event as MessageEvent).data))
+      if (torrent) handlers.onPaused(torrent)
+    })
+    es.addEventListener('resumed', (event) => {
+      const torrent = asSummary(parseJson((event as MessageEvent).data))
+      if (torrent) handlers.onResumed(torrent)
     })
   }
 

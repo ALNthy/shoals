@@ -71,7 +71,7 @@
 | M9 | magnet（BEP 9/10） | 2–3 天 | 仅验收标准 |
 | M10 | DHT + UDP tracker + PEX | 4–6 天 | 仅验收标准 |
 
-> 实现状态（2027-01-01）：M0–M10 已全部实现并通过 v0.5 验收（`cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`、`web` 的 `vue-tsc --noEmit` + `npm run build`、ignored 的 rqbit 互通测试 6 项全部通过）；v0.5 之后的规划见 §9 路线图（v0.6–v1.0）。
+> 实现状态（2027-01-01）：M0–M10 已全部实现并通过 v0.5 验收（`cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`、`web` 的 `vue-tsc --noEmit` + `npm run build`、ignored 的 rqbit 互通测试 6 项全部通过）；2027-01-01 M11（pause/resume）已完成并通过验收（同上命令 + rqbit 互通 6 项；v0.6 进行中）；后续规划见 §9 路线图（v0.6–v1.0）。
 
 估算假设：熟悉 Rust、每天 4–6 小时、含测试；仅作相对参考。
 
@@ -153,11 +153,13 @@ shoals/
 | `POST /api/v1/torrents` | 添加：multipart 上传 `.torrent`（≤ 10 MiB） |
 | `GET /api/v1/torrents/{id}` | 详情：状态、进度、速率、文件、peer 数、错误 |
 | `DELETE /api/v1/torrents/{id}?delete_files=false` | 移除，可选删文件 |
+| `POST /api/v1/torrents/{id}/pause` | 暂停（M11）：取消任务、断开 peer、announce `stopped`、保留文件；重复调用幂等 |
+| `POST /api/v1/torrents/{id}/resume` | 恢复（M11）：重新启动并重校验已有数据；仅 `paused` 允许 |
 | `GET /api/v1/events` | SSE 事件流 |
 
-- 不提供 pause/resume（v0.3 之后再加；未实现前相关路径返回 404/501）。
-- 事件：1 Hz `snapshot`（全部摘要）+ 状态变化即时事件（added/completed/error/removed）；断线重连；失败回退轮询。
-- DTO 摘要：`{id: u64, name, info_hash(hex), state, total_bytes, downloaded_bytes, progress, down_bps, up_bps, peers, error}`；`state`：`queued | downloading | verifying | done | error`（`seeding` 到 M8 再加）。详情另含 `files[{path, length}]`。
+- pause/resume（M11）：成功返回 200 + 详情 DTO；不存在 404；状态不合法（暂停 `done`/`error`、恢复非 `paused`）409 `invalid_state`；暂停中再次 pause 幂等成功；重启 serve 不保留 `paused`（M27 持久化）。
+- 事件：1 Hz `snapshot`（全部摘要）+ 状态变化即时事件（added/completed/error/removed/paused/resumed）；断线重连；失败回退轮询。
+- DTO 摘要：`{id: u64, name, info_hash(hex), state, total_bytes, downloaded_bytes, progress, down_bps, up_bps, peers, error}`；`state`：`queued | verifying | downloading | paused | done | error`（`paused` M11 加入；`seeding` 在 M12 加入）。详情另含 `files[{path, length}]`。
 - 并发：`Session` 持有 `HashMap<u64, Arc<TorrentHandle>>`；API 处理经 mpsc 发命令给 Session；SSE 用 `broadcast`；快照用原子计数。Ctrl-C 统一取消。
 - 安全：只绑 loopback；校验 `Host`/`Origin`（防 DNS rebinding）；上传大小上限；错误统一 JSON `{code, message}`；静态资源用 `ServeDir`。
 - 测试：处理器用 `tower::ServiceExt::oneshot` 或随机端口真实服务；不使用固定端口。
@@ -500,6 +502,21 @@ Have: 0-1
 - **M9 magnet（BEP 9/10）**：magnet 解析（btih hex/base32、tr、dn）；扩展握手（reserved 位）；ut_metadata 拉取 info（16 KiB 分块、拼接、SHA-1 == btih）；保存 `.torrent`（可选）。验收：rqbit 做种 + magnet 下载成功；错误 metadata 被拒；hex/base32 单测。
 - **M10 DHT + UDP tracker + PEX**：BEP 15（connect/announce）；BEP 5（KRPC、路由表、ping/get_peers/announce_peer、token、bootstrap）；BEP 11（ut_pex 收发）。验收：两个本地实例仅靠 DHT 互通完成下载；DHT/UDP tracker mock 单测；PEX 带来新 peer。
 
+### M11 任务单：pause/resume（v0.6）
+
+- 范围：`btd serve` 的暂停/恢复；`btd download` 不新增交互式暂停（Ctrl-C 退出后可续传）。不新增依赖。
+- API：
+  - `POST /api/v1/torrents/{id}/pause`、`POST /api/v1/torrents/{id}/resume`；成功 200 + `TorrentDetail`（与 `GET /api/v1/torrents/{id}` 相同）。
+  - id 非整数 → 400 `invalid_request`；不存在 → 404 `not_found`；状态不允许 → 409 `invalid_state`。
+  - `pause`：`queued`/`verifying`/`downloading` → 取消当前引擎任务（断开全部 peer、尽力 announce `stopped`）、状态置 `paused`、保留已落盘数据；对 `paused` 幂等（200，不重复发事件）；对 `done`/`error` → 409。
+  - `resume`：仅 `paused` 允许 → 用保存的元数据重新启动引擎（`TorrentEngine::new` 重校验已有数据），返回状态 `verifying`；其余状态（含 `done`/`error`）→ 409。
+  - 暂停期间 DTO：`state=paused`、`down_bps=up_bps=0`、`peers=0`；`downloaded_bytes`/`progress` 保留暂停前最后值；重启 serve 不保留（M27 持久化）。
+  - 状态与并发：Session actor 串行处理命令；`paused` 为受保护状态，暂停后旧任务不得再覆盖状态/广播 error/completed；恢复新建取消令牌与任务，重建引擎后替换进度计数。
+  - SSE：即时事件新增 `paused`、`resumed`（payload 为摘要 DTO）；1 Hz `snapshot` 含 `paused`。
+- 前端：`TorrentState` 增加 `paused`；`api.ts` 增加 `pauseTorrent`/`resumeTorrent` 与 SSE 回调；列表与详情按状态显示「暂停」/「恢复」按钮（`done`/`error` 不显示）；中文标签与徽章样式。
+- 测试（serve 集成，mock HTTP tracker + 沉默 peer）：下载中暂停 → 200 `paused`、peer 连接关闭、tracker 收到 `stopped`、速度与 peers 归零；重复 pause 幂等；运行中/done/error/不存在分别 409/409/409/404；暂停后 resume → 200 非 `paused`，补全数据后恢复完成并广播 `completed`；删除暂停中的任务可用；SSE 收到 `paused`/`resumed`/`completed` 且快照含 `paused`。
+- 验收命令：`cargo fmt --all --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo test --workspace`；`cd web && npm ci && npm run typecheck && npm run build`；ignored rqbit 互通测试不回归。
+
 ## 7. 主要风险
 
 - `info_hash` 取错字节 → M1 固定向量 + 独立实现交叉核对。
@@ -538,7 +555,7 @@ Have: 0-1
 
 #### v0.6 可靠与可控（M11–M17，约 17–26 天）
 
-- **M11 pause/resume**（2–3 天）
+- **M11 pause/resume**（2–3 天，2027-01-01 已完成）
   - 范围：引擎暂停/恢复——暂停即取消下载任务、断开全部 peer、announce `stopped`、保留已落盘数据；恢复重走启动流程并重校验。serve 的 `POST /torrents/{id}/pause|resume` 替换 501；DTO `state` 增加 `paused`；SSE 状态事件；Web 列表/详情暂停、恢复按钮。
   - 验收：暂停后无 peer 流量且 `state=paused`，恢复后继续完成；对已完成/暂停中/不存在任务的重复调用语义明确并有测试；Web 按钮可用；重启 serve 不保留 paused（M27 持久化）。
 - **M12 守护进程做种**（3–5 天）
