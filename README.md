@@ -55,3 +55,7 @@ M3 起可用 [rqbit](https://github.com/ikatson/rqbit) 作为真实对端做手�
 - 做种：`rqbit download -o <dir> <file>.torrent`（数据已在目录中；若需 overwrite 相关开关，以 `rqbit --help` 为准），监听地址看日志。
 - 注意：rqbit 默认 HTTP API 也使用 `127.0.0.1:3030`，与 `btd serve` 默认端口冲突，测试时错开端口。
 - 互通测试需要本机安装 rqbit，不进 CI；CI 只跑离线测试。
+
+## 许可证
+
+本项目采用 [GNU General Public License v3.0](LICENSE)（SPDX：`GPL-3.0-only`）。
