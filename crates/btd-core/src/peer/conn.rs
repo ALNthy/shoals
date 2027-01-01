@@ -573,15 +573,19 @@ pub(crate) async fn run_inbound_task(
     let (mut reader, mut writer) = stream.into_split();
 
     // 1. 握手：双方各自发送握手并校验对方（info_hash 一致、不是自己连自己）。
-    let handshake_result = timeout(config.handshake_timeout, async {
-        let own = Handshake::new(metainfo.info_hash, own_peer_id);
-        writer.write_all(&own.encode()).await?;
-        writer.flush().await?;
-        handshake::read_handshake(&mut reader, &metainfo.info_hash, &own_peer_id).await
-    })
-    .await;
-    if !matches!(handshake_result, Ok(Ok(_))) {
-        tracing::debug!(info_hash = %info_hash_hex, peer = %addr, "入站握手失败");
+    // 取消（暂停/移除/关闭）时立即中断握手并关闭套接字，避免被沉默对端占用到握手超时。
+    let handshake_ok: bool = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => false,
+        result = timeout(config.handshake_timeout, async {
+            let own = Handshake::new(metainfo.info_hash, own_peer_id);
+            writer.write_all(&own.encode()).await?;
+            writer.flush().await?;
+            handshake::read_handshake(&mut reader, &metainfo.info_hash, &own_peer_id).await
+        }) => matches!(result, Ok(Ok(_))),
+    };
+    if !handshake_ok {
+        tracing::debug!(info_hash = %info_hash_hex, peer = %addr, "入站握手失败或已取消");
         let _ = event_tx.send(InboundEvent::Closed { peer });
         return;
     }

@@ -22,8 +22,8 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use sha1::{Digest, Sha1};
@@ -417,6 +417,9 @@ struct PeerRuntime {
     connected: bool,
 }
 
+/// 共享监听（M12）按 `info_hash` 路由后注入的入站连接流：`(TCP 流, 对端地址)`。
+pub type InboundStreams = mpsc::UnboundedReceiver<(tokio::net::TcpStream, SocketAddr)>;
+
 /// 可复用的 torrent 下载引擎（M5：多 peer / 多文件 / 续传；M6 起由 Session 管理多个实例）。
 pub struct TorrentEngine {
     /// 解析通过的元数据。
@@ -431,6 +434,9 @@ pub struct TorrentEngine {
     initial_owned: Bitfield,
     /// 启动重校验即已拥有的 piece 数。
     resumed_pieces: u32,
+    /// 外部注入的入站连接流及其通告端口（M12，`btd serve` 共享监听）；
+    /// `None` 时按 [`EngineConfig::listen_port`] 自行监听。
+    inbound_streams: Mutex<Option<(InboundStreams, u16)>>,
 }
 
 /// engine 内部：主循环 → 入站（做种）连接任务的指令。
@@ -565,12 +571,25 @@ impl TorrentEngine {
             progress,
             initial_owned,
             resumed_pieces,
+            inbound_streams: Mutex::new(None),
         })
     }
 
     /// 共享进度计数（可在 `run` 期间并发读取，用于进度显示/统计）。
     pub fn progress(&self) -> Arc<Progress> {
         Arc::clone(&self.progress)
+    }
+
+    /// 注入由共享监听器按 `info_hash` 路由的入站连接（M12，`btd serve` 做种）。
+    ///
+    /// 给出后 [`run`](Self::run) 不再按 [`EngineConfig::listen_port`] 自行绑定端口，改为从
+    /// `streams` 接收入站连接；`listen_port` 仅用于向 tracker/DHT 通告本端端口。
+    pub fn with_inbound_streams(self, streams: InboundStreams, listen_port: u16) -> Self {
+        *self
+            .inbound_streams
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some((streams, listen_port));
+        self
     }
 
     /// 运行下载直到完成、出错或被 `cancel` 取消。
@@ -580,6 +599,8 @@ impl TorrentEngine {
     /// - `listen_port` 为 `Some` 时绑定 `0.0.0.0:port` 接受入站连接：下载期间即可向入站 peer
     ///   提供已拥有的 piece；`seed_after_complete` 时下载完成后保持做种（继续监听、继续响应
     ///   request、tracker 继续周期 announce）直到被取消，取消时返回 `Ok(stats)`。
+    ///   通过 [`with_inbound_streams`](Self::with_inbound_streams) 注入共享监听流时改为使用
+    ///   注入的入站连接，不再自行绑定端口。
     /// - tracker（若有）在开始时 announce `event=started`，按 interval 周期 announce，
     ///   完成时 announce `completed`，结束时 announce `stopped`。
     /// - 全部 tracker 失败且没有可用候选时返回 [`EngineError::NoPeers`]，不会挂起
@@ -614,45 +635,59 @@ impl TorrentEngine {
             );
         }
 
-        // ---- 入站监听（可选；绑定 0.0.0.0:port，port = 0 由系统分配） ----
-        let (inbound_tx, mut inbound_rx) =
-            mpsc::unbounded_channel::<(tokio::net::TcpStream, SocketAddr)>();
-        let mut claimed_port = tracker::DEFAULT_PORT;
-        let accept_task = match self.config.listen_port {
-            Some(port) => {
-                let bind_addr = SocketAddr::from(([0, 0, 0, 0], port));
-                let listener =
-                    tokio::net::TcpListener::bind(bind_addr)
-                        .await
+        // ---- 入站连接来源（可选，M8/M12） ----
+        // 优先使用外部注入的共享监听流（M12：btd serve 用一个端口按 info_hash 路由到多个
+        // torrent）；否则按 config.listen_port 自行绑定 0.0.0.0:port（M8 单 torrent 监听）。
+        let injected = self
+            .inbound_streams
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        let (mut inbound_rx, mut accept_task, mut accept_enabled, claimed_port) =
+            match (injected, self.config.listen_port) {
+                (Some((streams, port)), _) => {
+                    tracing::info!(info_hash = %info_hash_hex, port, "入站连接来自共享监听");
+                    (streams, None, true, port)
+                }
+                (None, Some(port)) => {
+                    let bind_addr = SocketAddr::from(([0, 0, 0, 0], port));
+                    let listener =
+                        tokio::net::TcpListener::bind(bind_addr)
+                            .await
+                            .map_err(|source| EngineError::Listen {
+                                addr: bind_addr,
+                                source,
+                            })?;
+                    let local = listener
+                        .local_addr()
                         .map_err(|source| EngineError::Listen {
                             addr: bind_addr,
                             source,
                         })?;
-                let local = listener
-                    .local_addr()
-                    .map_err(|source| EngineError::Listen {
-                        addr: bind_addr,
-                        source,
-                    })?;
-                claimed_port = local.port();
-                tracing::info!(info_hash = %info_hash_hex, port = claimed_port, "入站监听已启动");
-                Some(tokio::spawn(async move {
-                    loop {
-                        match listener.accept().await {
-                            Ok((stream, addr)) => {
-                                if inbound_tx.send((stream, addr)).is_err() {
-                                    break;
+                    let claimed = local.port();
+                    tracing::info!(info_hash = %info_hash_hex, port = claimed, "入站监听已启动");
+                    let (inbound_tx, inbound_rx) =
+                        mpsc::unbounded_channel::<(tokio::net::TcpStream, SocketAddr)>();
+                    let handle = tokio::spawn(async move {
+                        loop {
+                            match listener.accept().await {
+                                Ok((stream, addr)) => {
+                                    if inbound_tx.send((stream, addr)).is_err() {
+                                        break;
+                                    }
                                 }
+                                Err(err) => tracing::debug!(error = %err, "accept 入站连接失败"),
                             }
-                            Err(err) => tracing::debug!(error = %err, "accept 入站连接失败"),
                         }
-                    }
-                }))
-            }
-            None => None,
-        };
-        let accept_enabled = accept_task.is_some();
-        let mut accept_task = accept_task;
+                    });
+                    (inbound_rx, Some(handle), true, claimed)
+                }
+                (None, None) => {
+                    let (_inbound_tx, inbound_rx) =
+                        mpsc::unbounded_channel::<(tokio::net::TcpStream, SocketAddr)>();
+                    (inbound_rx, None, false, tracker::DEFAULT_PORT)
+                }
+            };
 
         // ---- DHT（可选，BEP 5，M10）：UDP 服务 + 周期 lookup / announce ----
         // 通告给 DHT 的 peer 地址使用本机 BT 监听端口（127.0.0.1 仅适用于本机验证）。
@@ -851,34 +886,38 @@ impl TorrentEngine {
                     return Err(EngineError::Cancelled);
                 }
                 accepted = inbound_rx.recv(), if accept_enabled => {
-                    if let Some((stream, addr)) = accepted {
-                        if inbound_peers.len() >= self.config.max_inbound_peers {
-                            tracing::debug!(info_hash = %info_hash_hex, peer = %addr, "入站连接已达上限，拒绝");
-                            drop(stream);
-                        } else {
-                            let peer = next_peer_id;
-                            next_peer_id += 1;
-                            let (directive_tx, directive_rx) =
-                                mpsc::unbounded_channel::<InboundDirective>();
-                            inbound_peers.insert(peer, directive_tx);
-                            let metainfo = Arc::clone(&self.metainfo);
-                            let own_peer_id = self.config.peer_id;
-                            let config = self.config.clone();
-                            let piece_cmd_tx = piece_cmd_tx.clone();
-                            let storage = Arc::clone(&self.storage);
-                            let have_rx = have_tx.subscribe();
-                            let event_tx = inbound_event_tx.clone();
-                            let progress = Arc::clone(&self.progress);
-                            let cancel = cancel.clone();
-                            tokio::spawn(async move {
-                                crate::peer::conn::run_inbound_task(
-                                    peer, stream, addr, metainfo, own_peer_id, config,
-                                    piece_cmd_tx, storage, have_rx, directive_rx, event_tx,
-                                    progress, cancel,
-                                )
-                                .await;
-                            });
+                    match accepted {
+                        Some((stream, addr)) => {
+                            if inbound_peers.len() >= self.config.max_inbound_peers {
+                                tracing::debug!(info_hash = %info_hash_hex, peer = %addr, "入站连接已达上限，拒绝");
+                                drop(stream);
+                            } else {
+                                let peer = next_peer_id;
+                                next_peer_id += 1;
+                                let (directive_tx, directive_rx) =
+                                    mpsc::unbounded_channel::<InboundDirective>();
+                                inbound_peers.insert(peer, directive_tx);
+                                let metainfo = Arc::clone(&self.metainfo);
+                                let own_peer_id = self.config.peer_id;
+                                let config = self.config.clone();
+                                let piece_cmd_tx = piece_cmd_tx.clone();
+                                let storage = Arc::clone(&self.storage);
+                                let have_rx = have_tx.subscribe();
+                                let event_tx = inbound_event_tx.clone();
+                                let progress = Arc::clone(&self.progress);
+                                let cancel = cancel.clone();
+                                tokio::spawn(async move {
+                                    crate::peer::conn::run_inbound_task(
+                                        peer, stream, addr, metainfo, own_peer_id, config,
+                                        piece_cmd_tx, storage, have_rx, directive_rx, event_tx,
+                                        progress, cancel,
+                                    )
+                                    .await;
+                                });
+                            }
                         }
+                        // 入站通道关闭（共享监听路由被注销 / 监听任务结束）：不再轮询该分支。
+                        None => accept_enabled = false,
                     }
                 }
                 event = inbound_event_rx.recv() => {

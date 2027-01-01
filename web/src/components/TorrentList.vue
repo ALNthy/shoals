@@ -63,7 +63,10 @@ function confirmDelete(id: number): void {
           >
             <div
               class="progress-fill"
-              :class="{ done: t.state === 'done', failed: t.state === 'error' }"
+              :class="{
+                done: t.state === 'done' || t.state === 'seeding',
+                failed: t.state === 'error',
+              }"
               :style="{ width: formatPercent(t.progress) }"
             ></div>
           </div>
@@ -97,7 +100,10 @@ function confirmDelete(id: number): void {
             </button>
             <button
               v-else-if="
-                t.state === 'queued' || t.state === 'verifying' || t.state === 'downloading'
+                t.state === 'queued' ||
+                t.state === 'verifying' ||
+                t.state === 'downloading' ||
+                t.state === 'seeding'
               "
               class="btn ghost"
               @click="emit('pause', t.id)"

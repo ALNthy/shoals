@@ -14,6 +14,7 @@
 //! - M4：rqbit 做种 → `btd download`（小于 1 piece、整 2 piece、非整倍数三种尺寸）；
 //! - M5：多文件（含空文件、子目录、非 ASCII 文件名）逐文件内容一致；
 //! - M8：`btd --seed` 做种 → rqbit 完整下载；
+//! - M12：`btd serve` 共享监听做种 → rqbit 完整下载；
 //! - M9：rqbit 做种 → `btd` 通过 magnet（BEP 9/10 ut_metadata）下载；
 //! - M10：`udp://` tracker（BEP 15，本地 mock 转发到真实 rqbit 对端）；
 //! - M10：PEX（BEP 11）接收 —— rqbit 发来的 PEX 给 btd 带来新的 peer 并完成下载。
@@ -22,6 +23,7 @@
 //! 断开；PEX 测试按此特性设计转接 peer 持续有流量，不依赖修改 rqbit 参数。
 
 use std::fs;
+use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
@@ -434,6 +436,141 @@ fn btd_seeder_to_rqbit_download() {
     assert_eq!(
         fs::read(out_dir.join("big.bin")).expect("读回 rqbit 下载文件失败"),
         data
+    );
+}
+
+/// 向 `127.0.0.1:port` 发送一个简单 HTTP/1.1 请求并返回（状态码，响应体）。
+fn http_request(
+    port: u16,
+    method: &str,
+    path: &str,
+    content_type: Option<&str>,
+    body: &[u8],
+) -> (u16, String) {
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(10))
+        .expect("连接 btd serve HTTP 失败");
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+    let mut request = format!(
+        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\nContent-Length: {}\r\n",
+        body.len()
+    );
+    if let Some(ct) = content_type {
+        request.push_str(&format!("Content-Type: {ct}\r\n"));
+    }
+    request.push_str("\r\n");
+    stream
+        .write_all(request.as_bytes())
+        .expect("发送请求头失败");
+    stream.write_all(body).expect("发送请求体失败");
+    stream.flush().expect("flush 请求失败");
+    let mut response = Vec::new();
+    stream.read_to_end(&mut response).expect("读取响应失败");
+    let text = String::from_utf8_lossy(&response);
+    let (head, body) = text.split_once("\r\n\r\n").unwrap_or((text.as_ref(), ""));
+    let status = head
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse::<u16>().ok())
+        .unwrap_or(0);
+    (status, body.to_string())
+}
+
+// ---------------------------------------------------------------------------
+// M12：btd serve 共享监听做种 → rqbit 完整下载
+// ---------------------------------------------------------------------------
+
+#[test]
+#[ignore = "需要本机安装 rqbit（RQBIT_BIN 或 PATH）"]
+fn serve_seeder_to_rqbit_download() {
+    let Some(rqbit) = rqbit_binary() else {
+        eprintln!("跳过：未找到 rqbit（可设置 RQBIT_BIN）");
+        return;
+    };
+    let data = sample_data(3_000_000);
+    let torrent = build_single_torrent("served.bin", &data, 16384, None);
+    let dir = tempfile::tempdir().expect("创建临时目录失败");
+    let seed_dir = dir.path().join("seed");
+    fs::create_dir_all(&seed_dir).expect("创建种子目录失败");
+    fs::write(seed_dir.join("served.bin"), &data).expect("写入预置文件失败");
+    let torrent_path = write_torrent(dir.path(), "served.torrent", &torrent);
+
+    let http_port = free_port();
+    let bt_port = free_port();
+    let mut cmd = Command::new(btd_bin());
+    hide_console(&mut cmd);
+    cmd.arg("serve")
+        .args(["--port", &http_port.to_string()])
+        .args(["--listen-port", &bt_port.to_string()])
+        .arg("--out")
+        .arg(&seed_dir)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let _server = ChildGuard(cmd.spawn().expect("启动 btd serve 失败"));
+    wait_port(http_port, Duration::from_secs(30));
+    wait_port(bt_port, Duration::from_secs(30));
+
+    // 经 HTTP API 上传 torrent：预置完整数据 → 校验后进入 seeding。
+    let boundary = "----shoals-serve-boundary";
+    let mut body = Vec::new();
+    body.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"served.torrent\"\r\nContent-Type: application/x-bittorrent\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    body.extend_from_slice(&torrent);
+    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    let (status, response) = http_request(
+        http_port,
+        "POST",
+        "/api/v1/torrents",
+        Some(&format!("multipart/form-data; boundary={boundary}")),
+        &body,
+    );
+    assert_eq!(status, 201, "上传 torrent 应返回 201：{response}");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let (status, detail) = http_request(http_port, "GET", "/api/v1/torrents/1", None, &[]);
+        assert_eq!(status, 200, "查询详情应返回 200：{detail}");
+        if detail.contains("\"state\":\"seeding\"") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "等待进入 seeding 超时：{detail}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    // rqbit 从 btd serve 的共享 BT 端口完整下载。
+    let out_dir = dir.path().join("out");
+    fs::create_dir_all(&out_dir).expect("创建下载目录失败");
+    let mut rq = rqbit_command(&rqbit);
+    rq.args([
+        "--listen-port",
+        &free_port().to_string(),
+        "--listen-ip",
+        "127.0.0.1",
+    ])
+    .arg("download")
+    .arg("-o")
+    .arg(&out_dir)
+    .arg("--disable-http-api")
+    .arg("-e")
+    .args(["--initial-peers", &format!("127.0.0.1:{bt_port}")])
+    .arg(&torrent_path);
+    let output = run_with_timeout(rq, Duration::from_secs(120));
+    assert_success(&output);
+    assert_eq!(
+        fs::read(out_dir.join("served.bin")).expect("读回 rqbit 下载文件失败"),
+        data
+    );
+
+    // 下载结束后 serve 仍保持 seeding。
+    let (status, detail) = http_request(http_port, "GET", "/api/v1/torrents/1", None, &[]);
+    assert_eq!(status, 200, "查询详情应返回 200：{detail}");
+    assert!(
+        detail.contains("\"state\":\"seeding\""),
+        "serve 完成后应保持 seeding：{detail}"
     );
 }
 

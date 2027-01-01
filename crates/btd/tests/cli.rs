@@ -1022,6 +1022,8 @@ fn serve_cli_prints_port_and_serves_api_and_static() {
             "serve",
             "--port",
             "0",
+            "--listen-port",
+            "0",
             "--out",
             out_dir.to_str().expect("路径应为 UTF-8"),
         ])

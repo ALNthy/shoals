@@ -77,7 +77,8 @@ function onResumeClick(): void {
           live.state === 'paused' ||
           live.state === 'queued' ||
           live.state === 'verifying' ||
-          live.state === 'downloading'
+          live.state === 'downloading' ||
+          live.state === 'seeding'
         "
         class="detail-actions"
       >
@@ -96,7 +97,10 @@ function onResumeClick(): void {
       >
         <div
           class="progress-fill"
-          :class="{ done: live.state === 'done', failed: live.state === 'error' }"
+          :class="{
+            done: live.state === 'done' || live.state === 'seeding',
+            failed: live.state === 'error',
+          }"
           :style="{ width: formatPercent(live.progress) }"
         ></div>
       </div>
