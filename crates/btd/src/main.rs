@@ -1,11 +1,12 @@
 //! `btd`：BitTorrent 下载器的命令行入口。
 //!
-//! 已实现：`info`（M1，解析 `.torrent` 并展示元数据）、`peers`（M2，通过 HTTP(S) tracker 查询 peer）、
-//! `probe`（M3，对单个 peer 做握手 + 消息探测）、`download`（M4/M5，多 peer 下载与续传）。
-//! 其余子命令（`serve`）已注册但尚未实现，
-//! 调用时会明确提示「未实现」并以退出码 1 结束；各子命令计划见 `docs/plan.md` §6。
+//! 子命令：`info`（M1，解析 `.torrent` 并展示元数据）、`peers`（M2，通过 HTTP(S) tracker 查询 peer）、
+//! `probe`（M3，对单个 peer 做握手 + 消息探测）、`download`（M4/M5，多 peer 下载与续传）、
+//! `serve`（M6，本地守护进程 + HTTP API + 静态资源，见 [`serve`]）。
 
 #![forbid(unsafe_code)]
+
+mod serve;
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
@@ -55,8 +56,8 @@ enum Command {
     Probe(ProbeArgs),
     /// 下载 .torrent（M4 已实现：单 peer）
     Download(DownloadArgs),
-    /// 启动本地守护进程与 HTTP API（M6 实现）
-    Serve,
+    /// 启动本地守护进程与 HTTP API（M6 已实现）
+    Serve(serve::ServeArgs),
 }
 
 /// `btd peers` 的参数。
@@ -129,7 +130,7 @@ fn run(cli: Cli) -> Result<()> {
         Command::Peers(args) => cmd_peers(&args),
         Command::Probe(args) => cmd_probe(&args),
         Command::Download(args) => cmd_download(&args),
-        Command::Serve => bail!("未实现：btd serve，将在 M6 实现"),
+        Command::Serve(args) => serve::cmd_serve(&args),
     }
 }
 

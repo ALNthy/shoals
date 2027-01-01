@@ -54,21 +54,6 @@ fn help_lists_all_subcommands() {
     }
 }
 
-/// 尚未实现的子命令应明确提示「未实现」，stderr 以 `error:` 开头，退出码 1。
-#[test]
-fn unimplemented_subcommand_exits_1_with_error_prefix() {
-    let (code, _, stderr) = run(&["serve"]);
-    assert_eq!(code, Some(1), "未实现的子命令应退出 1");
-    assert!(
-        stderr.starts_with("error: "),
-        "stderr 应以 `error:` 开头，实际输出：\n{stderr}"
-    );
-    assert!(
-        stderr.contains("未实现"),
-        "stderr 应明确说明未实现，实际输出：\n{stderr}"
-    );
-}
-
 /// 未知子命令属于用法错误，退出码应为 2（clap 默认行为）。
 #[test]
 fn unknown_subcommand_exits_2() {
@@ -974,4 +959,110 @@ fn download_resumes_existing_data() {
         std::fs::read(out_dir.join("resume.bin")).expect("读回文件失败"),
         data
     );
+}
+
+// ---------- M6：btd serve ----------
+
+/// 通过原始 TCP 发一个 HTTP/1.1 GET（`Connection: close`），返回 `(状态码, 完整响应文本)`。
+fn http_get(addr: &str, path: &str) -> (u16, String) {
+    use std::io::{Read, Write};
+    use std::time::Duration;
+
+    let mut stream = std::net::TcpStream::connect(addr).expect("连接失败");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("设置读超时失败");
+    stream
+        .set_write_timeout(Some(Duration::from_secs(5)))
+        .expect("设置写超时失败");
+    let request = format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+    stream.write_all(request.as_bytes()).expect("写请求失败");
+    let mut response = String::new();
+    stream.read_to_string(&mut response).expect("读响应失败");
+    let status = response
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse::<u16>().ok())
+        .unwrap_or(0);
+    (status, response)
+}
+
+#[test]
+fn serve_without_out_exits_2() {
+    let (code, _, _) = run(&["serve"]);
+    assert_eq!(code, Some(2), "serve 缺少 --out 应退出 2");
+}
+
+#[test]
+fn serve_cli_prints_port_and_serves_api_and_static() {
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    let dir = tempfile::tempdir().expect("创建临时目录失败");
+    // 工作目录下的 web/dist 作为静态资源目录。
+    let dist = dir.path().join("web").join("dist");
+    std::fs::create_dir_all(&dist).expect("创建 web/dist 失败");
+    std::fs::write(dist.join("index.html"), "<html>shoals-ok</html>")
+        .expect("写入 index.html 失败");
+    let out_dir = dir.path().join("downloads");
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_btd"))
+        .args([
+            "serve",
+            "--port",
+            "0",
+            "--out",
+            out_dir.to_str().expect("路径应为 UTF-8"),
+        ])
+        .current_dir(dir.path())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("启动 btd serve 失败");
+
+    // 等待 stderr 出现 "listening on http://127.0.0.1:<port>"（--port 0 由系统分配）。
+    let stderr = child.stderr.take().expect("应捕获 stderr");
+    let (line_tx, line_rx) = mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        let reader = BufReader::new(stderr);
+        for line in reader.lines().map_while(Result::ok) {
+            if line_tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut addr = None;
+    while Instant::now() < deadline {
+        match line_rx.recv_timeout(Duration::from_millis(200)) {
+            Ok(line) => {
+                if let Some(found) = line.trim().strip_prefix("listening on http://") {
+                    addr = Some(found.to_string());
+                    break;
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    let addr = addr.expect("未在 10 秒内看到 listening 行");
+
+    // API 可用。
+    let (status, body) = http_get(&addr, "/api/v1/session");
+    assert_eq!(status, 200, "会话接口应返回 200：{body}");
+    assert!(body.contains("\"version\""), "会话响应应含 version：{body}");
+    let (status, body) = http_get(&addr, "/api/v1/torrents");
+    assert_eq!(status, 200, "列表接口应返回 200：{body}");
+    assert!(body.contains("[]"), "初始列表应为空数组：{body}");
+
+    // 静态资源可用（web/dist/index.html）。
+    let (status, body) = http_get(&addr, "/");
+    assert_eq!(status, 200, "静态首页应返回 200：{body}");
+    assert!(body.contains("<html>shoals-ok</html>"), "body：{body}");
+
+    let _ = child.kill();
+    let _ = child.wait();
 }

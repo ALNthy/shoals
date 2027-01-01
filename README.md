@@ -29,7 +29,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo run -p btd -- --help
 ```
 
-子命令：`info`（M1，已实现）、`peers`（M2，已实现）、`probe`（M3，已实现）、`download`（M4/M5，已实现：多 peer、多文件、续传）、`serve`（M6）。尚未实现的子命令会提示「未实现」并以退出码 1 结束。
+子命令：`info`（M1）、`peers`（M2）、`probe`（M3）、`download`（M4/M5：多 peer、多文件、续传）、`serve`（M6：本地守护进程 + HTTP API）——均已实现。
 
 下载（M5：多 peer、多文件、续传；`--peer` 可重复且可选，候选与 tracker 返回的 peers 合并）：
 
@@ -39,6 +39,20 @@ cargo run -p btd -- download <torrent> --out <dir> [--peer 127.0.0.1:6881 ...]
 
 - 输出目录已有数据时会先重校验（续传），只下载缺失/损坏的 piece；
 - 进度行与 tracing 日志写 stderr，完成时 stdout 输出一行结果；Ctrl-C 取消后已落盘的 piece 保留，可再次运行续传。
+
+## 守护进程与 HTTP API（serve）
+
+```bash
+cargo run -p btd -- serve --port 3030 --out <dir>
+```
+
+- 只监听 `127.0.0.1`（默认端口 3030；`--port 0` 由系统分配，启动时 stderr 打印 `listening on http://127.0.0.1:<port>`）；`--out` 为默认下载目录；同时托管 `web/dist` 静态资源（未知路径回退 `index.html`）。
+- API（前缀 `/api/v1`）：
+  - `GET /session`：版本与默认下载目录；
+  - `GET /torrents`：摘要列表；`POST /torrents`：multipart 上传 `.torrent`（字段 `file`，≤ 10 MiB）；
+  - `GET /torrents/{id}`：详情（摘要 + 文件列表）；`DELETE /torrents/{id}?delete_files=false`：移除；
+  - `GET /events`：SSE（1 Hz `snapshot` + 即时 `added`/`completed`/`error`/`removed`）。
+- pause/resume 尚未实现（`POST /torrents/{id}/pause|resume` 返回 501）；错误统一为 `{code, message}` JSON；校验 `Host`/`Origin` 只允许本机；Ctrl-C 优雅退出并取消所有任务。
 
 ## 生成测试夹具（fixturegen）
 
