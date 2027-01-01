@@ -267,7 +267,8 @@ code {
   border-color: rgba(78, 161, 255, 0.5);
 }
 
-.badge.state-done {
+.badge.state-done,
+.badge.state-seeding {
   color: var(--ok);
   border-color: rgba(63, 185, 80, 0.5);
 }

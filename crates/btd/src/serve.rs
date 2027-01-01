@@ -218,6 +218,7 @@ struct TorrentHandle {
     error: Mutex<Option<String>>,
     progress: OnceLock<Arc<Progress>>,
     down_bps: AtomicU64,
+    up_bps: AtomicU64,
     cancel: CancellationToken,
 }
 
@@ -234,6 +235,7 @@ impl TorrentHandle {
             error: Mutex::new(None),
             progress: OnceLock::new(),
             down_bps: AtomicU64::new(0),
+            up_bps: AtomicU64::new(0),
             cancel: CancellationToken::new(),
         }
     }
@@ -269,6 +271,12 @@ impl TorrentHandle {
             .map_or(0, |progress| progress.downloaded_bytes())
     }
 
+    fn uploaded_bytes(&self) -> u64 {
+        self.progress
+            .get()
+            .map_or(0, |progress| progress.uploaded_bytes())
+    }
+
     fn summary(&self) -> TorrentSummary {
         let downloaded_bytes = self.downloaded_bytes();
         let total_bytes = self.total_bytes;
@@ -288,7 +296,7 @@ impl TorrentHandle {
             downloaded_bytes,
             progress,
             down_bps: self.down_bps.load(Ordering::Relaxed),
-            up_bps: 0,
+            up_bps: self.up_bps.load(Ordering::Relaxed),
             peers,
             error: self.error_text(),
         }
@@ -379,6 +387,8 @@ struct Entry {
     join: JoinHandle<()>,
     /// 上次计算速度时的已校验字节数。
     last_bytes: u64,
+    /// 上次计算速度时的已上传字节数。
+    last_uploaded: u64,
     /// 上次计算速度的时刻。
     last_instant: Instant,
 }
@@ -535,6 +545,7 @@ async fn session_actor(
                                 handle,
                                 join,
                                 last_bytes: 0,
+                                last_uploaded: 0,
                                 last_instant: Instant::now(),
                             },
                         );
@@ -582,14 +593,21 @@ async fn session_actor(
                 let now = Instant::now();
                 for entry in entries.values_mut() {
                     let bytes = entry.handle.downloaded_bytes();
+                    let uploaded = entry.handle.uploaded_bytes();
                     let elapsed = now.duration_since(entry.last_instant).as_secs_f64();
-                    let bps = if elapsed > 0.0 && bytes >= entry.last_bytes {
-                        ((bytes - entry.last_bytes) as f64 / elapsed).round() as u64
-                    } else {
-                        0
+                    let rate = |current: u64, previous: u64| -> u64 {
+                        if elapsed > 0.0 && current >= previous {
+                            ((current - previous) as f64 / elapsed).round() as u64
+                        } else {
+                            0
+                        }
                     };
-                    entry.handle.down_bps.store(bps, Ordering::Relaxed);
+                    let down = rate(bytes, entry.last_bytes);
+                    let up = rate(uploaded, entry.last_uploaded);
+                    entry.handle.down_bps.store(down, Ordering::Relaxed);
+                    entry.handle.up_bps.store(up, Ordering::Relaxed);
                     entry.last_bytes = bytes;
+                    entry.last_uploaded = uploaded;
                     entry.last_instant = now;
                 }
                 let summaries: Vec<TorrentSummary> =

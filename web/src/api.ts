@@ -3,7 +3,7 @@
 // - SSE 订阅（`/api/v1/events`）：断线后按指数退避重连，并把连接状态回调给 UI。
 
 /** torrent 状态（与后端 `state` 字段一致）。 */
-export type TorrentState = 'queued' | 'verifying' | 'downloading' | 'done' | 'error'
+export type TorrentState = 'queued' | 'verifying' | 'downloading' | 'done' | 'seeding' | 'error'
 
 /** 摘要 DTO。 */
 export interface TorrentSummary {

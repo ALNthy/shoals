@@ -35,6 +35,8 @@ export function stateLabel(state: string): string {
       return '下载中'
     case 'done':
       return '已完成'
+    case 'seeding':
+      return '做种中'
     case 'error':
       return '出错'
     default:

@@ -129,6 +129,13 @@ fn piece_len(total_length: u64, piece_length: u32, index: u32) -> u32 {
     remaining.min(u64::from(piece_length)) as u32
 }
 
+/// 第 `index` 个 piece 的期望长度（最后一个 piece 可能不足 `piece_length`）。
+///
+/// 供做种端校验入站请求（`docs/plan.md` §3.4）与引擎内部使用。
+pub fn piece_len_at(total_length: u64, piece_length: u32, index: u32) -> u32 {
+    piece_len(total_length, piece_length, index)
+}
+
 /// piece 内从 `begin` 开始的块应有的长度；`begin >= piece_len` 时返回 `None`。
 fn block_length(piece_len: u32, begin: u32) -> Option<u32> {
     if begin >= piece_len {

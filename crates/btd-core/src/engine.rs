@@ -19,7 +19,7 @@
 //!
 //! 日志：core 只发出 `tracing` 事件（`info_hash`/`peer`/`piece` 字段），由 `btd` 初始化 subscriber。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
@@ -58,8 +58,17 @@ pub struct EngineConfig {
     pub peer_id: [u8; 20],
     /// 额外的候选 peer（CLI `--peer`），与 tracker 返回的候选合并。
     pub extra_peers: Vec<SocketAddr>,
-    /// announce 时声称的监听端口（M5 无入站，仅上报）。
-    pub listen_port: u16,
+    /// 入站监听端口：`Some(port)` 时绑定 `0.0.0.0:port` 接受入站连接（做种）；
+    /// `port == 0` 由系统分配；`None` 不监听。announce 时上报实际绑定的端口（未监听时上报 6881）。
+    pub listen_port: Option<u16>,
+    /// 下载完成后是否继续做种（保持监听、入站服务与 tracker 周期 announce）直到取消。
+    pub seed_after_complete: bool,
+    /// 入站并发连接上限。
+    pub max_inbound_peers: usize,
+    /// 做种时同时 unchoke 的入站 peer 上限（`docs/plan.md` §6 M8：最多 4 个）。
+    pub max_unchoked_inbound: usize,
+    /// 做种时 unchoke 的周期轮换间隔。
+    pub unchoke_rotate_interval: Duration,
     /// announce 的 `numwant`。
     pub numwant: u32,
     /// TCP 连接超时。
@@ -103,7 +112,11 @@ impl Default for EngineConfig {
         Self {
             peer_id: [0u8; 20],
             extra_peers: Vec::new(),
-            listen_port: tracker::DEFAULT_PORT,
+            listen_port: None,
+            seed_after_complete: false,
+            max_inbound_peers: 30,
+            max_unchoked_inbound: 4,
+            unchoke_rotate_interval: Duration::from_secs(30),
             numwant: tracker::DEFAULT_NUMWANT,
             connect_timeout: CONNECT_TIMEOUT,
             handshake_timeout: HANDSHAKE_TIMEOUT,
@@ -133,6 +146,7 @@ pub struct Progress {
     pieces_done: AtomicU32,
     downloaded_bytes: AtomicU64,
     received_bytes: AtomicU64,
+    uploaded_bytes: AtomicU64,
     peers_connected: AtomicUsize,
 }
 
@@ -157,9 +171,29 @@ impl Progress {
         self.received_bytes.load(Ordering::Relaxed)
     }
 
-    /// 当前已连接的 peer 数。
+    /// 已经由做种（入站连接）发出的块字节总数。
+    pub fn uploaded_bytes(&self) -> u64 {
+        self.uploaded_bytes.load(Ordering::Relaxed)
+    }
+
+    /// 当前已连接的 peer 数（含出站下载连接与入站做种连接）。
     pub fn peers_connected(&self) -> usize {
         self.peers_connected.load(Ordering::Relaxed)
+    }
+
+    /// 连接建立：已连接 peer 计数 +1（供 peer 任务内部使用）。
+    pub(crate) fn peer_connected(&self) {
+        self.peers_connected.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// 连接断开：已连接 peer 计数 -1（供 peer 任务内部使用）。
+    pub(crate) fn peer_disconnected(&self) {
+        self.peers_connected.fetch_sub(1, Ordering::Relaxed);
+    }
+
+    /// 累加做种发出的块字节数（供入站任务内部使用）。
+    pub(crate) fn add_uploaded_bytes(&self, bytes: u64) {
+        self.uploaded_bytes.fetch_add(bytes, Ordering::Relaxed);
     }
 }
 
@@ -190,6 +224,15 @@ pub enum EngineError {
     /// 没有任何可用 peer（候选全部拉黑且没有 tracker 继续提供候选）。
     #[error("没有可用的 peer")]
     NoPeers,
+    /// 绑定入站监听端口失败（见 [`EngineConfig::listen_port`]）。
+    #[error("监听 {addr} 失败：{source}")]
+    Listen {
+        /// 尝试绑定的地址。
+        addr: SocketAddr,
+        /// 底层 IO 错误。
+        #[source]
+        source: std::io::Error,
+    },
     /// 某个 piece 的校验失败次数达到上限。
     #[error("piece {index} 校验失败次数过多（已重试 {attempts} 次）")]
     PieceFailed {
@@ -251,6 +294,11 @@ pub(crate) enum PieceCommand {
         peer: PeerId,
         /// 超时的请求。
         request: BlockRequest,
+    },
+    /// 查询当前已拥有的位图（做种端发送 bitfield 用）。
+    GetOwned {
+        /// 回复通道。
+        reply: oneshot::Sender<Bitfield>,
     },
 }
 
@@ -329,6 +377,8 @@ enum TrackerEvent {
 
 /// engine 内部：主循环 → tracker 任务的指令。
 enum TrackerCommand {
+    /// 下载完成：发一次 `completed` 并继续周期 announce（做种中，不停止）。
+    Completed,
     /// 结束：可选先发 `completed`，随后一定发 `stopped`。
     Stop { completed: bool },
 }
@@ -357,6 +407,97 @@ pub struct TorrentEngine {
     initial_owned: Bitfield,
     /// 启动重校验即已拥有的 piece 数。
     resumed_pieces: u32,
+}
+
+/// engine 内部：主循环 → 入站（做种）连接任务的指令。
+pub(crate) enum InboundDirective {
+    /// 解除对该 peer 的 choke，开始允许 request。
+    Unchoke,
+    /// 对该 peer 重新 choke，忽略其 request。
+    Choke,
+    /// 断开并退出任务。
+    Shutdown,
+}
+
+/// engine 内部：入站（做种）连接任务 → 主循环的事件。
+pub(crate) enum InboundEvent {
+    /// 对端发来 interested。
+    Interested {
+        /// peer 标识。
+        peer: PeerId,
+    },
+    /// 入站连接任务结束（已断开）。
+    Closed {
+        /// peer 标识。
+        peer: PeerId,
+    },
+}
+
+/// 做种的 unchoke 调度（`docs/plan.md` §6 M8：简单 unchoke，最多 4 个，周期轮换）。
+///
+/// 纯状态机：FIFO 记录当前 unchoked 的 peer 与排队等待的 interested peer；
+/// 有空槽时 interested 立即 unchoke，满员时排队；周期轮换把最老的 unchoked 换出、
+/// 最老的等待者换入；unchoked 断开时立即从等待队列补位。
+#[derive(Debug)]
+struct UnchokeScheduler {
+    /// 同时 unchoke 的上限。
+    max_unchoked: usize,
+    /// 已 unchoke 的 peer（队首最老）。
+    unchoked: VecDeque<PeerId>,
+    /// 已 interested 但尚未 unchoke 的 peer（队首最早等待）。
+    waiting: VecDeque<PeerId>,
+}
+
+impl UnchokeScheduler {
+    fn new(max_unchoked: usize) -> Self {
+        Self {
+            max_unchoked: max_unchoked.max(1),
+            unchoked: VecDeque::new(),
+            waiting: VecDeque::new(),
+        }
+    }
+
+    /// 记录 peer 的 interested：有空槽时立即 unchoke（返回 `true`），否则排队（返回 `false`）。
+    /// 已在 unchoked/waiting 中的 peer 重复 interested 返回 `false`。
+    fn on_interested(&mut self, peer: PeerId) -> bool {
+        if self.unchoked.contains(&peer) || self.waiting.contains(&peer) {
+            return false;
+        }
+        if self.unchoked.len() < self.max_unchoked {
+            self.unchoked.push_back(peer);
+            true
+        } else {
+            self.waiting.push_back(peer);
+            false
+        }
+    }
+
+    /// peer 断开：移出 unchoked/waiting；若空出槽位且有等待者，返回应立即 unchoke 的 peer。
+    fn on_closed(&mut self, peer: PeerId) -> Option<PeerId> {
+        self.waiting.retain(|p| *p != peer);
+        let position = self.unchoked.iter().position(|p| *p == peer)?;
+        self.unchoked.remove(position);
+        let next = self.waiting.pop_front()?;
+        self.unchoked.push_back(next);
+        Some(next)
+    }
+
+    /// 周期轮换：若有等待者，choke 最老的 unchoked 并 unchoke 最老的等待者。
+    ///
+    /// 返回需要下发指令的 `(peer, 是否 unchoke)` 列表（被换出的 peer 回到等待队列尾部）。
+    fn rotate(&mut self) -> Vec<(PeerId, bool)> {
+        let Some(next) = self.waiting.pop_front() else {
+            return Vec::new();
+        };
+        let mut actions = Vec::new();
+        if let Some(oldest) = self.unchoked.pop_front() {
+            actions.push((oldest, false));
+            self.waiting.push_back(oldest);
+        }
+        self.unchoked.push_back(next);
+        actions.push((next, true));
+        actions
+    }
 }
 
 impl TorrentEngine {
@@ -390,6 +531,7 @@ impl TorrentEngine {
             pieces_done: AtomicU32::new(resumed_pieces),
             downloaded_bytes: AtomicU64::new(initial_owned_bytes),
             received_bytes: AtomicU64::new(0),
+            uploaded_bytes: AtomicU64::new(0),
             peers_connected: AtomicUsize::new(0),
         });
         Ok(Self {
@@ -409,14 +551,19 @@ impl TorrentEngine {
 
     /// 运行下载直到完成、出错或被 `cancel` 取消。
     ///
-    /// - 启动时如果全部 piece 已拥有（续传完整），直接返回成功，不进行任何网络活动；
+    /// - 启动时如果全部 piece 已拥有：未开启 `seed_after_complete` 时直接返回成功；
+    ///   开启时跳过下载直接进入做种。
+    /// - `listen_port` 为 `Some` 时绑定 `0.0.0.0:port` 接受入站连接：下载期间即可向入站 peer
+    ///   提供已拥有的 piece；`seed_after_complete` 时下载完成后保持做种（继续监听、继续响应
+    ///   request、tracker 继续周期 announce）直到被取消，取消时返回 `Ok(stats)`。
     /// - tracker（若有）在开始时 announce `event=started`，按 interval 周期 announce，
-    ///   完成时 announce `completed`，结束时 announce `stopped`；
-    /// - 全部 tracker 失败且没有可用候选时返回 [`EngineError::NoPeers`]，不会挂起；
-    /// - 被取消（或出错）时向所有 peer 发送断开指令并尽力 announce `stopped`，
+    ///   完成时 announce `completed`，结束时 announce `stopped`。
+    /// - 全部 tracker 失败且没有可用候选时返回 [`EngineError::NoPeers`]，不会挂起。
+    /// - 非做种状态下被取消（或出错）时向所有 peer 发送断开指令并尽力 announce `stopped`，
     ///   已落盘的 piece 保留，下一次 `new` 会重校验并跳过它们（续传）。
     pub async fn run(&self, cancel: CancellationToken) -> Result<DownloadStats, EngineError> {
-        if self.initial_owned.count() == self.metainfo.piece_count {
+        let all_owned = self.initial_owned.count() == self.metainfo.piece_count;
+        if all_owned && !self.config.seed_after_complete {
             return Ok(DownloadStats {
                 total_bytes: self.metainfo.total_length,
                 pieces: self.metainfo.piece_count,
@@ -426,18 +573,65 @@ impl TorrentEngine {
             });
         }
         let info_hash_hex = hex::encode(self.metainfo.info_hash);
-        tracing::info!(
-            info_hash = %info_hash_hex,
-            pieces = self.metainfo.piece_count,
-            resumed = self.resumed_pieces,
-            "开始下载"
-        );
+        // 初始数据即完整且要求做种：跳过下载直接进入做种。
+        let mut seeding = all_owned;
+        if seeding {
+            tracing::info!(info_hash = %info_hash_hex, "已有数据完整，直接进入做种");
+        } else {
+            tracing::info!(
+                info_hash = %info_hash_hex,
+                pieces = self.metainfo.piece_count,
+                resumed = self.resumed_pieces,
+                "开始下载"
+            );
+        }
+
+        // ---- 入站监听（可选；绑定 0.0.0.0:port，port = 0 由系统分配） ----
+        let (inbound_tx, mut inbound_rx) =
+            mpsc::unbounded_channel::<(tokio::net::TcpStream, SocketAddr)>();
+        let mut claimed_port = tracker::DEFAULT_PORT;
+        let accept_task = match self.config.listen_port {
+            Some(port) => {
+                let bind_addr = SocketAddr::from(([0, 0, 0, 0], port));
+                let listener =
+                    tokio::net::TcpListener::bind(bind_addr)
+                        .await
+                        .map_err(|source| EngineError::Listen {
+                            addr: bind_addr,
+                            source,
+                        })?;
+                let local = listener
+                    .local_addr()
+                    .map_err(|source| EngineError::Listen {
+                        addr: bind_addr,
+                        source,
+                    })?;
+                claimed_port = local.port();
+                tracing::info!(info_hash = %info_hash_hex, port = claimed_port, "入站监听已启动");
+                Some(tokio::spawn(async move {
+                    loop {
+                        match listener.accept().await {
+                            Ok((stream, addr)) => {
+                                if inbound_tx.send((stream, addr)).is_err() {
+                                    break;
+                                }
+                            }
+                            Err(err) => tracing::debug!(error = %err, "accept 入站连接失败"),
+                        }
+                    }
+                }))
+            }
+            None => None,
+        };
+        let accept_enabled = accept_task.is_some();
+        let mut accept_task = accept_task;
 
         // ---- 通道与任务 ----
         let (piece_cmd_tx, piece_cmd_rx) = mpsc::channel::<PieceCommand>(256);
         let (piece_event_tx, mut piece_event_rx) = mpsc::unbounded_channel::<PieceEvent>();
         let (have_tx, _) = broadcast::channel::<u32>(1024);
         let (peer_event_tx, mut peer_event_rx) = mpsc::unbounded_channel::<PeerEvent>();
+        let (inbound_event_tx, mut inbound_event_rx) = mpsc::unbounded_channel::<InboundEvent>();
         let (tracker_event_tx, mut tracker_event_rx) = mpsc::unbounded_channel::<TrackerEvent>();
 
         let piece_manager = PieceManager::new(
@@ -454,6 +648,8 @@ impl TorrentEngine {
             Arc::clone(&self.progress),
             info_hash_hex.clone(),
             self.config.lease_check_interval,
+            // 做种模式下 actor 需要在完成后继续存活，供入站连接查询位图。
+            self.config.seed_after_complete,
         ));
 
         // tracker 任务（有 tracker 时才启动）。
@@ -462,7 +658,7 @@ impl TorrentEngine {
         let mut tracker_cmd_tx: Option<mpsc::Sender<TrackerCommand>> = None;
         let mut tracker_handle: Option<tokio::task::JoinHandle<()>> = None;
         if tracker_alive {
-            let (cmd_tx, cmd_rx) = mpsc::channel::<TrackerCommand>(4);
+            let (cmd_tx, cmd_rx) = mpsc::channel::<TrackerCommand>(8);
             let mut params = AnnounceParams::new(
                 self.metainfo.info_hash,
                 self.config.peer_id,
@@ -470,7 +666,7 @@ impl TorrentEngine {
                     .total_length
                     .saturating_sub(self.progress.downloaded_bytes.load(Ordering::Relaxed)),
             );
-            params.port = self.config.listen_port;
+            params.port = claimed_port;
             params.numwant = self.config.numwant;
             let handle = tokio::spawn(tracker_task(
                 trackers,
@@ -483,6 +679,12 @@ impl TorrentEngine {
             tracker_cmd_tx = Some(cmd_tx);
             tracker_handle = Some(handle);
         }
+        if seeding {
+            // 初始即完整：在 started 之后补发 completed，tracker 任务保持存活。
+            if let Some(tx) = &tracker_cmd_tx {
+                let _ = tx.send(TrackerCommand::Completed).await;
+            }
+        }
 
         // ---- 主循环状态 ----
         let mut manager = PeerManager::with_limits(
@@ -494,6 +696,12 @@ impl TorrentEngine {
         );
         manager.add_peers(self.config.extra_peers.iter().copied());
         let mut peers: HashMap<PeerId, PeerRuntime> = HashMap::new();
+        let mut inbound_peers: HashMap<PeerId, mpsc::UnboundedSender<InboundDirective>> =
+            HashMap::new();
+        let mut unchoke = UnchokeScheduler::new(self.config.max_unchoked_inbound);
+        let mut rotate_ticker = tokio::time::interval(self.config.unchoke_rotate_interval);
+        rotate_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        rotate_ticker.tick().await; // 第一次立即触发，跳过
         let mut next_peer_id: PeerId = 1;
         let mut peers_used: HashSet<SocketAddr> = HashSet::new();
         let mut ticker = tokio::time::interval(self.config.scheduler_tick);
@@ -501,46 +709,53 @@ impl TorrentEngine {
         ticker.tick().await; // 第一次 tick 立即触发，先消费掉
 
         loop {
-            // 有空余名额且候选可用时发起拨号（每个 peer 一个连接任务）。
-            while let Some(addr) = manager.next_dial(Instant::now()) {
-                let peer = next_peer_id;
-                next_peer_id += 1;
-                let (directive_tx, directive_rx) = mpsc::unbounded_channel::<PeerDirective>();
-                peers.insert(
-                    peer,
-                    PeerRuntime {
-                        addr,
-                        directive_tx,
-                        connected: false,
-                    },
-                );
-                let metainfo = Arc::clone(&self.metainfo);
-                let own_peer_id = self.config.peer_id;
-                let config = self.config.clone();
-                let piece_cmd_tx = piece_cmd_tx.clone();
-                let have_rx = have_tx.subscribe();
-                let event_tx = peer_event_tx.clone();
-                let cancel = cancel.clone();
-                tokio::spawn(async move {
-                    crate::peer::conn::run_peer_task(
+            // 做种后不再发起新的出站拨号。
+            if !seeding {
+                while let Some(addr) = manager.next_dial(Instant::now()) {
+                    let peer = next_peer_id;
+                    next_peer_id += 1;
+                    let (directive_tx, directive_rx) = mpsc::unbounded_channel::<PeerDirective>();
+                    peers.insert(
                         peer,
-                        addr,
-                        metainfo,
-                        own_peer_id,
-                        config,
-                        piece_cmd_tx,
-                        have_rx,
-                        directive_rx,
-                        event_tx,
-                        cancel,
-                    )
-                    .await;
-                });
+                        PeerRuntime {
+                            addr,
+                            directive_tx,
+                            connected: false,
+                        },
+                    );
+                    let metainfo = Arc::clone(&self.metainfo);
+                    let own_peer_id = self.config.peer_id;
+                    let config = self.config.clone();
+                    let piece_cmd_tx = piece_cmd_tx.clone();
+                    let have_rx = have_tx.subscribe();
+                    let event_tx = peer_event_tx.clone();
+                    let cancel = cancel.clone();
+                    tokio::spawn(async move {
+                        crate::peer::conn::run_peer_task(
+                            peer,
+                            addr,
+                            metainfo,
+                            own_peer_id,
+                            config,
+                            piece_cmd_tx,
+                            have_rx,
+                            directive_rx,
+                            event_tx,
+                            cancel,
+                        )
+                        .await;
+                    });
+                }
             }
 
-            // 没有任何连接、没有可再拨的候选、tracker 也不会再提供候选 → 失败返回，不挂起。
-            if manager.active_count() == 0 && !manager.has_future_candidates() && !tracker_alive {
-                shutdown_peers(&peers);
+            // 没有任何连接、没有可再拨的候选、tracker 也不会再提供候选 → 失败返回，不挂起
+            // （做种阶段已有完整数据，不适用此检查）。
+            if !seeding
+                && manager.active_count() == 0
+                && !manager.has_future_candidates()
+                && !tracker_alive
+            {
+                stop_all_connections(&peers, &inbound_peers, &mut accept_task);
                 stop_tracker(&mut tracker_cmd_tx, &mut tracker_handle, false).await;
                 actor_handle.abort();
                 return Err(EngineError::NoPeers);
@@ -549,14 +764,89 @@ impl TorrentEngine {
             tokio::select! {
                 biased;
                 _ = cancel.cancelled() => {
-                    shutdown_peers(&peers);
+                    stop_all_connections(&peers, &inbound_peers, &mut accept_task);
                     stop_tracker(&mut tracker_cmd_tx, &mut tracker_handle, false).await;
                     actor_handle.abort();
+                    if seeding {
+                        // 做种被取消：正常结束。
+                        let pieces = self.metainfo.piece_count;
+                        let resumed = self.resumed_pieces;
+                        return Ok(DownloadStats {
+                            total_bytes: self.metainfo.total_length,
+                            pieces,
+                            resumed_pieces: resumed,
+                            downloaded_pieces: pieces - resumed,
+                            peers_used: peers_used.len(),
+                        });
+                    }
                     return Err(EngineError::Cancelled);
+                }
+                accepted = inbound_rx.recv(), if accept_enabled => {
+                    if let Some((stream, addr)) = accepted {
+                        if inbound_peers.len() >= self.config.max_inbound_peers {
+                            tracing::debug!(info_hash = %info_hash_hex, peer = %addr, "入站连接已达上限，拒绝");
+                            drop(stream);
+                        } else {
+                            let peer = next_peer_id;
+                            next_peer_id += 1;
+                            let (directive_tx, directive_rx) =
+                                mpsc::unbounded_channel::<InboundDirective>();
+                            inbound_peers.insert(peer, directive_tx);
+                            let metainfo = Arc::clone(&self.metainfo);
+                            let own_peer_id = self.config.peer_id;
+                            let config = self.config.clone();
+                            let piece_cmd_tx = piece_cmd_tx.clone();
+                            let storage = Arc::clone(&self.storage);
+                            let have_rx = have_tx.subscribe();
+                            let event_tx = inbound_event_tx.clone();
+                            let progress = Arc::clone(&self.progress);
+                            let cancel = cancel.clone();
+                            tokio::spawn(async move {
+                                crate::peer::conn::run_inbound_task(
+                                    peer, stream, addr, metainfo, own_peer_id, config,
+                                    piece_cmd_tx, storage, have_rx, directive_rx, event_tx,
+                                    progress, cancel,
+                                )
+                                .await;
+                            });
+                        }
+                    }
+                }
+                event = inbound_event_rx.recv() => {
+                    match event {
+                        Some(InboundEvent::Interested { peer }) => {
+                            if unchoke.on_interested(peer) {
+                                if let Some(tx) = inbound_peers.get(&peer) {
+                                    let _ = tx.send(InboundDirective::Unchoke);
+                                }
+                            }
+                        }
+                        Some(InboundEvent::Closed { peer }) => {
+                            inbound_peers.remove(&peer);
+                            if let Some(promoted) = unchoke.on_closed(peer) {
+                                if let Some(tx) = inbound_peers.get(&promoted) {
+                                    let _ = tx.send(InboundDirective::Unchoke);
+                                }
+                            }
+                        }
+                        None => {}
+                    }
+                }
+                _ = rotate_ticker.tick() => {
+                    // 周期轮换 unchoke：choke 最老的 unchoked，unchoke 最早等待的 peer。
+                    for (peer, make_unchoke) in unchoke.rotate() {
+                        if let Some(tx) = inbound_peers.get(&peer) {
+                            let _ = tx.send(if make_unchoke {
+                                InboundDirective::Unchoke
+                            } else {
+                                InboundDirective::Choke
+                            });
+                        }
+                    }
                 }
                 event = piece_event_rx.recv() => {
                     let Some(event) = event else {
-                        shutdown_peers(&peers);
+                        stop_all_connections(&peers, &inbound_peers, &mut accept_task);
                         stop_tracker(&mut tracker_cmd_tx, &mut tracker_handle, false).await;
                         return Err(EngineError::Internal("PieceManager 意外退出".to_string()));
                     };
@@ -575,13 +865,26 @@ impl TorrentEngine {
                                 }
                             }
                             if exhausted {
-                                shutdown_peers(&peers);
+                                stop_all_connections(&peers, &inbound_peers, &mut accept_task);
                                 stop_tracker(&mut tracker_cmd_tx, &mut tracker_handle, false).await;
                                 return Err(EngineError::PieceFailed { index, attempts });
                             }
                         }
                         PieceEvent::Completed => {
-                            shutdown_peers(&peers);
+                            if seeding {
+                                continue;
+                            }
+                            if self.config.seed_after_complete {
+                                // 进入做种：关闭出站下载连接，保留监听/入站/actor/tracker。
+                                seeding = true;
+                                shutdown_peers(&peers);
+                                if let Some(tx) = &tracker_cmd_tx {
+                                    let _ = tx.send(TrackerCommand::Completed).await;
+                                }
+                                tracing::info!(info_hash = %info_hash_hex, "下载完成，进入做种");
+                                continue;
+                            }
+                            stop_all_connections(&peers, &inbound_peers, &mut accept_task);
                             stop_tracker(&mut tracker_cmd_tx, &mut tracker_handle, true).await;
                             let pieces = self.metainfo.piece_count;
                             let resumed = self.resumed_pieces;
@@ -594,7 +897,7 @@ impl TorrentEngine {
                             });
                         }
                         PieceEvent::Fatal(message) => {
-                            shutdown_peers(&peers);
+                            stop_all_connections(&peers, &inbound_peers, &mut accept_task);
                             stop_tracker(&mut tracker_cmd_tx, &mut tracker_handle, false).await;
                             return Err(EngineError::Internal(message));
                         }
@@ -642,7 +945,7 @@ impl TorrentEngine {
                 event = tracker_event_rx.recv(), if tracker_alive => {
                     match event {
                         Some(TrackerEvent::Peers(new_peers)) => {
-                            if !new_peers.is_empty() {
+                            if !seeding && !new_peers.is_empty() {
                                 manager.add_peers(new_peers);
                             }
                         }
@@ -692,6 +995,21 @@ fn shutdown_peers(peers: &HashMap<PeerId, PeerRuntime>) {
     }
 }
 
+/// 关闭全部出站与入站连接，并停止接受新的入站连接（释放监听端口）。
+fn stop_all_connections(
+    peers: &HashMap<PeerId, PeerRuntime>,
+    inbound_peers: &HashMap<PeerId, mpsc::UnboundedSender<InboundDirective>>,
+    accept_task: &mut Option<tokio::task::JoinHandle<()>>,
+) {
+    shutdown_peers(peers);
+    for tx in inbound_peers.values() {
+        let _ = tx.send(InboundDirective::Shutdown);
+    }
+    if let Some(handle) = accept_task.take() {
+        handle.abort();
+    }
+}
+
 /// 把 cancel 通知路由到对应的 peer 任务。
 fn route_cancels(peers: &HashMap<PeerId, PeerRuntime>, cancels: Vec<CancelNotice>) {
     for notice in cancels {
@@ -729,6 +1047,7 @@ async fn piece_actor(
     progress: Arc<Progress>,
     info_hash_hex: String,
     lease_check_interval: Duration,
+    keep_running_after_complete: bool,
 ) {
     let mut lease_tick = tokio::time::interval(lease_check_interval);
     lease_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -795,7 +1114,10 @@ async fn piece_actor(
                                 let _ = event_tx.send(PieceEvent::PieceVerified { index });
                                 if pm.is_complete() {
                                     let _ = event_tx.send(PieceEvent::Completed);
-                                    return;
+                                    // 做种模式下 actor 保持运行（入站连接还要查询位图/读取拥有状态）。
+                                    if !keep_running_after_complete {
+                                        return;
+                                    }
                                 }
                             }
                             BlockOutcome::PieceFailed { index, attempts, exhausted, cancels } => {
@@ -811,6 +1133,9 @@ async fn piece_actor(
                         }
                     }
                     PieceCommand::BlockTimeout { peer, request } => pm.on_block_timeout(peer, request),
+                    PieceCommand::GetOwned { reply } => {
+                        let _ = reply.send(pm.owned().clone());
+                    }
                 }
             }
             _ = lease_tick.tick() => {
@@ -896,6 +1221,14 @@ async fn tracker_task(
         tokio::select! {
             cmd = cmd_rx.recv() => {
                 match cmd {
+                    Some(TrackerCommand::Completed) => {
+                        // 做种模式：下载完成只发一次 completed，之后继续周期 announce。
+                        params.event = Some(AnnounceEvent::Completed);
+                        let (peers, _, _) =
+                            announce_round(&client, &trackers, &params, announce_timeout).await;
+                        let _ = event_tx.send(TrackerEvent::Peers(peers));
+                        params.event = None;
+                    }
                     Some(TrackerCommand::Stop { completed: done }) => {
                         completed = done;
                         break;
@@ -936,7 +1269,7 @@ mod tests {
     use crate::bencode::Node;
     use crate::metainfo::FileEntry;
     use crate::peer::bitfield::Bitfield;
-    use crate::peer::handshake::{HANDSHAKE_LEN, Handshake};
+    use crate::peer::handshake::{self, HANDSHAKE_LEN, Handshake};
     use crate::peer::message::{self, Message};
 
     /// 生成确定性源数据（与 fixturegen 相同的公式）。
@@ -1837,5 +2170,489 @@ mod tests {
             matches!(result, Err(EngineError::NoPeers)),
             "实际：{result:?}"
         );
+    }
+    // ---------- M8：做种（入站 + unchoke） ----------
+
+    /// 预选一个空闲的本地端口（绑定后立即释放，供引擎监听测试使用）。
+    fn pick_free_port() -> u16 {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("绑定失败");
+        listener.local_addr().expect("获取地址失败").port()
+    }
+
+    /// 等待引擎的做种端口可连接（最多 3 秒）。
+    async fn wait_port_ready(addr: SocketAddr) {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if tokio::net::TcpStream::connect(addr).await.is_ok() {
+                return;
+            }
+            assert!(Instant::now() < deadline, "做种端口未就绪：{addr}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    #[test]
+    fn unchoke_scheduler_limits_and_rotates() {
+        let mut scheduler = UnchokeScheduler::new(4);
+        // 前 4 个 interested 立即 unchoke；第 5 个排队；重复 interested 返回 false。
+        for peer in 1..=4u64 {
+            assert!(scheduler.on_interested(peer), "peer {peer} 应被 unchoke");
+        }
+        assert!(!scheduler.on_interested(5), "满员后应排队");
+        assert!(!scheduler.on_interested(1), "重复 interested 不应重复计数");
+
+        // 轮换：最老的 1 被 choke（回到等待队列尾部），等待的 5 被 unchoke。
+        assert_eq!(scheduler.rotate(), vec![(1, false), (5, true)]);
+        // 再来一个 interested 排队；下一次轮换：2 被 choke、1（等待最久）被 unchoke。
+        assert!(!scheduler.on_interested(6));
+        assert_eq!(scheduler.rotate(), vec![(2, false), (1, true)]);
+        // 断开一个 unchoked（3）：立即由等待队列最前面的 6 补位。
+        assert_eq!(scheduler.on_closed(3), Some(6));
+        // 断开一个 unchoked（1）：由等待的 2 补位。
+        assert_eq!(scheduler.on_closed(1), Some(2));
+        // 等待队列已空：再断开 unchoked 不会补位。
+        assert_eq!(scheduler.on_closed(4), None);
+        // 断开未知 peer 是无操作。
+        assert_eq!(scheduler.on_closed(999), None);
+    }
+
+    /// 测试用下载端：连接做种端，握手、interested、等待 unchoke，请求全部块并组装数据。
+    async fn leecher_download(addr: SocketAddr, meta: &Metainfo) -> Vec<u8> {
+        let mut stream = TcpStream::connect(addr).await.expect("连接做种端失败");
+        let own_peer_id = [0x77u8; 20];
+        stream
+            .write_all(&Handshake::new(meta.info_hash, own_peer_id).encode())
+            .await
+            .expect("发送握手失败");
+        stream.flush().await.expect("flush 失败");
+        handshake::read_handshake(&mut stream, &meta.info_hash, &own_peer_id)
+            .await
+            .expect("读取握手失败");
+        message::write_message(&mut stream, &Message::Interested)
+            .await
+            .expect("发送 interested 失败");
+        let mut unchoked = false;
+        while !unchoked {
+            let msg =
+                tokio::time::timeout(Duration::from_secs(3), message::read_message(&mut stream))
+                    .await
+                    .expect("等待 unchoke 超时")
+                    .expect("读取消息失败");
+            if let Message::Unchoke = msg {
+                unchoked = true;
+            }
+        }
+        // 请求所有 piece 的所有块（测试数据量小，一次性流水线发送）。
+        let block_size = crate::BLOCK_SIZE;
+        let mut requests = Vec::new();
+        for index in 0..meta.piece_count {
+            let plen = crate::piece::piece_len_at(meta.total_length, meta.piece_length, index);
+            let mut begin = 0u32;
+            while begin < plen {
+                let length = (plen - begin).min(block_size);
+                requests.push((index, begin, length));
+                begin += length;
+            }
+        }
+        for &(index, begin, length) in &requests {
+            message::write_message(
+                &mut stream,
+                &Message::Request {
+                    index,
+                    begin,
+                    length,
+                },
+            )
+            .await
+            .expect("发送 request 失败");
+        }
+        let mut data = vec![0u8; meta.total_length as usize];
+        let mut received = 0u64;
+        while received < meta.total_length {
+            let msg =
+                tokio::time::timeout(Duration::from_secs(3), message::read_message(&mut stream))
+                    .await
+                    .expect("等待 piece 超时")
+                    .expect("读取 piece 失败");
+            if let Message::Piece {
+                index,
+                begin,
+                block,
+            } = msg
+            {
+                let offset = index as usize * meta.piece_length as usize + begin as usize;
+                data[offset..offset + block.len()].copy_from_slice(&block);
+                received += block.len() as u64;
+            }
+        }
+        data
+    }
+
+    #[tokio::test]
+    async fn seeding_serves_completed_data_to_inbound_leecher() {
+        let data = sample_data(40000); // 3 个 piece：16384、16384、7232
+        let meta = make_metainfo(16384, &data);
+        let dir = tempfile::tempdir().expect("创建临时目录失败");
+        std::fs::write(dir.path().join("file.bin"), &data).expect("写入预置文件失败");
+        let port = pick_free_port();
+        let mut config = test_config(Vec::new());
+        config.listen_port = Some(port);
+        config.seed_after_complete = true;
+        let engine = TorrentEngine::new(meta.clone(), dir.path(), config)
+            .await
+            .expect("创建引擎失败");
+        let progress = engine.progress();
+        let cancel = CancellationToken::new();
+        let run_cancel = cancel.clone();
+        let run_task = tokio::spawn(async move { engine.run(run_cancel).await });
+
+        let addr: SocketAddr = ([127, 0, 0, 1], port).into();
+        wait_port_ready(addr).await;
+        let received = tokio::time::timeout(Duration::from_secs(5), leecher_download(addr, &meta))
+            .await
+            .expect("leecher 下载超时");
+        assert_eq!(received, data, "从做种端下载到的数据应与源一致");
+        assert!(
+            progress.uploaded_bytes() >= 40000,
+            "上传计数应包含发送的块：{}",
+            progress.uploaded_bytes()
+        );
+
+        // 做种中任务不返回；取消后返回 Ok（正常结束）。
+        assert!(!run_task.is_finished(), "做种期间引擎应保持运行");
+        cancel.cancel();
+        let result = tokio::time::timeout(Duration::from_secs(5), run_task)
+            .await
+            .expect("做种退出超时")
+            .expect("任务不应 panic");
+        let stats = result.expect("做种被取消应返回 Ok");
+        assert_eq!(stats.pieces, 3);
+    }
+
+    #[tokio::test]
+    async fn unchoke_limits_concurrent_peers_to_four() {
+        let data = sample_data(1000);
+        let meta = make_metainfo(16384, &data);
+        let info_hash = meta.info_hash;
+        let dir = tempfile::tempdir().expect("创建临时目录失败");
+        std::fs::write(dir.path().join("file.bin"), &data).expect("写入预置文件失败");
+        let port = pick_free_port();
+        let mut config = test_config(Vec::new());
+        config.listen_port = Some(port);
+        config.seed_after_complete = true;
+        // 轮换间隔设长：测试期间不轮换，便于观察「最多 4 个」。
+        config.unchoke_rotate_interval = Duration::from_secs(60);
+        let engine = TorrentEngine::new(meta, dir.path(), config)
+            .await
+            .expect("创建引擎失败");
+        let cancel = CancellationToken::new();
+        let run_cancel = cancel.clone();
+        let run_task = tokio::spawn(async move { engine.run(run_cancel).await });
+        let addr: SocketAddr = ([127, 0, 0, 1], port).into();
+        wait_port_ready(addr).await;
+
+        // 5 个入站 peer 同时 interested：最多 4 个会收到 Unchoke。
+        let mut tasks = Vec::new();
+        for id in 0..5u8 {
+            tasks.push(tokio::spawn(async move {
+                let mut stream = TcpStream::connect(addr).await.expect("连接失败");
+                let own = [0x60u8 + id; 20];
+                stream
+                    .write_all(&Handshake::new(info_hash, own).encode())
+                    .await
+                    .expect("发送握手失败");
+                stream.flush().await.expect("flush 失败");
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    handshake::read_handshake(&mut stream, &info_hash, &own),
+                )
+                .await
+                .expect("握手超时")
+                .expect("握手失败");
+                message::write_message(&mut stream, &Message::Interested)
+                    .await
+                    .expect("发送 interested 失败");
+                let deadline = tokio::time::Instant::now() + Duration::from_millis(400);
+                loop {
+                    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                    if remaining.is_zero() {
+                        return false;
+                    }
+                    match tokio::time::timeout(remaining, message::read_message(&mut stream)).await
+                    {
+                        Ok(Ok(Message::Unchoke)) => {
+                            // 保持连接一段时间再返回：验证的是「同时」最多 4 个，
+                            // 避免前 4 个立即断开触发补位让第 5 个也拿到 unchoke。
+                            tokio::time::sleep(Duration::from_millis(600)).await;
+                            return true;
+                        }
+                        Ok(Ok(_)) => continue,
+                        _ => return false,
+                    }
+                }
+            }));
+        }
+        let mut unchoked_count = 0;
+        for task in tasks {
+            if task.await.expect("任务不应 panic") {
+                unchoked_count += 1;
+            }
+        }
+        assert_eq!(unchoked_count, 4, "最多应同时 unchoke 4 个入站 peer");
+
+        cancel.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(5), run_task)
+            .await
+            .expect("做种退出超时")
+            .expect("任务不应 panic");
+    }
+
+    #[tokio::test]
+    async fn invalid_inbound_requests_are_ignored_and_valid_ones_served() {
+        let data = sample_data(40000);
+        let meta = make_metainfo(40000, &data); // 单 piece 40000：块 16384、16384、7232
+        let info_hash = meta.info_hash;
+        let dir = tempfile::tempdir().expect("创建临时目录失败");
+        std::fs::write(dir.path().join("file.bin"), &data).expect("写入预置文件失败");
+        let port = pick_free_port();
+        let mut config = test_config(Vec::new());
+        config.listen_port = Some(port);
+        config.seed_after_complete = true;
+        config.unchoke_rotate_interval = Duration::from_secs(60);
+        let engine = TorrentEngine::new(meta, dir.path(), config)
+            .await
+            .expect("创建引擎失败");
+        let cancel = CancellationToken::new();
+        let run_cancel = cancel.clone();
+        let run_task = tokio::spawn(async move { engine.run(run_cancel).await });
+        let addr: SocketAddr = ([127, 0, 0, 1], port).into();
+        wait_port_ready(addr).await;
+
+        let mut stream = TcpStream::connect(addr).await.expect("连接失败");
+        let own = [0x55u8; 20];
+        stream
+            .write_all(&Handshake::new(info_hash, own).encode())
+            .await
+            .expect("发送握手失败");
+        stream.flush().await.expect("flush 失败");
+        handshake::read_handshake(&mut stream, &info_hash, &own)
+            .await
+            .expect("读取握手失败");
+        message::write_message(&mut stream, &Message::Interested)
+            .await
+            .expect("发送 interested 失败");
+        // 等待 Unchoke（忽略 bitfield）。
+        loop {
+            let msg =
+                tokio::time::timeout(Duration::from_secs(2), message::read_message(&mut stream))
+                    .await
+                    .expect("等待 unchoke 超时")
+                    .expect("读取消息失败");
+            if let Message::Unchoke = msg {
+                break;
+            }
+        }
+
+        // 各种不合法请求：越界 index、begin 越界、len 超 16384、begin+len 越界、len 为 0。
+        for (index, begin, length) in [
+            (1u32, 0u32, 100u32),
+            (0, 40000, 100),
+            (0, 0, 20000),
+            (0, 33000, 16384),
+            (0, 0, 0),
+        ] {
+            message::write_message(
+                &mut stream,
+                &Message::Request {
+                    index,
+                    begin,
+                    length,
+                },
+            )
+            .await
+            .expect("发送非法请求失败");
+        }
+        // 紧随其后的合法请求应被正常服务，且第一条响应必须对应这个合法请求（非法请求被忽略）。
+        message::write_message(
+            &mut stream,
+            &Message::Request {
+                index: 0,
+                begin: 0,
+                length: 16384,
+            },
+        )
+        .await
+        .expect("发送合法请求失败");
+        let reply =
+            tokio::time::timeout(Duration::from_secs(2), message::read_message(&mut stream))
+                .await
+                .expect("等待响应超时")
+                .expect("读取响应失败");
+        match reply {
+            Message::Piece {
+                index,
+                begin,
+                block,
+            } => {
+                assert_eq!((index, begin), (0, 0));
+                assert_eq!(block, data[..16384].to_vec());
+            }
+            other => panic!("期望 Piece，实际：{other:?}"),
+        }
+        // 连接仍然可用：继续请求剩余两块（最后一块 7232 字节）。
+        message::write_message(
+            &mut stream,
+            &Message::Request {
+                index: 0,
+                begin: 16384,
+                length: 16384,
+            },
+        )
+        .await
+        .expect("发送请求失败");
+        let reply =
+            tokio::time::timeout(Duration::from_secs(2), message::read_message(&mut stream))
+                .await
+                .expect("等待响应超时")
+                .expect("读取响应失败");
+        assert!(matches!(reply, Message::Piece { begin: 16384, .. }));
+        message::write_message(
+            &mut stream,
+            &Message::Request {
+                index: 0,
+                begin: 32768,
+                length: 7232,
+            },
+        )
+        .await
+        .expect("发送请求失败");
+        let reply =
+            tokio::time::timeout(Duration::from_secs(2), message::read_message(&mut stream))
+                .await
+                .expect("等待响应超时")
+                .expect("读取响应失败");
+        match reply {
+            Message::Piece { begin, block, .. } => {
+                assert_eq!(begin, 32768);
+                assert_eq!(block, data[32768..].to_vec());
+            }
+            other => panic!("期望 Piece，实际：{other:?}"),
+        }
+
+        cancel.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(5), run_task)
+            .await
+            .expect("做种退出超时")
+            .expect("任务不应 panic");
+    }
+
+    #[tokio::test]
+    async fn seeding_announces_completed_and_stopped() {
+        let data = sample_data(1000);
+        let mut meta = make_metainfo(16384, &data);
+        let (tracker_url, recorded) = spawn_mock_tracker(Vec::new(), 1800).await;
+        meta.trackers = vec![tracker_url];
+        let dir = tempfile::tempdir().expect("创建临时目录失败");
+        std::fs::write(dir.path().join("file.bin"), &data).expect("写入预置文件失败");
+        let mut config = test_config(Vec::new());
+        config.seed_after_complete = true;
+        let engine = TorrentEngine::new(meta, dir.path(), config)
+            .await
+            .expect("创建引擎失败");
+        let cancel = CancellationToken::new();
+        let run_cancel = cancel.clone();
+        let run_task = tokio::spawn(async move { engine.run(run_cancel).await });
+
+        // 做种启动后很快应记录 started 与 completed 事件。
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let events: Vec<String> = recorded
+                .lock()
+                .expect("锁")
+                .iter()
+                .filter_map(|q| event_of(q))
+                .collect();
+            if events.iter().any(|e| e == "started") && events.iter().any(|e| e == "completed") {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "应很快 announce started 与 completed：{events:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // 做种中任务保持运行。
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!run_task.is_finished(), "做种期间引擎应保持运行");
+        cancel.cancel();
+        let result = tokio::time::timeout(Duration::from_secs(5), run_task)
+            .await
+            .expect("做种退出超时")
+            .expect("任务不应 panic");
+        assert!(result.is_ok(), "做种取消应返回 Ok：{result:?}");
+
+        let queries = recorded.lock().expect("锁").clone();
+        let events: Vec<String> = queries.iter().filter_map(|q| event_of(q)).collect();
+        assert_eq!(
+            events.iter().filter(|e| *e == "started").count(),
+            1,
+            "{events:?}"
+        );
+        assert_eq!(
+            events.iter().filter(|e| *e == "completed").count(),
+            1,
+            "{events:?}"
+        );
+        assert_eq!(
+            events.iter().filter(|e| *e == "stopped").count(),
+            1,
+            "{events:?}"
+        );
+        assert_eq!(
+            events.last().map(String::as_str),
+            Some("stopped"),
+            "{events:?}"
+        );
+    }
+    #[tokio::test]
+    async fn download_engine_can_fetch_torrent_from_our_seeding_engine() {
+        // 端到端：一个引擎做种完整数据，另一个引擎作为下载端通过 peer 地址下载整份数据。
+        let data = sample_data(40000);
+        let meta = make_metainfo(16384, &data);
+        let seed_dir = tempfile::tempdir().expect("创建临时目录失败");
+        std::fs::write(seed_dir.path().join("file.bin"), &data).expect("写入预置文件失败");
+        let port = pick_free_port();
+        let mut seed_config = test_config(Vec::new());
+        seed_config.peer_id = [0x71u8; 20]; // 与下载端的 peer_id 不同（否则判为连接到自己）
+        seed_config.listen_port = Some(port);
+        seed_config.seed_after_complete = true;
+        let seed_engine = TorrentEngine::new(meta.clone(), seed_dir.path(), seed_config)
+            .await
+            .expect("创建做种引擎失败");
+        let seed_cancel = CancellationToken::new();
+        let seed_cancel_clone = seed_cancel.clone();
+        let seed_task = tokio::spawn(async move { seed_engine.run(seed_cancel_clone).await });
+        let addr: SocketAddr = ([127, 0, 0, 1], port).into();
+        wait_port_ready(addr).await;
+
+        let leech_dir = tempfile::tempdir().expect("创建临时目录失败");
+        let stats = tokio::time::timeout(
+            Duration::from_secs(10),
+            run_engine(meta, leech_dir.path(), test_config(vec![addr])),
+        )
+        .await
+        .expect("下载超时")
+        .expect("从做种引擎下载应成功");
+        assert_eq!(stats.downloaded_pieces, 3);
+        assert_eq!(
+            std::fs::read(leech_dir.path().join("file.bin")).expect("读回文件失败"),
+            data
+        );
+
+        seed_cancel.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(5), seed_task)
+            .await
+            .expect("做种退出超时")
+            .expect("任务不应 panic");
     }
 }

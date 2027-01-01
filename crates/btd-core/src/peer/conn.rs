@@ -14,14 +14,17 @@ use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio::time::{Instant, timeout};
 use tokio_util::sync::CancellationToken;
 
+use crate::BLOCK_SIZE;
 use crate::engine::{
-    EngineConfig, MAX_CONSECUTIVE_TIMEOUTS, PeerCloseKind, PeerDirective, PeerEvent, PieceCommand,
+    EngineConfig, InboundDirective, InboundEvent, MAX_CONSECUTIVE_TIMEOUTS, PeerCloseKind,
+    PeerDirective, PeerEvent, PieceCommand, Progress,
 };
 use crate::metainfo::Metainfo;
 use crate::peer::bitfield::{Bitfield, BitfieldError};
 use crate::peer::handshake::{self, Handshake, HandshakeError};
 use crate::peer::message::{self, Message, MessageError};
-use crate::piece::{BlockRequest, PeerId};
+use crate::piece::{BlockRequest, PeerId, piece_len_at};
+use crate::storage::Storage;
 
 /// probe 参数。
 #[derive(Debug, Clone)]
@@ -473,6 +476,241 @@ async fn run_peer_session(
         .send(PieceCommand::UnregisterPeer { peer })
         .await;
     close_kind
+}
+
+/// 入站（做种）连接任务：由引擎的监听任务接受的 TCP 连接。
+///
+/// 流程：发送自己的握手并校验对端握手 → 向 PieceManager 查询当前拥有位图并发送 bitfield →
+/// 收到 `Interested` 上报引擎（由 unchoke 调度下发 `Unchoke`/`Choke` 指令）→
+/// 处于 unchoked 时响应对端 `Request`：读取已拥有且已通过 SHA-1 校验的 piece 数据，
+/// 以 16 KiB 块切分返回 `Piece`；`have` 广播同步给对端。
+///
+/// 请求校验严格遵循 `docs/plan.md` §3.4：`index < piece_count`、`begin < piece_len`、
+/// `begin + len ≤ piece_len`、`0 < len ≤ BLOCK_SIZE`；不合法、未拥有或当前被 choke 的请求一律忽略。
+/// 读取 piece 经 `spawn_blocking`，连接内缓存最近 1 个 piece。
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_inbound_task(
+    peer: PeerId,
+    stream: TcpStream,
+    addr: SocketAddr,
+    metainfo: Arc<Metainfo>,
+    own_peer_id: [u8; 20],
+    config: EngineConfig,
+    piece_cmd_tx: mpsc::Sender<PieceCommand>,
+    storage: Arc<Storage>,
+    mut have_rx: broadcast::Receiver<u32>,
+    mut directive_rx: mpsc::UnboundedReceiver<InboundDirective>,
+    event_tx: mpsc::UnboundedSender<InboundEvent>,
+    progress: Arc<Progress>,
+    cancel: CancellationToken,
+) {
+    let info_hash_hex = hex::encode(metainfo.info_hash);
+    let (mut reader, mut writer) = stream.into_split();
+
+    // 1. 握手：双方各自发送握手并校验对方（info_hash 一致、不是自己连自己）。
+    let handshake_result = timeout(config.handshake_timeout, async {
+        let own = Handshake::new(metainfo.info_hash, own_peer_id);
+        writer.write_all(&own.encode()).await?;
+        writer.flush().await?;
+        handshake::read_handshake(&mut reader, &metainfo.info_hash, &own_peer_id).await
+    })
+    .await;
+    if !matches!(handshake_result, Ok(Ok(_))) {
+        tracing::debug!(info_hash = %info_hash_hex, peer = %addr, "入站握手失败");
+        let _ = event_tx.send(InboundEvent::Closed { peer });
+        return;
+    }
+
+    progress.peer_connected();
+    tracing::info!(info_hash = %info_hash_hex, peer = %addr, "入站 peer 已连接");
+    let write_timeout = config.request_timeout;
+
+    // 读消息放进独立 reader 任务，避免 select! 取消半读损坏流。
+    let (msg_tx, mut msg_rx) = mpsc::channel::<Result<Message, MessageError>>(16);
+    let reader_task = tokio::spawn(async move {
+        loop {
+            let result = message::read_message(&mut reader).await;
+            let failed = result.is_err();
+            if msg_tx.send(result).await.is_err() {
+                break;
+            }
+            if failed {
+                break;
+            }
+        }
+    });
+    let _reader_guard = AbortOnDrop(reader_task);
+
+    'session: {
+        // 2. 查询当前拥有的位图并发送 bitfield（此后通过 have 广播保持同步）。
+        let (owned_tx, owned_rx) = oneshot::channel();
+        if piece_cmd_tx
+            .send(PieceCommand::GetOwned { reply: owned_tx })
+            .await
+            .is_err()
+        {
+            break 'session;
+        }
+        let Ok(mut owned) = owned_rx.await else {
+            break 'session;
+        };
+        if send_peer_message(
+            &mut writer,
+            &Message::Bitfield(owned.as_bytes().to_vec()),
+            write_timeout,
+        )
+        .await
+        .is_err()
+        {
+            break 'session;
+        }
+
+        // 先 choke 对方，收到 Unchoke 指令后才允许请求。
+        let mut peer_choking = true;
+        let mut cached_piece: Option<(u32, Vec<u8>)> = None;
+        let mut last_received = Instant::now();
+        let mut next_keepalive = last_received + config.keepalive_interval;
+
+        loop {
+            let wake_at = next_keepalive.min(last_received + config.idle_timeout);
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => break,
+                directive = directive_rx.recv() => {
+                    match directive {
+                        Some(InboundDirective::Shutdown) | None => break,
+                        Some(InboundDirective::Unchoke) => {
+                            peer_choking = false;
+                            if send_peer_message(&mut writer, &Message::Unchoke, write_timeout).await.is_err() {
+                                break;
+                            }
+                        }
+                        Some(InboundDirective::Choke) => {
+                            peer_choking = true;
+                            if send_peer_message(&mut writer, &Message::Choke, write_timeout).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+                _ = tokio::time::sleep_until(wake_at) => {
+                    let now = Instant::now();
+                    if now >= next_keepalive {
+                        if send_peer_message(&mut writer, &Message::KeepAlive, write_timeout).await.is_err() {
+                            break;
+                        }
+                        next_keepalive = now + config.keepalive_interval;
+                    }
+                    if now.duration_since(last_received) >= config.idle_timeout {
+                        break;
+                    }
+                }
+                have = have_rx.recv() => {
+                    match have {
+                        Ok(index) => {
+                            // 新完成的 piece：更新本地位图并通知对端。
+                            owned.set(index);
+                            if send_peer_message(&mut writer, &Message::Have { index }, write_timeout).await.is_err() {
+                                break;
+                            }
+                        }
+                        Err(broadcast::error::RecvError::Lagged(_))
+                        | Err(broadcast::error::RecvError::Closed) => {}
+                    }
+                }
+                message = msg_rx.recv() => {
+                    let Some(message) = message else { break; };
+                    last_received = Instant::now();
+                    let message = match message {
+                        Ok(message) => message,
+                        Err(_) => break,
+                    };
+                    match message {
+                        Message::Interested => {
+                            if event_tx.send(InboundEvent::Interested { peer }).is_err() {
+                                break;
+                            }
+                        }
+                        Message::Request { index, begin, length } => {
+                            // 校验请求（§3.4 不变量）；被 choke、不合法或未拥有的一律忽略。
+                            if peer_choking
+                                || validate_inbound_request(&metainfo, index, begin, length).is_none()
+                                || !owned.has(index)
+                            {
+                                continue;
+                            }
+                            let need_read = cached_piece
+                                .as_ref()
+                                .is_none_or(|(cached, _)| *cached != index);
+                            if need_read {
+                                let storage_handle = Arc::clone(&storage);
+                                let read = tokio::task::spawn_blocking(move || {
+                                    storage_handle.read_piece(index)
+                                })
+                                .await;
+                                match read {
+                                    Ok(Ok(data)) => cached_piece = Some((index, data)),
+                                    Ok(Err(err)) => {
+                                        tracing::warn!(info_hash = %info_hash_hex, peer = %addr, piece = index, error = %err, "做种读取 piece 失败");
+                                        break;
+                                    }
+                                    Err(_) => break,
+                                }
+                            }
+                            let Some((_, data)) = &cached_piece else { continue; };
+                            let start = begin as usize;
+                            let end = start + length as usize;
+                            let Some(slice) = data.get(start..end) else { continue; };
+                            let block = slice.to_vec();
+                            progress.add_uploaded_bytes(block.len() as u64);
+                            let piece_message = Message::Piece { index, begin, block };
+                            if send_peer_message(&mut writer, &piece_message, write_timeout).await.is_err() {
+                                break;
+                            }
+                        }
+                        // 做种侧忽略对端的 choke/unchoke/bitfield/have/cancel/port/keepalive 等消息。
+                        Message::Choke
+                        | Message::Unchoke
+                        | Message::NotInterested
+                        | Message::Have { .. }
+                        | Message::Bitfield(_)
+                        | Message::Cancel { .. }
+                        | Message::Piece { .. }
+                        | Message::Port { .. }
+                        | Message::KeepAlive
+                        | Message::Unknown { .. } => {}
+                    }
+                }
+            }
+        }
+    }
+
+    progress.peer_disconnected();
+    let _ = event_tx.send(InboundEvent::Closed { peer });
+    tracing::debug!(info_hash = %info_hash_hex, peer = %addr, "入站 peer 连接结束");
+}
+
+/// 校验入站 request 是否满足 `docs/plan.md` §3.4 的块规则；合法时返回该 piece 的期望长度。
+///
+/// 规则：`index < piece_count`、`begin < piece_len`、`begin + len ≤ piece_len`、`0 < len ≤ BLOCK_SIZE`。
+fn validate_inbound_request(
+    metainfo: &Metainfo,
+    index: u32,
+    begin: u32,
+    length: u32,
+) -> Option<u32> {
+    if index >= metainfo.piece_count {
+        return None;
+    }
+    let piece_len = piece_len_at(metainfo.total_length, metainfo.piece_length, index);
+    if begin >= piece_len || length == 0 || length > BLOCK_SIZE {
+        return None;
+    }
+    let end = begin.checked_add(length)?;
+    if end > piece_len {
+        return None;
+    }
+    Some(piece_len)
 }
 
 #[cfg(test)]

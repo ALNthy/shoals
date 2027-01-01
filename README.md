@@ -29,16 +29,18 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo run -p btd -- --help
 ```
 
-子命令：`info`（M1）、`peers`（M2）、`probe`（M3）、`download`（M4/M5：多 peer、多文件、续传）、`serve`（M6：本地守护进程 + HTTP API）——均已实现。
+子命令：`info`（M1）、`peers`（M2）、`probe`（M3）、`download`（M4/M5/M8：多 peer、多文件、续传、入站与做种）、`serve`（M6：本地守护进程 + HTTP API）——均已实现。
 
-下载（M5：多 peer、多文件、续传；`--peer` 可重复且可选，候选与 tracker 返回的 peers 合并）：
+下载（M5：多 peer、多文件、续传；M8：入站监听与做种）：
 
 ```bash
-cargo run -p btd -- download <torrent> --out <dir> [--peer 127.0.0.1:6881 ...]
+cargo run -p btd -- download <torrent> --out <dir> [--peer 127.0.0.1:6881 ...] [--port 6881] [--seed]
 ```
 
-- 输出目录已有数据时会先重校验（续传），只下载缺失/损坏的 piece；
-- 进度行与 tracing 日志写 stderr，完成时 stdout 输出一行结果；Ctrl-C 取消后已落盘的 piece 保留，可再次运行续传。
+- `--peer` 可重复且可选，候选与 tracker 返回的 peers 合并；输出目录已有数据时会先重校验（续传），只下载缺失/损坏的 piece；
+- `--port`：入站监听端口（绑定 `0.0.0.0`，默认 6881，`0` 由系统分配随机端口）；下载期间即接受入站连接，只提供已通过校验的 piece；对端 request 严格按 plan §3.4 校验，非法/越界请求忽略；
+- 做种（M8）：最多同时 unchoke 4 个入站 peer，默认每 30s 周期轮换；`--seed` 时下载完成后继续做种（tracker 收到 `completed` 后保持周期 announce，Ctrl-C 退出时 announce `stopped` 并以退出码 0 结束）；不做种时 Ctrl-C 取消下载，已落盘的 piece 保留可再次运行续传；
+- 进度行与 tracing 日志写 stderr，完成时 stdout 输出一行结果；`up_bps` 按入站上传字节统计。
 
 ## 守护进程与 HTTP API（serve）
 
@@ -53,6 +55,7 @@ cargo run -p btd -- serve --port 3030 --out <dir>
   - `GET /torrents/{id}`：详情（摘要 + 文件列表）；`DELETE /torrents/{id}?delete_files=false`：移除；
   - `GET /events`：SSE（1 Hz `snapshot` + 即时 `added`/`completed`/`error`/`removed`）。
 - pause/resume 尚未实现（`POST /torrents/{id}/pause|resume` 返回 501）；错误统一为 `{code, message}` JSON；校验 `Host`/`Origin` 只允许本机；Ctrl-C 优雅退出并取消所有任务。
+- 说明：M8 的入站/做种目前由 `btd download --port ... --seed` 提供；`btd serve` 暂不做种（多个 torrent 共享监听端口需按 info_hash 路由，尚未实现）。
 
 ## Web 前端（web）
 

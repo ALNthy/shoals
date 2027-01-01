@@ -823,6 +823,8 @@ fn download_from_mock_peer_writes_identical_file() {
         &torrent_path,
         "--out",
         out_text,
+        "--port",
+        "0",
         "--peer",
         &peer_text,
     ]);
@@ -860,6 +862,8 @@ fn download_falls_back_to_next_peer_candidate() {
         &torrent_path,
         "--out",
         out_text,
+        "--port",
+        "0",
         "--peer",
         &bad_text,
         "--peer",
@@ -894,6 +898,8 @@ fn download_handshake_failure_exits_1() {
         &torrent_path,
         "--out",
         out_text,
+        "--port",
+        "0",
         "--peer",
         &bad_text,
     ]);
@@ -951,6 +957,8 @@ fn download_resumes_existing_data() {
         &torrent_path,
         "--out",
         out_text,
+        "--port",
+        "0",
         "--peer",
         &peer_text,
     ]);
@@ -1063,6 +1071,74 @@ fn serve_cli_prints_port_and_serves_api_and_static() {
     assert_eq!(status, 200, "静态首页应返回 200：{body}");
     assert!(body.contains("<html>shoals-ok</html>"), "body：{body}");
 
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+#[test]
+fn download_seed_mode_listens_on_ephemeral_port() {
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    let data = sample_data(1000);
+    let torrent_bytes = build_real_torrent("seed.bin", &data, 16384);
+    let dir = tempfile::tempdir().expect("创建临时目录失败");
+    let out_dir = dir.path().join("out");
+    std::fs::create_dir_all(&out_dir).expect("创建输出目录失败");
+    // 预置完整数据 → 启动后校验为完整并直接进入做种。
+    std::fs::write(out_dir.join("seed.bin"), &data).expect("写入预置文件失败");
+    let torrent_path = write_torrent(&dir, "seed.torrent", &torrent_bytes);
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_btd"))
+        .args([
+            "download",
+            &torrent_path,
+            "--out",
+            out_dir.to_str().expect("路径应为 UTF-8"),
+            "--port",
+            "0",
+            "--seed",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("启动 btd download --seed 失败");
+
+    // 从 stderr 日志中解析实际监听端口（--port 0 由系统分配）。
+    let stderr = child.stderr.take().expect("应捕获 stderr");
+    let (line_tx, line_rx) = mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        let reader = BufReader::new(stderr);
+        for line in reader.lines().map_while(Result::ok) {
+            if line_tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut port: Option<u16> = None;
+    while Instant::now() < deadline && port.is_none() {
+        match line_rx.recv_timeout(Duration::from_millis(200)) {
+            Ok(line) => {
+                if let Some(pos) = line.find("port=") {
+                    let digits: String = line[pos + 5..]
+                        .chars()
+                        .take_while(|c| c.is_ascii_digit())
+                        .collect();
+                    if let Ok(value) = digits.parse::<u16>() {
+                        port = Some(value);
+                    }
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    let port = port.expect("未在 10 秒内从日志中看到监听端口（port=<n>）");
+    // 做种端口可连接。
+    std::net::TcpStream::connect(("127.0.0.1", port)).expect("做种端口应可连接");
     let _ = child.kill();
     let _ = child.wait();
 }

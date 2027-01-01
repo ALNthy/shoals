@@ -11,6 +11,7 @@ mod serve;
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::fs;
+use std::io::IsTerminal;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -106,6 +107,12 @@ struct DownloadArgs {
     /// 对端地址（可重复指定；与 tracker 返回的候选合并使用）
     #[arg(long = "peer", value_name = "ADDR")]
     peers: Vec<SocketAddr>,
+    /// 入站监听端口（绑定 0.0.0.0；默认 6881；0 表示由系统分配随机端口）
+    #[arg(long, default_value_t = 6881)]
+    port: u16,
+    /// 下载完成后继续做种（端口保持监听，Ctrl-C 退出）
+    #[arg(long)]
+    seed: bool,
 }
 
 fn main() -> ExitCode {
@@ -282,17 +289,22 @@ fn render_probe_human(result: &ProbeResult) -> String {
     out
 }
 
-/// `btd download`：下载 `.torrent` 到输出目录（M5：多 peer、多文件、续传）。
+/// `btd download`：下载 `.torrent` 到输出目录（M5：多 peer、多文件、续传；M8：入站 + 做种）。
 ///
 /// 候选 peer 来自 `--peer` 与 tracker announce；由 [`TorrentEngine`] 完成下载。
-/// 已有输出文件时先重校验（续传）；Ctrl-C 触发取消（已落盘的 piece 保留，再次运行可续传）。
+/// 始终在 `--port`（默认 6881，0 为随机）监听入站连接；`--seed` 时下载完成后保持做种直到
+/// Ctrl-C（Ctrl-C 退出时 announce stopped，退出码 0）。
+/// 已有输出文件时先重校验（续传）；非做种模式下 Ctrl-C 取消下载（已落盘的 piece 保留）。
 /// 进度行与日志写 stderr，成功时在 stdout 输出一行结果并以退出码 0 结束。
 fn cmd_download(args: &DownloadArgs) -> Result<()> {
     let bytes = read_torrent_file(&args.path)?;
     let metainfo = metainfo::from_bytes(&bytes)?;
+    let seeding = args.seed;
     let config = EngineConfig {
         peer_id: tracker::generate_peer_id(),
         extra_peers: args.peers.clone(),
+        listen_port: Some(args.port),
+        seed_after_complete: args.seed,
         ..EngineConfig::default()
     };
     // core 的引擎是异步的；CLI 用单线程 runtime 驱动。
@@ -305,21 +317,53 @@ fn cmd_download(args: &DownloadArgs) -> Result<()> {
         let progress = engine.progress();
         let total_bytes = metainfo.total_length;
         // 每秒向 stderr 打印一行进度（短下载可能一次都不打印）。
-        let progress_task = tokio::spawn(async move {
-            let mut ticker = tokio::time::interval(Duration::from_secs(1));
-            ticker.tick().await; // 第一次立即触发，跳过
-            loop {
-                ticker.tick().await;
-                eprintln!(
-                    "progress: {}/{} pieces, {}/{} bytes, peers={}",
-                    progress.pieces_done(),
-                    progress.pieces_total(),
-                    progress.downloaded_bytes(),
-                    total_bytes,
-                    progress.peers_connected()
-                );
-            }
-        });
+        let progress_task = if seeding {
+            None
+        } else {
+            Some(tokio::spawn(async move {
+                let mut ticker = tokio::time::interval(Duration::from_secs(1));
+                ticker.tick().await; // 第一次立即触发，跳过
+                loop {
+                    ticker.tick().await;
+                    eprintln!(
+                        "progress: {}/{} pieces, {}/{} bytes, peers={}",
+                        progress.pieces_done(),
+                        progress.pieces_total(),
+                        progress.downloaded_bytes(),
+                        total_bytes,
+                        progress.peers_connected()
+                    );
+                }
+            }))
+        };
+        // 做种模式：下载完成（进度达到总数）时打印结果行，然后继续做种直到 Ctrl-C。
+        let completion_line = render_download(
+            &metainfo,
+            &args.out,
+            &DownloadStats {
+                total_bytes: metainfo.total_length,
+                pieces: metainfo.piece_count,
+                resumed_pieces: 0,
+                downloaded_pieces: metainfo.piece_count,
+                peers_used: 0,
+            },
+        );
+        let mut printer: Option<tokio::task::JoinHandle<()>> = if seeding {
+            let progress = engine.progress();
+            let line = completion_line.clone();
+            Some(tokio::spawn(async move {
+                let mut ticker = tokio::time::interval(Duration::from_millis(50));
+                loop {
+                    ticker.tick().await;
+                    if progress.pieces_done() >= progress.pieces_total() {
+                        print!("{line}");
+                        break;
+                    }
+                }
+            }))
+        } else {
+            None
+        };
         let cancel = CancellationToken::new();
         let mut run = Box::pin(engine.run(cancel.clone()));
         let result = loop {
@@ -329,10 +373,29 @@ fn cmd_download(args: &DownloadArgs) -> Result<()> {
                 _ = tokio::signal::ctrl_c() => cancel.cancel(),
             }
         };
-        progress_task.abort();
+        if let Some(task) = progress_task {
+            task.abort();
+        }
+        if let Some(handle) = printer.take() {
+            if result.is_ok() {
+                // 做种正常结束：确保结果行已打印（极端时序下打印任务尚未轮到）。
+                let mut handle = handle;
+                if tokio::time::timeout(Duration::from_millis(200), &mut handle)
+                    .await
+                    .is_err()
+                {
+                    handle.abort();
+                    print!("{completion_line}");
+                }
+            } else {
+                handle.abort();
+            }
+        }
         result
     })?;
-    print!("{}", render_download(&metainfo, &args.out, &stats));
+    if !seeding {
+        print!("{}", render_download(&metainfo, &args.out, &stats));
+    }
     Ok(())
 }
 
@@ -624,5 +687,7 @@ fn init_logging(verbose: u8) {
     tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_writer(std::io::stderr)
+        // 非终端（管道/重定向）时关闭 ANSI 颜色，便于日志与测试解析。
+        .with_ansi(std::io::stderr().is_terminal())
         .init();
 }
