@@ -1,19 +1,23 @@
 //! `btd`：BitTorrent 下载器的命令行入口。
 //!
-//! 已实现：`info`（M1，解析 `.torrent` 并展示元数据）。
-//! 其余子命令（`peers`、`probe`、`download`、`serve`）已注册但尚未实现，
+//! 已实现：`info`（M1，解析 `.torrent` 并展示元数据）、`peers`（M2，通过 HTTP(S) tracker 查询 peer）。
+//! 其余子命令（`probe`、`download`、`serve`）已注册但尚未实现，
 //! 调用时会明确提示「未实现」并以退出码 1 结束；各子命令计划见 `docs/plan.md` §6。
 
 #![forbid(unsafe_code)]
 
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::fs;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use btd_core::metainfo::{self, Metainfo};
-use clap::{ArgAction, Parser, Subcommand};
+use btd_core::tracker::{self, AnnounceParams, AnnounceResponse};
+use clap::{ArgAction, Args, Parser, Subcommand};
 use serde::Serialize;
 use tracing_subscriber::EnvFilter;
 
@@ -40,14 +44,33 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// 通过 tracker 查询 peer 列表（M2 实现）
-    Peers,
+    /// 通过 tracker 查询 peer 列表（M2 已实现）
+    Peers(PeersArgs),
     /// 探测单个 peer 连接（M3 实现）
     Probe,
     /// 下载 .torrent（M4 实现）
     Download,
     /// 启动本地守护进程与 HTTP API（M6 实现）
     Serve,
+}
+
+/// `btd peers` 的参数。
+#[derive(Debug, Args)]
+struct PeersArgs {
+    /// .torrent 文件路径
+    path: PathBuf,
+    /// 以 JSON 输出（此时 stdout 只输出 JSON）
+    #[arg(long)]
+    json: bool,
+    /// 向 tracker 声称的监听端口
+    #[arg(long, default_value_t = tracker::DEFAULT_PORT)]
+    port: u16,
+    /// 向 tracker 请求的 peer 数量
+    #[arg(long, default_value_t = tracker::DEFAULT_NUMWANT)]
+    numwant: u32,
+    /// 单次 announce 的总超时（秒，默认 20）
+    #[arg(long, default_value_t = 20)]
+    timeout: u64,
 }
 
 fn main() -> ExitCode {
@@ -69,7 +92,7 @@ fn main() -> ExitCode {
 fn run(cli: Cli) -> Result<()> {
     match cli.command {
         Command::Info { path, json } => cmd_info(&path, json),
-        Command::Peers => bail!("未实现：btd peers，将在 M2 实现"),
+        Command::Peers(args) => cmd_peers(&args),
         Command::Probe => bail!("未实现：btd probe，将在 M3 实现"),
         Command::Download => bail!("未实现：btd download，将在 M4 实现"),
         Command::Serve => bail!("未实现：btd serve，将在 M6 实现"),
@@ -143,6 +166,201 @@ fn render_human(m: &Metainfo) -> String {
         let _ = writeln!(out, "  - {display_path} ({length})");
     }
     out
+}
+
+/// 单个 tracker 的查询结果（输出与退出码都基于它）。
+enum TrackerOutcome {
+    /// announce 成功。
+    Ok(AnnounceResponse),
+    /// scheme 不受支持，已跳过。
+    Skipped,
+    /// announce 失败，附带错误信息。
+    Failed(String),
+}
+
+/// `btd peers`：读取 `.torrent`，并发向全部 tracker 查询 peer 列表并输出。
+///
+/// 退出码：至少一个 tracker 成功 → 0；没有任何 tracker 或全部 tracker 失败 → 1（stderr `error: ...`）。
+/// 有 tracker 但全部失败时仍会先把每个 tracker 的结果输出到 stdout。
+fn cmd_peers(args: &PeersArgs) -> Result<()> {
+    let bytes = read_torrent_file(&args.path)?;
+    let metainfo = metainfo::from_bytes(&bytes)?;
+    if metainfo.trackers.is_empty() {
+        bail!("torrent 中没有任何 tracker");
+    }
+    // core 的 tracker API 是异步的；CLI 用单线程 runtime 驱动（默认不启用多线程）。
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .context("创建异步运行时失败")?;
+    let outcomes = runtime.block_on(announce_all(&metainfo, args))?;
+
+    let peers = collect_peers(&outcomes);
+    if args.json {
+        let json = serde_json::to_string(&PeersJson::new(&metainfo.trackers, &outcomes, &peers))?;
+        println!("{json}");
+    } else {
+        print!(
+            "{}",
+            render_peers_human(&metainfo.trackers, &outcomes, &peers)
+        );
+    }
+
+    if !outcomes
+        .iter()
+        .any(|outcome| matches!(outcome, TrackerOutcome::Ok(_)))
+    {
+        bail!("所有 tracker 均失败");
+    }
+    Ok(())
+}
+
+/// 并发向所有受支持的 tracker 发起 announce；非 http(s) 的 tracker 标记为跳过。
+///
+/// 返回与 `metainfo.trackers` 一一对应的结果（保持原顺序）。
+async fn announce_all(metainfo: &Metainfo, args: &PeersArgs) -> Result<Vec<TrackerOutcome>> {
+    let params = AnnounceParams {
+        info_hash: metainfo.info_hash,
+        // peer_id 每次运行随机生成、不持久化；M2 不发 event。
+        peer_id: tracker::generate_peer_id(),
+        port: args.port,
+        uploaded: 0,
+        downloaded: 0,
+        left: metainfo.total_length,
+        numwant: args.numwant,
+    };
+    let timeout = Duration::from_secs(args.timeout);
+    let client =
+        tracker::build_http_client(tracker::CONNECT_TIMEOUT).context("创建 HTTP 客户端失败")?;
+
+    let mut outcomes: Vec<TrackerOutcome> = (0..metainfo.trackers.len())
+        .map(|_| TrackerOutcome::Skipped)
+        .collect();
+    let mut set = tokio::task::JoinSet::new();
+    for (index, url) in metainfo.trackers.iter().enumerate() {
+        if !tracker::is_supported_scheme(url) {
+            continue;
+        }
+        let client = client.clone();
+        let url = url.clone();
+        let params = params.clone();
+        set.spawn(async move {
+            let result = tracker::announce(&client, &url, &params, timeout).await;
+            (index, result)
+        });
+    }
+    while let Some(joined) = set.join_next().await {
+        let (index, result) = joined.context("announce 任务异常终止")?;
+        outcomes[index] = match result {
+            Ok(response) => TrackerOutcome::Ok(response),
+            Err(err) => TrackerOutcome::Failed(err.to_string()),
+        };
+    }
+    Ok(outcomes)
+}
+
+/// 汇总所有成功响应的 peer，按 `SocketAddr` 排序并去重。
+fn collect_peers(outcomes: &[TrackerOutcome]) -> Vec<SocketAddr> {
+    let mut peers = BTreeSet::new();
+    for outcome in outcomes {
+        if let TrackerOutcome::Ok(response) = outcome {
+            peers.extend(response.peers.iter().copied());
+        }
+    }
+    peers.into_iter().collect()
+}
+
+/// `btd peers` 的人类可读输出（稳定格式，见 `docs/plan.md` §6 M2）。
+fn render_peers_human(
+    trackers: &[String],
+    outcomes: &[TrackerOutcome],
+    peers: &[SocketAddr],
+) -> String {
+    let mut out = String::new();
+    for (url, outcome) in trackers.iter().zip(outcomes) {
+        match outcome {
+            TrackerOutcome::Ok(response) => {
+                let interval = response.interval;
+                let count = response.peers.len();
+                let _ = writeln!(
+                    out,
+                    "Tracker {url}: ok (interval {interval}s, {count} peers)"
+                );
+            }
+            TrackerOutcome::Skipped => {
+                let _ = writeln!(out, "Tracker {url}: skipped (unsupported scheme)");
+            }
+            TrackerOutcome::Failed(reason) => {
+                let _ = writeln!(out, "Tracker {url}: failed ({reason})");
+            }
+        }
+    }
+    let _ = writeln!(out, "Peers ({}):", peers.len());
+    for peer in peers {
+        let _ = writeln!(out, "  {peer}");
+    }
+    out
+}
+
+/// `btd peers --json` 的输出：`{"peers":[...],"trackers":[...]}`。
+#[derive(Debug, Serialize)]
+struct PeersJson {
+    /// 汇总后的 peer 地址字符串（`SocketAddr` 的 Display 形式，排序去重）。
+    peers: Vec<String>,
+    /// 各 tracker 的查询结果（与 metainfo 中的 tracker 顺序一致）。
+    trackers: Vec<TrackerJson>,
+}
+
+/// `--json` 输出中的单个 tracker 条目。
+#[derive(Debug, Serialize)]
+struct TrackerJson {
+    /// tracker URL。
+    url: String,
+    /// 是否成功。
+    ok: bool,
+    /// tracker 返回的 interval（秒）；跳过或失败时为 `null`。
+    interval: Option<u64>,
+    /// 该 tracker 返回的 peer 数量；跳过或失败时为 0。
+    peers: usize,
+    /// 跳过或失败原因；成功时为 `null`。
+    error: Option<String>,
+}
+
+impl PeersJson {
+    /// 由各 tracker 的查询结果与汇总后的 peer 列表构造 JSON DTO。
+    fn new(trackers: &[String], outcomes: &[TrackerOutcome], peers: &[SocketAddr]) -> Self {
+        let tracker_entries = trackers
+            .iter()
+            .zip(outcomes)
+            .map(|(url, outcome)| match outcome {
+                TrackerOutcome::Ok(response) => TrackerJson {
+                    url: url.clone(),
+                    ok: true,
+                    interval: Some(response.interval),
+                    peers: response.peers.len(),
+                    error: None,
+                },
+                TrackerOutcome::Skipped => TrackerJson {
+                    url: url.clone(),
+                    ok: false,
+                    interval: None,
+                    peers: 0,
+                    error: Some("unsupported scheme".to_string()),
+                },
+                TrackerOutcome::Failed(reason) => TrackerJson {
+                    url: url.clone(),
+                    ok: false,
+                    interval: None,
+                    peers: 0,
+                    error: Some(reason.clone()),
+                },
+            })
+            .collect();
+        Self {
+            peers: peers.iter().map(ToString::to_string).collect(),
+            trackers: tracker_entries,
+        }
+    }
 }
 
 /// `--json` 输出所用的 DTO；字段与 `docs/plan.md` §6 M1 的字段清单一致。

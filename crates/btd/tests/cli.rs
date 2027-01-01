@@ -1,7 +1,11 @@
-//! `btd` 命令行集成测试（M0 冒烟 + M1 `btd info`，见 `docs/plan.md` §6 M0/M1）。
+//! `btd` 命令行集成测试（M0 冒烟 + M1 `btd info` + M2 `btd peers`，见 `docs/plan.md` §6）。
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::{Arc, Mutex};
+
+use btd_core::bencode::Node;
 
 /// single-exact.torrent 的 info_hash（由独立实现核对，见 fixtures/README.md）。
 const SINGLE_EXACT_HASH: &str = "e7d445c641467485a109bfaa0cfca4e49c2aeecc";
@@ -50,7 +54,7 @@ fn help_lists_all_subcommands() {
 /// 尚未实现的子命令应明确提示「未实现」，stderr 以 `error:` 开头，退出码 1。
 #[test]
 fn unimplemented_subcommand_exits_1_with_error_prefix() {
-    let (code, _, stderr) = run(&["peers"]);
+    let (code, _, stderr) = run(&["probe"]);
     assert_eq!(code, Some(1), "未实现的子命令应退出 1");
     assert!(
         stderr.starts_with("error: "),
@@ -247,4 +251,273 @@ fn info_oversized_file_exits_1() {
         stderr.starts_with("error: ") && stderr.contains("过大"),
         "stderr 应说明文件过大，实际输出：\n{stderr}"
     );
+}
+
+// ---------- M2：btd peers ----------
+
+/// 构造一个合法的最小单文件 torrent：`length` 字节（piece length 16384，1 个 piece）。
+/// `trackers` 依次写入 `announce`（第一个）与 `announce-list`（其余每个单独成 tier）。
+fn build_torrent(name: &str, length: i64, trackers: &[&str]) -> Vec<u8> {
+    let info = Node::dict(vec![
+        ("length", Node::integer(length)),
+        ("name", Node::bytes(name)),
+        ("piece length", Node::integer(16384)),
+        ("pieces", Node::bytes(vec![0u8; 20])),
+    ]);
+    let mut entries: Vec<(&str, Node)> = Vec::new();
+    if let Some((first, rest)) = trackers.split_first() {
+        entries.push(("announce", Node::bytes(*first)));
+        if !rest.is_empty() {
+            let tiers = rest
+                .iter()
+                .map(|url| Node::list(vec![Node::bytes(*url)]))
+                .collect();
+            entries.push(("announce-list", Node::list(tiers)));
+        }
+    }
+    entries.push(("info", info));
+    Node::dict(entries).encode()
+}
+
+/// 把 torrent 字节写入临时目录，返回其路径字符串。
+fn write_torrent(dir: &tempfile::TempDir, file_name: &str, bytes: &[u8]) -> String {
+    let path = dir.path().join(file_name);
+    std::fs::write(&path, bytes).expect("写入临时 torrent 失败");
+    path.to_str().expect("临时路径应为 UTF-8").to_string()
+}
+
+/// 在后台线程启动返回固定状态码与响应体的 mock tracker（127.0.0.1 随机端口）。
+///
+/// 返回 `http://<addr>/announce` 基址与已记录请求原始 query 的共享列表。
+fn spawn_mock_tracker(status: u16, body: Vec<u8>) -> (String, Arc<Mutex<Vec<String>>>) {
+    let recorded: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let std_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("绑定 mock tracker 失败");
+    // tokio 的 from_std 要求 listener 已处于非阻塞模式，否则 accept 会阻塞整个运行时。
+    std_listener
+        .set_nonblocking(true)
+        .expect("设置 mock tracker 非阻塞失败");
+    let addr = std_listener
+        .local_addr()
+        .expect("获取 mock tracker 地址失败");
+    let thread_recorded = recorded.clone();
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("创建 mock tracker 运行时失败");
+        runtime.block_on(async move {
+            let listener =
+                tokio::net::TcpListener::from_std(std_listener).expect("转换 listener 失败");
+            let app = axum::Router::new().route(
+                "/announce",
+                axum::routing::get(move |uri: axum::http::Uri| {
+                    let recorded = thread_recorded.clone();
+                    let body = body.clone();
+                    async move {
+                        if let Ok(mut guard) = recorded.lock() {
+                            guard.push(uri.query().unwrap_or("").to_string());
+                        }
+                        let status = axum::http::StatusCode::from_u16(status)
+                            .unwrap_or(axum::http::StatusCode::INTERNAL_SERVER_ERROR);
+                        (status, body)
+                    }
+                }),
+            );
+            let _ = axum::serve(listener, app).await;
+        });
+    });
+    (format!("http://{addr}/announce"), recorded)
+}
+
+/// 构造只含 `interval` 与 compact IPv4 peers 的成功响应体。
+fn peers_body(interval: i64, compact: Vec<u8>) -> Vec<u8> {
+    Node::dict(vec![
+        ("interval", Node::integer(interval)),
+        ("peers", Node::bytes(compact)),
+    ])
+    .encode()
+}
+
+#[test]
+fn peers_mock_tracker_human_output_exits_0() {
+    let body = peers_body(1800, vec![1, 2, 3, 4, 0x1F, 0x90, 5, 6, 7, 8, 0x01, 0xBB]);
+    let (tracker_url, _recorded) = spawn_mock_tracker(200, body);
+    let dir = tempfile::tempdir().expect("创建临时目录失败");
+    let torrent = build_torrent("a.bin", 1000, &[&tracker_url]);
+    let path = write_torrent(&dir, "mock.torrent", &torrent);
+    let (code, stdout, stderr) = run(&["peers", &path]);
+    assert_eq!(
+        code,
+        Some(0),
+        "至少一个 tracker 成功应退出 0，stderr：\n{stderr}"
+    );
+    let expected = format!(
+        "Tracker {tracker_url}: ok (interval 1800s, 2 peers)\nPeers (2):\n  1.2.3.4:8080\n  5.6.7.8:443\n"
+    );
+    assert_eq!(stdout, expected);
+    assert!(stderr.is_empty(), "成功时 stderr 应为空：\n{stderr}");
+}
+
+#[test]
+fn peers_json_fields_and_request_query() {
+    let body = peers_body(900, vec![9, 9, 9, 9, 0, 80, 1, 2, 3, 4, 0x1F, 0x90]);
+    let (tracker_base, recorded) = spawn_mock_tracker(200, body);
+    let tracker_url = format!("{tracker_base}?passkey=ab%2Fcd");
+    let dir = tempfile::tempdir().expect("创建临时目录失败");
+    let torrent = build_torrent("a.bin", 5000, &[&tracker_url]);
+    let path = write_torrent(&dir, "mock.torrent", &torrent);
+    let (code, stdout, stderr) = run(&[
+        "peers",
+        "--json",
+        "--port",
+        "6882",
+        "--numwant",
+        "7",
+        "--timeout",
+        "5",
+        &path,
+    ]);
+    assert_eq!(code, Some(0), "stderr：\n{stderr}");
+
+    let value: serde_json::Value = serde_json::from_str(&stdout).expect("stdout 应为合法 JSON");
+    assert_eq!(
+        value["peers"],
+        serde_json::json!(["1.2.3.4:8080", "9.9.9.9:80"])
+    );
+    assert_eq!(
+        value["trackers"],
+        serde_json::json!([{
+            "url": tracker_url,
+            "ok": true,
+            "interval": 900,
+            "peers": 2,
+            "error": null,
+        }])
+    );
+
+    // 断言 mock tracker 收到的原始 query：passkey 原样保留、参数齐全且无 event。
+    let queries = recorded.lock().expect("锁").clone();
+    assert_eq!(queries.len(), 1, "应只收到一次请求");
+    let query = &queries[0];
+    assert!(
+        query.starts_with("passkey=ab%2Fcd&"),
+        "原 query 应原样保留：{query}"
+    );
+    let pairs: HashMap<&str, &str> = query
+        .split('&')
+        .filter_map(|pair| pair.split_once('='))
+        .collect();
+    let info_hash = pairs.get("info_hash").expect("应有 info_hash");
+    assert_eq!(info_hash.len(), 60, "info_hash 应为 60 字符：{info_hash}");
+    assert!(
+        info_hash.starts_with('%'),
+        "info_hash 应全为 %XX 编码：{info_hash}"
+    );
+    let peer_id = pairs.get("peer_id").expect("应有 peer_id");
+    assert_eq!(peer_id.len(), 60, "peer_id 应为 60 字符：{peer_id}");
+    assert_eq!(pairs.get("port"), Some(&"6882"));
+    assert_eq!(pairs.get("uploaded"), Some(&"0"));
+    assert_eq!(pairs.get("downloaded"), Some(&"0"));
+    assert_eq!(pairs.get("left"), Some(&"5000"));
+    assert_eq!(pairs.get("compact"), Some(&"1"));
+    assert_eq!(pairs.get("numwant"), Some(&"7"));
+    assert!(!pairs.contains_key("event"), "M2 不应发送 event：{query}");
+}
+
+#[test]
+fn peers_skipped_and_failed_trackers_exit_1() {
+    let failure_body = Node::dict(vec![(
+        "failure reason",
+        Node::bytes("torrent not registered"),
+    )])
+    .encode();
+    let (failure_url, _recorded_failure) = spawn_mock_tracker(200, failure_body);
+    let (error_url, _recorded_error) = spawn_mock_tracker(500, b"oops".to_vec());
+    let udp = "udp://tracker.example:6969/announce";
+    let dir = tempfile::tempdir().expect("创建临时目录失败");
+    let torrent = build_torrent("a.bin", 1000, &[udp, &failure_url, &error_url]);
+    let path = write_torrent(&dir, "mock.torrent", &torrent);
+
+    let (code, stdout, stderr) = run(&["peers", &path]);
+    assert_eq!(code, Some(1), "全部 tracker 失败应退出 1");
+    let expected = format!(
+        "Tracker {udp}: skipped (unsupported scheme)\n\
+Tracker {failure_url}: failed (tracker 返回错误：torrent not registered)\n\
+Tracker {error_url}: failed (tracker 返回 HTTP 状态码 500)\n\
+Peers (0):\n"
+    );
+    assert_eq!(stdout, expected);
+    assert!(
+        stderr.starts_with("error: "),
+        "stderr 应以 `error:` 开头：\n{stderr}"
+    );
+}
+
+#[test]
+fn peers_json_reports_skipped_and_one_success_exits_0() {
+    let body = peers_body(1800, vec![1, 2, 3, 4, 0x1F, 0x90]);
+    let (ok_url, _recorded) = spawn_mock_tracker(200, body);
+    let udp = "udp://tracker.example:6969/announce";
+    let dir = tempfile::tempdir().expect("创建临时目录失败");
+    let torrent = build_torrent("a.bin", 1000, &[udp, &ok_url]);
+    let path = write_torrent(&dir, "mock.torrent", &torrent);
+
+    let (code, stdout, stderr) = run(&["peers", "--json", &path]);
+    assert_eq!(
+        code,
+        Some(0),
+        "至少一个 tracker 成功应退出 0，stderr：\n{stderr}"
+    );
+    let value: serde_json::Value = serde_json::from_str(&stdout).expect("stdout 应为合法 JSON");
+    assert_eq!(value["peers"], serde_json::json!(["1.2.3.4:8080"]));
+    assert_eq!(
+        value["trackers"][0],
+        serde_json::json!({
+            "url": udp,
+            "ok": false,
+            "interval": null,
+            "peers": 0,
+            "error": "unsupported scheme",
+        })
+    );
+    assert_eq!(
+        value["trackers"][1],
+        serde_json::json!({
+            "url": &ok_url,
+            "ok": true,
+            "interval": 1800,
+            "peers": 1,
+            "error": null,
+        })
+    );
+}
+
+#[test]
+fn peers_without_trackers_exits_1() {
+    let dir = tempfile::tempdir().expect("创建临时目录失败");
+    let torrent = build_torrent("a.bin", 1000, &[]);
+    let path = write_torrent(&dir, "no-tracker.torrent", &torrent);
+    let (code, stdout, stderr) = run(&["peers", &path]);
+    assert_eq!(code, Some(1), "无 tracker 应退出 1");
+    assert!(stdout.is_empty(), "无 tracker 时 stdout 应为空：\n{stdout}");
+    assert!(
+        stderr.starts_with("error: ") && stderr.contains("没有任何 tracker"),
+        "stderr 应说明没有 tracker：\n{stderr}"
+    );
+}
+
+#[test]
+fn peers_usage_errors_exit_2() {
+    let (code, _, _) = run(&["peers"]);
+    assert_eq!(code, Some(2), "缺少路径参数应退出 2");
+    let (code, _, _) = run(&["peers", "some.torrent", "--port", "not-a-port"]);
+    assert_eq!(code, Some(2), "非法 --port 应退出 2");
+}
+
+#[test]
+fn peers_nonexistent_torrent_exits_1() {
+    let (code, stdout, stderr) = run(&["peers", "fixtures/not-exist.torrent"]);
+    assert_eq!(code, Some(1));
+    assert!(stdout.is_empty());
+    assert!(stderr.starts_with("error: "), "stderr：\n{stderr}");
 }

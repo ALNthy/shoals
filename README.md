@@ -29,7 +29,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo run -p btd -- --help
 ```
 
-子命令：`info`（M1）、`peers`（M2）、`probe`（M3）、`download`（M4）、`serve`（M6）。当前（M0）所有子命令均提示「未实现」并以退出码 1 结束。
+子命令：`info`（M1，已实现）、`peers`（M2，已实现）、`probe`（M3）、`download`（M4）、`serve`（M6）。尚未实现的子命令会提示「未实现」并以退出码 1 结束。
 
 ## 与 rqbit 互通测试
 
