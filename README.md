@@ -1,0 +1,40 @@
+# shoals — BitTorrent 下载器
+
+项目名 **shoals**：从零实现的 BitTorrent 下载器，命令行二进制为 `btd`。
+
+- `crates/btd-core`：协议与引擎库
+- `crates/btd`：命令行 `btd` 与本地守护进程
+- `crates/fixturegen`：测试夹具生成工具（M3 起）
+- `web/`：Vite + Vue 3 + TypeScript 前端（M7 起）
+
+需求规范与里程碑计划见 [docs/plan.md](docs/plan.md)。
+
+## 环境要求
+
+- Rust stable ≥ 1.85（`rust-toolchain.toml` 指定 stable 通道与 rustfmt、clippy 组件）
+- 前端（M7 起）：Node.js 与 npm
+
+## 构建与测试
+
+```bash
+cargo build --workspace
+cargo test --workspace
+cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
+```
+
+## 运行
+
+```bash
+cargo run -p btd -- --help
+```
+
+子命令：`info`（M1）、`peers`（M2）、`probe`（M3）、`download`（M4）、`serve`（M6）。当前（M0）所有子命令均提示「未实现」并以退出码 1 结束。
+
+## 与 rqbit 互通测试
+
+M3 起可用 [rqbit](https://github.com/ikatson/rqbit) 作为真实对端做手动或 ignored 的互通测试（见 `docs/plan.md` §5）：
+
+- 做种：`rqbit download -o <dir> <file>.torrent`（数据已在目录中；若需 overwrite 相关开关，以 `rqbit --help` 为准），监听地址看日志。
+- 注意：rqbit 默认 HTTP API 也使用 `127.0.0.1:3030`，与 `btd serve` 默认端口冲突，测试时错开端口。
+- 互通测试需要本机安装 rqbit，不进 CI；CI 只跑离线测试。
