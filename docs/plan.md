@@ -71,7 +71,7 @@
 | M9 | magnet（BEP 9/10） | 2–3 天 | 仅验收标准 |
 | M10 | DHT + UDP tracker + PEX | 4–6 天 | 仅验收标准 |
 
-> 实现状态（2027-01-01）：M0–M10 已全部实现并通过 v0.5 验收（`cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`、`web` 的 `vue-tsc --noEmit` + `npm run build`、ignored 的 rqbit 互通测试 6 项全部通过）；2027-01-01 M11（pause/resume）、M12（守护进程做种）已完成并通过验收（同上命令 + rqbit 互通 7 项；v0.6 进行中）；后续规划见 §9 路线图（v0.6–v1.0）。
+> 实现状态（2027-01-01）：M0–M10 已全部实现并通过 v0.5 验收（`cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`、`web` 的 `vue-tsc --noEmit` + `npm run build`、ignored 的 rqbit 互通测试 6 项全部通过）；2027-01-01 M11（pause/resume）、M12（守护进程做种，含 `--no-seed`）已完成并通过验收（同上命令 + rqbit 互通 7 项；v0.6 进行中）；后续规划见 §9 路线图（v0.6–v1.0）。
 
 估算假设：熟悉 Rust、每天 4–6 小时、含测试；仅作相对参考。
 
@@ -143,7 +143,7 @@ shoals/
 
 ### 3.5 守护进程与 HTTP API（M6）
 
-- 启动：`btd serve --port 3030 --listen-port 6881 --out <dir>`：HTTP 默认只绑 `127.0.0.1`；同时托管 `web/dist`。`--listen-port`（默认 6881，`0` 随机）是共享 BT 监听（M12，绑 `0.0.0.0`）：单端口按对端握手 `info_hash` 路由到对应 torrent 的入站队列，未知/已释放的 `info_hash` 与非法握手立即关闭。
+- 启动：`btd serve --port 3030 --listen-port 6881 --out <dir> [--no-seed]`：HTTP 默认只绑 `127.0.0.1`；同时托管 `web/dist`。`--listen-port`（默认 6881，`0` 随机）是共享 BT 监听（M12，绑 `0.0.0.0`）：单端口按对端握手 `info_hash` 路由到对应 torrent 的入站队列，未知/已释放的 `info_hash` 与非法握手立即关闭。`--no-seed` 关闭完成后做种（默认做种），完成后状态为 `done` 且入站连接关闭。
 - 端点（`/api/v1`）：
 
 | 方法与路径 | 作用 |
@@ -158,7 +158,7 @@ shoals/
 | `GET /api/v1/events` | SSE 事件流 |
 
 - pause/resume（M11）：成功返回 200 + 详情 DTO；不存在 404；状态不合法（暂停 `done`/`error`、恢复非 `paused`）409 `invalid_state`（`seeding` 可暂停与恢复）；暂停中再次 pause 幂等成功；重启 serve 不保留 `paused`（M27 持久化）。
-- 做种（M12）：serve 中所有 torrent 以 `seed_after_complete` 运行，下载/校验完成即进入 `seeding` 并保持做种（入站连接经共享监听路由）；暂停/删除时注销路由并断开入站连接，恢复时重新注册；`up_bps` 由入站上传字节驱动。
+- 做种（M12）：serve 默认所有 torrent 以 `seed_after_complete` 运行，下载/校验完成即进入 `seeding` 并保持做种（入站连接经共享监听路由）；暂停/删除时注销路由并断开入站连接，恢复时重新注册；`up_bps` 由入站上传字节驱动。`--no-seed` 时 `seed_after_complete = false`：完成后进入 `done`（仍广播 `completed`），入站连接关闭，`done` 不可暂停/恢复。
 - 事件：1 Hz `snapshot`（全部摘要）+ 状态变化即时事件（added/completed/error/removed/paused/resumed）；断线重连；失败回退轮询。
 - DTO 摘要：`{id: u64, name, info_hash(hex), state, total_bytes, downloaded_bytes, progress, down_bps, up_bps, peers, error}`；`state`：`queued | verifying | downloading | paused | seeding | done | error`（`paused` M11、`seeding` M12 加入；serve 下载完成进入 `seeding`，`done` 保留定义但正常不再进入）。详情另含 `files[{path, length}]`。
 - 并发：`Session` 持有 `HashMap<u64, Arc<TorrentHandle>>`；API 处理经 mpsc 发命令给 Session；SSE 用 `broadcast`；快照用原子计数。Ctrl-C 统一取消。
@@ -520,14 +520,14 @@ Have: 0-1
 
 ### M12 任务单：守护进程做种（v0.6）
 
-- 范围：`btd serve` 新增 `--listen-port <port>`（绑定 `0.0.0.0`，默认 6881，`0` 随机；stderr 打印 `bt listening on 0.0.0.0:<port>`；与 HTTP `--port` 区分）。单一共享 TCP 监听：accept 后窥视（peek）68 字节握手取出 `info_hash`，路由到对应 torrent 的入站队列；无效握手或未知/已释放的 `info_hash` 立即关闭连接。`TorrentEngine::with_inbound_streams(streams, listen_port)` 注入外部路由的入站连接（不再自行 `bind`；`listen_port` 仅用于向 tracker/DHT 通告本端端口）。serve 中所有 torrent 以 `seed_after_complete = true` 运行，下载完成后保持做种；`state` 增加 `seeding`（`done` 保留在 DTO 定义中，serve 正常不再进入）。
+- 范围：`btd serve` 新增 `--listen-port <port>`（绑定 `0.0.0.0`，默认 6881，`0` 随机；stderr 打印 `bt listening on 0.0.0.0:<port>`；与 HTTP `--port` 区分）与 `--no-seed`（关闭完成后做种；默认做种）。单一共享 TCP 监听：accept 后窥视（peek）68 字节握手取出 `info_hash`，路由到对应 torrent 的入站队列；无效握手或未知/已释放的 `info_hash` 立即关闭连接。`TorrentEngine::with_inbound_streams(streams, listen_port)` 注入外部路由的入站连接（不再自行 `bind`；`listen_port` 仅用于向 tracker/DHT 通告本端端口）。serve 默认所有 torrent 以 `seed_after_complete = true` 运行，下载完成后保持做种；`--no-seed` 时完成后进入 `done` 且入站连接关闭；`state` 增加 `seeding`（`done` 保留在 DTO 定义中，仅在 `--no-seed` 下进入）。
 - 状态与生命周期：
   - 下载/校验完成（`Progress::pieces_done == pieces_total`，由 1 Hz ticker 检测）时 `downloading → seeding` 并广播 `completed`；已完整数据添加后直接进入 seeding。
   - `seeding` 可被 pause（停做种、断开入站连接、释放路由）与 resume（重校验后重新进入 seeding）；删除/暂停时从路由表注销，恢复时注册全新入站队列；旧任务不得覆盖 `paused`/`seeding`。
   - `up_bps` 沿用现有 DTO 字段，由入站上传字节经 `Progress::uploaded_bytes` 驱动（不新增 DTO 字段）。
 - 核心取消：`run_inbound_task` 的握手阶段也响应取消令牌，暂停/删除时立即关闭正在握手的入站连接。
 - 前端：暂停/恢复按钮把 `seeding` 视为可暂停状态。
-- 测试：serve 离线集成（两个完整 torrent 经共享端口按 info_hash 路由到各自引擎，实际完成握手 + bitfield + interested/unchoke + request/piece 数据一致；未知/非法握手立即关闭；pause/delete 释放路由并断开连接；resume 重新注册）；rqbit ignored 互通（rqbit 从 `btd serve` 完整下载且哈希一致、完成后保持 seeding）。原有 serve 测试中完成态的 `done` 断言更新为 `seeding`。
+- 测试：serve 离线集成（两个完整 torrent 经共享端口按 info_hash 路由到各自引擎，实际完成握手 + bitfield + interested/unchoke + request/piece 数据一致；未知/非法握手立即关闭；pause/delete 释放路由并断开连接；resume 重新注册；`--no-seed` 下完成进入 `done`、广播 `completed`、入站关闭、pause/resume 409）；rqbit ignored 互通（rqbit 从 `btd serve` 完整下载且哈希一致、完成后保持 seeding）；`serve --help` 列出 `--no-seed`。原有 serve 测试中完成态的 `done` 断言更新为 `seeding`。
 - 验收命令：`cargo fmt --all --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo test --workspace`；`cd web && npm ci && npm run typecheck && npm run build`；`cargo test -p btd --test rqbit_interop -- --ignored --test-threads=1`。
 
 ## 7. 主要风险
@@ -572,8 +572,8 @@ Have: 0-1
   - 范围：引擎暂停/恢复——暂停即取消下载任务、断开全部 peer、announce `stopped`、保留已落盘数据；恢复重走启动流程并重校验。serve 的 `POST /torrents/{id}/pause|resume` 替换 501；DTO `state` 增加 `paused`；SSE 状态事件；Web 列表/详情暂停、恢复按钮。
   - 验收：暂停后无 peer 流量且 `state=paused`，恢复后继续完成；对已完成/暂停中/不存在任务的重复调用语义明确并有测试；Web 按钮可用；重启 serve 不保留 paused（M27 持久化）。
 - **M12 守护进程做种**（3–5 天，2027-01-01 已完成）
-  - 范围：`btd serve` 新增 BT 监听端口 `--listen-port`（默认 6881，`0` 随机；与 HTTP 的 `--port` 区分）；单端口共享监听，握手读出 `info_hash` 后路由到对应 torrent 的入站队列（engine 提供注入入站连接的接口，不再自己 bind）；完成任务保持做种；`state` 增加 `seeding`；上传字节/`up_bps` 进 DTO；Web 展示。
-  - 验收：rqbit 从 `btd serve` 完整下载且哈希一致（ignored 互通测试）；未知 info_hash 立即关闭；多 torrent 共享端口互不干扰；删除/暂停时释放路由。
+  - 范围：`btd serve` 新增 BT 监听端口 `--listen-port`（默认 6881，`0` 随机；与 HTTP 的 `--port` 区分）与 `--no-seed`（可选关闭完成后做种，默认做种）；单端口共享监听，握手读出 `info_hash` 后路由到对应 torrent 的入站队列（engine 提供注入入站连接的接口，不再自己 bind）；完成任务保持做种（`--no-seed` 时为 `done` 并关闭入站）；`state` 增加 `seeding`；上传字节/`up_bps` 进 DTO；Web 展示。
+  - 验收：rqbit 从 `btd serve` 完整下载且哈希一致（ignored 互通测试）；未知 info_hash 立即关闭；多 torrent 共享端口互不干扰；删除/暂停时释放路由；`--no-seed` 完成后进入 `done` 且不再做种。
 - **M13 文件选择、优先级与顺序下载**（4–6 天）
   - 范围：按文件选择（下载/跳过）与优先级（高/正常/跳过）贯穿 metainfo/engine/picker/storage（跳过的文件不请求、不写盘；跨文件 piece 的边界规则在任务单定义）；`--sequential` 顺序下载；API 更新文件选择、Web 文件勾选；续传重校验只覆盖选中文件。
   - 验收：只写选中文件且跨文件 piece 哈希通过；优先级影响 picker 顺序的单测；顺序下载按 piece index 推进；Web 勾选生效；rqbit 互通不回归。

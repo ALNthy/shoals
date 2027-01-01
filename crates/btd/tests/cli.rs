@@ -1003,6 +1003,16 @@ fn serve_without_out_exits_2() {
 }
 
 #[test]
+fn serve_help_lists_no_seed() {
+    let (code, stdout, _) = run(&["serve", "--help"]);
+    assert_eq!(code, Some(0), "serve --help 应退出 0");
+    assert!(
+        stdout.contains("--no-seed"),
+        "serve --help 应列出 --no-seed：\n{stdout}"
+    );
+}
+
+#[test]
 fn serve_cli_prints_port_and_serves_api_and_static() {
     use std::io::{BufRead, BufReader};
     use std::process::Stdio;

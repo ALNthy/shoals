@@ -75,6 +75,9 @@ pub(crate) struct ServeArgs {
     /// BT 入站监听端口（做种；绑定 0.0.0.0；默认 6881；0 表示由系统分配随机端口）
     #[arg(long, default_value_t = 6881)]
     pub(crate) listen_port: u16,
+    /// 下载完成后不继续做种（默认做种直到暂停/删除/退出；给出后完成态为 `done`）
+    #[arg(long)]
+    pub(crate) no_seed: bool,
     /// 默认下载目录（相对路径的文件下载到此目录；不存在时在添加 torrent 时创建）
     #[arg(long)]
     pub(crate) out: PathBuf,
@@ -99,7 +102,7 @@ pub(crate) fn cmd_serve(args: &ServeArgs) -> anyhow::Result<()> {
         eprintln!("listening on http://{addr}");
         eprintln!("bt listening on {bt_addr}");
         tracing::info!(%addr, %bt_addr, out = %args.out.display(), "btd serve 启动");
-        let session = Session::start(args.out.clone(), bt_listener)?;
+        let session = Session::start(args.out.clone(), bt_listener, !args.no_seed)?;
         run_server(listener, session, PathBuf::from(WEB_DIST_DIR), async {
             let _ = tokio::signal::ctrl_c().await;
         })
@@ -633,7 +636,12 @@ impl Session {
     /// 启动 Session actor 与共享 BT 监听（需要处于 tokio 运行时内）。
     ///
     /// `bt_listener` 已绑定；其端口用于向 tracker 通告并转发给各引擎。
-    fn start(default_out_dir: PathBuf, bt_listener: TcpListener) -> anyhow::Result<Self> {
+    /// `seeding` 为 false 时（`--no-seed`）任务完成后停在 `done` 并停止做种。
+    fn start(
+        default_out_dir: PathBuf,
+        bt_listener: TcpListener,
+        seeding: bool,
+    ) -> anyhow::Result<Self> {
         let bt_port = bt_listener
             .local_addr()
             .context("获取 BT 监听地址失败")?
@@ -654,6 +662,7 @@ impl Session {
             Arc::clone(&default_out_dir),
             router,
             bt_port,
+            seeding,
         ));
         Ok(Self {
             cmd_tx,
@@ -793,6 +802,7 @@ async fn session_actor(
     default_out_dir: Arc<PathBuf>,
     router: InboundRouter,
     bt_port: u16,
+    seeding: bool,
 ) {
     let mut entries: BTreeMap<u64, Entry> = BTreeMap::new();
     let mut next_id: u64 = 1;
@@ -821,10 +831,11 @@ async fn session_actor(
                             default_out_dir.as_ref().clone(),
                         ));
                         let metainfo = Arc::new(metainfo);
-                        // 每个 torrent 使用一次性随机 peer_id；serve 始终在下载完成后保持做种（M12）。
+                        // 每个 torrent 使用一次性随机 peer_id；默认在下载完成后保持做种（M12），
+                        // `--no-seed` 时改为完成后停在 `done`。
                         let config = EngineConfig {
                             peer_id: btd_core::tracker::generate_peer_id(),
-                            seed_after_complete: true,
+                            seed_after_complete: seeding,
                             ..EngineConfig::default()
                         };
                         let cancel = CancellationToken::new();
@@ -971,9 +982,11 @@ async fn session_actor(
             _ = ticker.tick() => {
                 let now = Instant::now();
                 for entry in entries.values_mut() {
-                    // 下载完成检测（M12）：serve 以 seed_after_complete 运行，引擎完成下载后不
-                    // 返回；校验进度达到全部 piece 时切换为 seeding 并广播 completed。
-                    let complete = entry.handle.state() == TorrentState::Downloading
+                    // 下载完成检测（M12）：开启做种时引擎完成下载后不返回，校验进度达到全部
+                    // piece 时切换为 seeding 并广播 completed；`--no-seed` 时由引擎返回 Ok 后
+                    // 在 run_torrent 中直接进入 `done`，这里不切换到 seeding。
+                    let complete = seeding
+                        && entry.handle.state() == TorrentState::Downloading
                         && entry
                             .handle
                             .current_progress()
@@ -1519,10 +1532,11 @@ mod tests {
         }
     }
 
-    /// 启动测试服务器（127.0.0.1 随机端口；临时 out/web 目录；保留句柄）。
-    async fn start_server_with(
+    /// 启动测试服务器（可指定下载完成后是否做种）。
+    async fn start_server_with_seeding(
         out_dir: tempfile::TempDir,
         web_dir: tempfile::TempDir,
+        seeding: bool,
     ) -> TestServer {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
             .await
@@ -1532,8 +1546,8 @@ mod tests {
             .await
             .expect("绑定 BT 端口失败");
         let bt_port = bt_listener.local_addr().expect("获取 BT 地址失败").port();
-        let session =
-            Session::start(out_dir.path().to_path_buf(), bt_listener).expect("启动 Session 失败");
+        let session = Session::start(out_dir.path().to_path_buf(), bt_listener, seeding)
+            .expect("启动 Session 失败");
         let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
         let task = tokio::spawn(run_server(
             listener,
@@ -1554,13 +1568,18 @@ mod tests {
         }
     }
 
-    /// 启动带默认 web 目录（含 index.html）的测试服务器。
+    /// 启动带默认 web 目录（含 index.html）的测试服务器（默认开启做种）。
     async fn start_test_server() -> TestServer {
+        start_test_server_with_seeding(true).await
+    }
+
+    /// 启动带默认 web 目录（含 index.html）的测试服务器（可指定是否做种）。
+    async fn start_test_server_with_seeding(seeding: bool) -> TestServer {
         let out_dir = tempfile::tempdir().expect("创建临时目录失败");
         let web_dir = tempfile::tempdir().expect("创建临时目录失败");
         std::fs::write(web_dir.path().join("index.html"), "<html>index</html>")
             .expect("写入 index.html 失败");
-        start_server_with(out_dir, web_dir).await
+        start_server_with_seeding(out_dir, web_dir, seeding).await
     }
 
     /// 生成确定性数据。
@@ -2606,6 +2625,67 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn no_seed_finishes_in_done_and_closes_inbound() {
+        let server = start_test_server_with_seeding(false).await;
+        let client = reqwest::Client::new();
+
+        // 先订阅 SSE，确认 --no-seed 下完成仍广播 completed（状态为 done）。
+        let response = client
+            .get(format!("{}/api/v1/events", server.base))
+            .send()
+            .await
+            .expect("连接 SSE 失败");
+        assert_eq!(response.status(), 200);
+        let mut stream = Box::pin(response.bytes_stream());
+        let mut buffer = String::new();
+
+        let data = sample_data(20_000, 66);
+        std::fs::write(server.out_dir.path().join("noseed.bin"), &data).expect("写入失败");
+        let torrent = build_torrent("noseed.bin", &data, 16384);
+        let info_hash = metainfo::from_bytes(&torrent)
+            .expect("torrent 应合法")
+            .info_hash;
+        let created: serde_json::Value = upload(&client, &server.base, &torrent)
+            .await
+            .json()
+            .await
+            .expect("JSON");
+        let id = created["id"].as_u64().expect("id");
+
+        let detail = wait_for_state(&client, &server.base, id, "done").await;
+        assert_eq!(
+            detail["state"], "done",
+            "关闭做种后完成态应为 done：{detail}"
+        );
+        assert_eq!(detail["progress"], 1.0);
+        read_sse_until(&mut stream, &mut buffer, |text| {
+            text.contains("event: added") && text.contains("event: completed")
+        })
+        .await;
+        let events = parse_sse_events(&buffer);
+        let completed = events
+            .iter()
+            .find(|(name, _)| name == "completed")
+            .expect("应有 completed 事件");
+        let completed: serde_json::Value = serde_json::from_str(&completed.1).expect("JSON");
+        assert_eq!(completed["id"], id);
+        assert_eq!(completed["state"], "done");
+
+        // 不再做种：新入站握手立即被关闭；done 状态不可暂停/恢复。
+        let mut inbound = bt_connect(server.bt_port, info_hash, [0x77; 20]).await;
+        expect_peer_closed(&mut inbound).await;
+        for action in ["pause", "resume"] {
+            let response = client
+                .post(format!("{}/api/v1/torrents/{id}/{action}", server.base))
+                .send()
+                .await
+                .expect("请求失败");
+            assert_error_json(response, 409, "invalid_state").await;
+        }
+        server.stop().await;
+    }
+
+    #[tokio::test]
     async fn pause_and_resume_emit_sse_events_and_snapshots() {
         let server = start_test_server().await;
         let client = reqwest::Client::new();
@@ -3103,8 +3183,8 @@ mod tests {
             .await
             .expect("绑定 BT 端口失败");
         let bt_addr = bt_listener.local_addr().expect("获取 BT 地址失败");
-        let session =
-            Session::start(out_dir.path().to_path_buf(), bt_listener).expect("启动 Session 失败");
+        let session = Session::start(out_dir.path().to_path_buf(), bt_listener, true)
+            .expect("启动 Session 失败");
         let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
 
         // 放一个未完成的 torrent（无 peer，会很快进入 error；不影响关闭验证）。

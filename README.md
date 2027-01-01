@@ -51,7 +51,7 @@ cargo run -p btd -- download <torrent|magnet> --out <dir> [--peer 127.0.0.1:6881
 ## 守护进程与 HTTP API（serve）
 
 ```bash
-cargo run -p btd -- serve --port 3030 --listen-port 6881 --out <dir>
+cargo run -p btd -- serve --port 3030 --listen-port 6881 --out <dir> [--no-seed]
 ```
 
 - HTTP 只监听 `127.0.0.1`（默认端口 3030；`--port 0` 由系统分配）；`--out` 为默认下载目录；同时托管 `web/dist` 静态资源（未知路径回退 `index.html`）。启动时 stderr 打印 `listening on http://127.0.0.1:<port>` 与 `bt listening on 0.0.0.0:<port>`。
@@ -63,7 +63,7 @@ cargo run -p btd -- serve --port 3030 --listen-port 6881 --out <dir>
   - `POST /torrents/{id}/pause`：暂停（M11：取消任务、断开 peer、尽力 announce `stopped`、保留已落盘数据；对已暂停幂等）；`POST /torrents/{id}/resume`：恢复（重新启动并重校验已有数据；仅 `paused` 允许）；成功均返回 200 + 详情 DTO，不存在 404，状态不合法 409 `invalid_state`；重启 serve 不保留 `paused`；
   - `GET /events`：SSE（1 Hz `snapshot` + 即时 `added`/`completed`/`error`/`removed`/`paused`/`resumed`），`state` 含 `paused`（M11）与 `seeding`（M12）。
 - 错误统一为 `{code, message}` JSON；校验 `Host`/`Origin` 只允许本机；Ctrl-C 优雅退出并取消所有任务。
-- 做种（M12）：所有 torrent 下载/校验完成后进入 `seeding` 并保持做种（未完成时也可向入站 peer 提供已校验 piece）；`seeding` 可暂停/恢复；删除或暂停时注销路由并断开入站连接；`up_bps` 由入站上传字节计算。
+- 做种（M12）：所有 torrent 下载/校验完成后进入 `seeding` 并保持做种（未完成时也可向入站 peer 提供已校验 piece）；`seeding` 可暂停/恢复；删除或暂停时注销路由并断开入站连接；`up_bps` 由入站上传字节计算。`--no-seed` 可关闭做种：完成后停在 `done`（仍广播 `completed`），入站连接关闭，`done` 状态不可暂停/恢复。
 
 ## Web 前端（web）
 
