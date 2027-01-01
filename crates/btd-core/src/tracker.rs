@@ -46,10 +46,34 @@ pub const MAX_REDIRECTS: usize = 10;
 /// `peer_id` 的 8 字节前缀（`-BT0001-`）。
 pub const PEER_ID_PREFIX: &[u8; 8] = b"-BT0001-";
 
+/// announce 的生命周期事件（`event` 参数，BEP 3）。
+///
+/// M2 不发送 event（[`AnnounceParams::event`] 为 `None`）；M4 起按需要携带 started/completed/stopped。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AnnounceEvent {
+    /// 开始下载（`started`）。
+    Started,
+    /// 下载完成（`completed`）。
+    Completed,
+    /// 停止（`stopped`）。
+    Stopped,
+}
+
+impl AnnounceEvent {
+    /// 查询串中使用的文本形式。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AnnounceEvent::Started => "started",
+            AnnounceEvent::Completed => "completed",
+            AnnounceEvent::Stopped => "stopped",
+        }
+    }
+}
+
 /// 一次 announce 请求所需的参数。
 ///
 /// `peer_id` 由调用方提供：[`generate_peer_id`] 生成随机值，测试可注入固定值。
-/// M2 不发送 `event` 参数。
+/// `event` 为 `None` 时不发送 `event` 参数（M2 行为）；M5 起使用 [`AnnounceEvent`]。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AnnounceParams {
     /// 20 字节 info hash（来自 `Metainfo::info_hash`）。
@@ -66,10 +90,13 @@ pub struct AnnounceParams {
     pub left: u64,
     /// 向 tracker 请求的 peer 数量。
     pub numwant: u32,
+    /// 生命周期事件；`None` 表示不发送 `event` 参数。
+    pub event: Option<AnnounceEvent>,
 }
 
 impl AnnounceParams {
-    /// 以默认值构造：`port` 为 [`DEFAULT_PORT`]，`uploaded`/`downloaded` 为 0，`numwant` 为 [`DEFAULT_NUMWANT`]。
+    /// 以默认值构造：`port` 为 [`DEFAULT_PORT`]，`uploaded`/`downloaded` 为 0，`numwant` 为 [`DEFAULT_NUMWANT`]，
+    /// `event` 为 `None`。
     pub fn new(info_hash: [u8; 20], peer_id: [u8; 20], left: u64) -> Self {
         Self {
             info_hash,
@@ -79,6 +106,7 @@ impl AnnounceParams {
             downloaded: 0,
             left,
             numwant: DEFAULT_NUMWANT,
+            event: None,
         }
     }
 }
@@ -240,6 +268,11 @@ pub fn build_announce_url(
         "&port={}&uploaded={}&downloaded={}&left={}&compact=1&numwant={}",
         params.port, params.uploaded, params.downloaded, params.left, params.numwant
     );
+    // event 只在显式设置时附加在参数末尾；None 时保持 M2 行为（不发送 event）。
+    if let Some(event) = params.event {
+        url.push_str("&event=");
+        url.push_str(event.as_str());
+    }
 
     // 用 url crate 校验最终 URL 合法；它不参与 query 的重新组装，因此不会改写原 query 字节。
     if url::Url::parse(&url).is_err() {
@@ -505,6 +538,7 @@ mod tests {
             downloaded: 0,
             left: 32768,
             numwant: 50,
+            event: None,
         }
     }
 
@@ -604,6 +638,29 @@ mod tests {
     }
 
     #[test]
+    fn event_parameter_is_only_sent_when_set() {
+        let mut params = sample_params();
+        assert!(
+            !build_announce_url("http://tracker.example/announce", &params)
+                .expect("应成功构造")
+                .contains("event="),
+            "event 为 None 时不应发送 event"
+        );
+        params.event = Some(AnnounceEvent::Started);
+        let url =
+            build_announce_url("http://tracker.example/announce", &params).expect("应成功构造");
+        assert!(url.ends_with("&event=started"), "URL：{url}");
+        params.event = Some(AnnounceEvent::Completed);
+        let url =
+            build_announce_url("http://tracker.example/announce", &params).expect("应成功构造");
+        assert!(url.ends_with("&event=completed"), "URL：{url}");
+        params.event = Some(AnnounceEvent::Stopped);
+        let url =
+            build_announce_url("http://tracker.example/announce", &params).expect("应成功构造");
+        assert!(url.ends_with("&event=stopped"), "URL：{url}");
+    }
+
+    #[test]
     fn build_url_encodes_all_params() {
         let params = AnnounceParams {
             info_hash: [0u8; 20],
@@ -613,6 +670,7 @@ mod tests {
             downloaded: 6,
             left: 7,
             numwant: 9,
+            event: None,
         };
         let url =
             build_announce_url("https://tracker.example/announce", &params).expect("应成功构造");

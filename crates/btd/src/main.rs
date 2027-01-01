@@ -1,7 +1,7 @@
 //! `btd`：BitTorrent 下载器的命令行入口。
 //!
 //! 已实现：`info`（M1，解析 `.torrent` 并展示元数据）、`peers`（M2，通过 HTTP(S) tracker 查询 peer）、
-//! `probe`（M3，对单个 peer 做握手 + 消息探测）、`download`（M4，单 peer 下载）。
+//! `probe`（M3，对单个 peer 做握手 + 消息探测）、`download`（M4/M5，多 peer 下载与续传）。
 //! 其余子命令（`serve`）已注册但尚未实现，
 //! 调用时会明确提示「未实现」并以退出码 1 结束；各子命令计划见 `docs/plan.md` §6。
 
@@ -13,18 +13,17 @@ use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use btd_core::engine::{self, DownloadParams};
+use btd_core::engine::{DownloadStats, EngineConfig, TorrentEngine};
 use btd_core::metainfo::{self, Metainfo};
 use btd_core::peer::bitfield::format_ranges;
 use btd_core::peer::conn::{self, ProbeOptions, ProbeResult};
-use btd_core::storage::Storage;
 use btd_core::tracker::{self, AnnounceParams, AnnounceResponse};
 use clap::{ArgAction, Args, Parser, Subcommand};
 use serde::Serialize;
+use tokio_util::sync::CancellationToken;
 use tracing_subscriber::EnvFilter;
 
 /// BitTorrent 下载器（CLI + 本地守护进程）。
@@ -103,8 +102,8 @@ struct DownloadArgs {
     /// 输出目录（不存在时自动创建）
     #[arg(long)]
     out: PathBuf,
-    /// 对端地址（可重复指定；依次尝试直到某个对端下载成功）
-    #[arg(long = "peer", value_name = "ADDR", required = true)]
+    /// 对端地址（可重复指定；与 tracker 返回的候选合并使用）
+    #[arg(long = "peer", value_name = "ADDR")]
     peers: Vec<SocketAddr>,
 }
 
@@ -282,50 +281,67 @@ fn render_probe_human(result: &ProbeResult) -> String {
     out
 }
 
-/// `btd download`：下载 `.torrent` 到输出目录（M4：单 peer）。
+/// `btd download`：下载 `.torrent` 到输出目录（M5：多 peer、多文件、续传）。
 ///
-/// 对 `--peer` 候选按顺序逐个尝试，直到某个对端完成整个下载；全部失败时返回最后一个错误。
-/// 成功时在 stdout 输出一行结果并以退出码 0 结束。
+/// 候选 peer 来自 `--peer` 与 tracker announce；由 [`TorrentEngine`] 完成下载。
+/// 已有输出文件时先重校验（续传）；Ctrl-C 触发取消（已落盘的 piece 保留，再次运行可续传）。
+/// 进度行与日志写 stderr，成功时在 stdout 输出一行结果并以退出码 0 结束。
 fn cmd_download(args: &DownloadArgs) -> Result<()> {
     let bytes = read_torrent_file(&args.path)?;
     let metainfo = metainfo::from_bytes(&bytes)?;
-    // core 的下载引擎是异步的；CLI 用单线程 runtime 驱动。
+    let config = EngineConfig {
+        peer_id: tracker::generate_peer_id(),
+        extra_peers: args.peers.clone(),
+        ..EngineConfig::default()
+    };
+    // core 的引擎是异步的；CLI 用单线程 runtime 驱动。
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .context("创建异步运行时失败")?;
-    let summary: engine::DownloadSummary = runtime.block_on(async {
-        let storage = Arc::new(Storage::prepare(&args.out, &metainfo)?);
-        let peer_id = tracker::generate_peer_id();
-        let mut last_error: Option<engine::DownloadError> = None;
-        for &peer_addr in &args.peers {
-            let params = DownloadParams::new(peer_addr, peer_id);
-            match engine::download_from_peer(&metainfo, Arc::clone(&storage), &params).await {
-                Ok(summary) => return Ok(summary),
-                Err(err) => last_error = Some(err),
+    let stats: DownloadStats = runtime.block_on(async {
+        let engine = TorrentEngine::new(metainfo.clone(), &args.out, config).await?;
+        let progress = engine.progress();
+        let total_bytes = metainfo.total_length;
+        // 每秒向 stderr 打印一行进度（短下载可能一次都不打印）。
+        let progress_task = tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_secs(1));
+            ticker.tick().await; // 第一次立即触发，跳过
+            loop {
+                ticker.tick().await;
+                eprintln!(
+                    "progress: {}/{} pieces, {}/{} bytes, peers={}",
+                    progress.pieces_done(),
+                    progress.pieces_total(),
+                    progress.downloaded_bytes(),
+                    total_bytes,
+                    progress.peers_connected()
+                );
             }
-        }
-        match last_error {
-            Some(err) => Err(err.into()),
-            None => bail!("未指定 peer"),
-        }
+        });
+        let cancel = CancellationToken::new();
+        let mut run = Box::pin(engine.run(cancel.clone()));
+        let result = loop {
+            tokio::select! {
+                result = &mut run => break result,
+                // Ctrl-C：触发取消并继续等待引擎完成收尾（保留已下载的数据）。
+                _ = tokio::signal::ctrl_c() => cancel.cancel(),
+            }
+        };
+        progress_task.abort();
+        result
     })?;
-    print!("{}", render_download(&metainfo, &args.out, &summary));
+    print!("{}", render_download(&metainfo, &args.out, &stats));
     Ok(())
 }
 
-/// `btd download` 完成后的输出（稳定格式；M4 的 plan 未规定具体文本，保持简单一行）。
-fn render_download(
-    metainfo: &Metainfo,
-    out_dir: &Path,
-    summary: &engine::DownloadSummary,
-) -> String {
+/// `btd download` 完成后的输出（稳定格式；M4/M5 的 plan 未规定具体文本，保持简单一行）。
+fn render_download(metainfo: &Metainfo, out_dir: &Path, stats: &DownloadStats) -> String {
     let name = &metainfo.name;
-    let total_bytes = summary.total_bytes;
-    let pieces = summary.pieces;
-    let peer_addr = summary.peer_addr;
+    let total_bytes = stats.total_bytes;
+    let pieces = stats.pieces;
     let out = out_dir.display();
-    format!("Downloaded {name} ({total_bytes} bytes, {pieces} pieces) from {peer_addr} to {out}\n")
+    format!("Downloaded {name} ({total_bytes} bytes, {pieces} pieces) to {out}\n")
 }
 
 /// 单个 tracker 的查询结果（输出与退出码都基于它）。
@@ -388,6 +404,8 @@ async fn announce_all(metainfo: &Metainfo, args: &PeersArgs) -> Result<Vec<Track
         downloaded: 0,
         left: metainfo.total_length,
         numwant: args.numwant,
+        // peers 子命令不发送 event（M2 行为）。
+        event: None,
     };
     let timeout = Duration::from_secs(args.timeout);
     let client =

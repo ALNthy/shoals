@@ -1,18 +1,27 @@
-//! peer 连接逻辑（M3 只实现 [`probe`] 单连接探测；完整连接状态机在 M4，见 `docs/plan.md` §6）。
-//!
-//! probe 流程：连接 → 发送自己的握手 → 读取并校验对端握手 → 收集消息直到收到 bitfield、
-//! `wait` 到期或空闲超时；期间记录 have，忽略 keepalive 等其它消息。
+//! peer 连接逻辑：
+//! - [`probe`] 单连接探测（M3）：连接 → 握手 → 收集 bitfield/have；
+//! - `run_peer_task` 下载用的每连接任务（M4/M5）：握手 → interested → unchoke → 流水线请求 →
+//!   收块交给 PieceManager → 广播 have；处理 keepalive、请求超时与空闲超时。
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
+use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio::time::{Instant, timeout};
+use tokio_util::sync::CancellationToken;
 
+use crate::engine::{
+    EngineConfig, MAX_CONSECUTIVE_TIMEOUTS, PeerCloseKind, PeerDirective, PeerEvent, PieceCommand,
+};
+use crate::metainfo::Metainfo;
 use crate::peer::bitfield::{Bitfield, BitfieldError};
 use crate::peer::handshake::{self, Handshake, HandshakeError};
 use crate::peer::message::{self, Message, MessageError};
+use crate::piece::{BlockRequest, PeerId};
 
 /// probe 参数。
 #[derive(Debug, Clone)]
@@ -152,6 +161,318 @@ pub async fn probe(options: &ProbeOptions) -> Result<ProbeResult, ProbeError> {
         bitfield,
         have,
     })
+}
+
+/// 作用域结束时中止 reader 任务，避免遗留后台读取。
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// 发送一条消息并 flush（带写超时）；任何失败都按连接错误处理（返回值仅表示成功/失败）。
+async fn send_peer_message<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    message: &Message,
+    write_timeout: Duration,
+) -> Result<(), ()> {
+    match timeout(write_timeout, message::write_message(writer, message)).await {
+        Ok(Ok(())) => Ok(()),
+        _ => Err(()),
+    }
+}
+
+/// 下载用的每连接任务入口（M5 多 peer）。
+///
+/// 负责连接、握手、消息状态机与流水线，通过通道与 PieceManager actor 和引擎主循环协作；
+/// 结束时总是向 `event_tx` 发送一条 [`PeerEvent::Closed`]（握手成功后还会先发送 [`PeerEvent::Connected`]）。
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_peer_task(
+    peer: PeerId,
+    addr: SocketAddr,
+    metainfo: Arc<Metainfo>,
+    own_peer_id: [u8; 20],
+    config: EngineConfig,
+    piece_cmd_tx: mpsc::Sender<PieceCommand>,
+    have_rx: broadcast::Receiver<u32>,
+    directive_rx: mpsc::UnboundedReceiver<PeerDirective>,
+    event_tx: mpsc::UnboundedSender<PeerEvent>,
+    cancel: CancellationToken,
+) {
+    let kind = run_peer_session(
+        peer,
+        addr,
+        &metainfo,
+        own_peer_id,
+        &config,
+        &piece_cmd_tx,
+        have_rx,
+        directive_rx,
+        &event_tx,
+        &cancel,
+    )
+    .await;
+    let _ = event_tx.send(PeerEvent::Closed { peer, addr, kind });
+}
+
+/// 单条连接会话：返回结束原因（连接/握手失败返回 `DialFailed`）。
+#[allow(clippy::too_many_arguments)]
+async fn run_peer_session(
+    peer: PeerId,
+    addr: SocketAddr,
+    metainfo: &Metainfo,
+    own_peer_id: [u8; 20],
+    config: &EngineConfig,
+    piece_cmd_tx: &mpsc::Sender<PieceCommand>,
+    mut have_rx: broadcast::Receiver<u32>,
+    mut directive_rx: mpsc::UnboundedReceiver<PeerDirective>,
+    event_tx: &mpsc::UnboundedSender<PeerEvent>,
+    cancel: &CancellationToken,
+) -> PeerCloseKind {
+    // 1. 连接与握手（失败计入连接退避，不发 Connected 事件）。
+    let stream = match timeout(config.connect_timeout, TcpStream::connect(addr)).await {
+        Ok(Ok(stream)) => stream,
+        _ => return PeerCloseKind::DialFailed,
+    };
+    let (mut reader, mut writer) = stream.into_split();
+    let handshake_result = timeout(config.handshake_timeout, async {
+        let own = Handshake::new(metainfo.info_hash, own_peer_id);
+        writer.write_all(&own.encode()).await?;
+        writer.flush().await?;
+        handshake::read_handshake(&mut reader, &metainfo.info_hash, &own_peer_id).await
+    })
+    .await;
+    match handshake_result {
+        Ok(Ok(_remote_handshake)) => {}
+        _ => return PeerCloseKind::DialFailed,
+    }
+
+    // 2. 已连接：通知引擎，并向 PieceManager 注册（初始可用位图为空）。
+    let _ = event_tx.send(PeerEvent::Connected { peer, addr });
+    if piece_cmd_tx
+        .send(PieceCommand::RegisterPeer { peer })
+        .await
+        .is_err()
+    {
+        return PeerCloseKind::Disconnected;
+    }
+
+    // 3. 读消息放进独立 reader 任务经 channel 转发，避免 select! 取消半读而损坏流。
+    let (msg_tx, mut msg_rx) = mpsc::channel::<Result<Message, MessageError>>(16);
+    let reader_task = tokio::spawn(async move {
+        loop {
+            let result = message::read_message(&mut reader).await;
+            let failed = result.is_err();
+            if msg_tx.send(result).await.is_err() {
+                break;
+            }
+            if failed {
+                break;
+            }
+        }
+    });
+    let _reader_guard = AbortOnDrop(reader_task);
+
+    // 4. 发 interested，进入下载循环。
+    let write_timeout = config.request_timeout;
+    if send_peer_message(&mut writer, &Message::Interested, write_timeout)
+        .await
+        .is_err()
+    {
+        let _ = piece_cmd_tx
+            .send(PieceCommand::UnregisterPeer { peer })
+            .await;
+        return PeerCloseKind::Disconnected;
+    }
+
+    let mut peer_choking = true;
+    let mut in_flight: HashMap<BlockRequest, Instant> = HashMap::new();
+    let mut last_received = Instant::now();
+    let mut next_keepalive = last_received + config.keepalive_interval;
+    let mut consecutive_timeouts: u32 = 0;
+    let pipeline_depth = config.pipeline_depth.max(1);
+
+    let close_kind = 'outer: loop {
+        // 未被 choke 且还有流水线槽位时向 PieceManager 领任务并发出请求。
+        while !peer_choking && in_flight.len() < pipeline_depth {
+            let (reply_tx, reply_rx) = oneshot::channel();
+            if piece_cmd_tx
+                .send(PieceCommand::RequestWork {
+                    peer,
+                    reply: reply_tx,
+                })
+                .await
+                .is_err()
+            {
+                break 'outer PeerCloseKind::Disconnected;
+            }
+            let work = match reply_rx.await {
+                Ok(work) => work,
+                Err(_) => break 'outer PeerCloseKind::Disconnected,
+            };
+            // 暂时没有可分配的块（等待其它 peer 完成/租约到期）：稍后由 work_poll_interval 再试。
+            let Some(request) = work else {
+                break;
+            };
+            let message = Message::Request {
+                index: request.index,
+                begin: request.begin,
+                length: request.length,
+            };
+            if send_peer_message(&mut writer, &message, write_timeout)
+                .await
+                .is_err()
+            {
+                break 'outer PeerCloseKind::Disconnected;
+            }
+            in_flight.insert(request, Instant::now());
+        }
+
+        // 计算下一个需要处理的定时器时刻（keepalive / 最早的请求超时 / 空闲超时 / 工作轮询）。
+        let now = Instant::now();
+        let earliest_request = in_flight
+            .values()
+            .min()
+            .map(|sent| *sent + config.request_timeout);
+        let idle_deadline = last_received + config.idle_timeout;
+        let poll_deadline = now + config.work_poll_interval;
+        let mut wake_at = next_keepalive.min(idle_deadline).min(poll_deadline);
+        if let Some(deadline) = earliest_request {
+            wake_at = wake_at.min(deadline);
+        }
+
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => break 'outer PeerCloseKind::Disconnected,
+            directive = directive_rx.recv() => {
+                match directive {
+                    Some(PeerDirective::Shutdown) | None => break 'outer PeerCloseKind::Disconnected,
+                    Some(PeerDirective::Cancel(request)) => {
+                        if in_flight.remove(&request).is_some() {
+                            let message = Message::Cancel {
+                                index: request.index,
+                                begin: request.begin,
+                                length: request.length,
+                            };
+                            if send_peer_message(&mut writer, &message, write_timeout).await.is_err() {
+                                break 'outer PeerCloseKind::Disconnected;
+                            }
+                        }
+                    }
+                }
+            }
+            _ = tokio::time::sleep_until(wake_at) => {
+                let now = Instant::now();
+                if now >= next_keepalive {
+                    if send_peer_message(&mut writer, &Message::KeepAlive, write_timeout).await.is_err() {
+                        break 'outer PeerCloseKind::Disconnected;
+                    }
+                    next_keepalive = now + config.keepalive_interval;
+                }
+                let expired: Vec<BlockRequest> = in_flight
+                    .iter()
+                    .filter(|(_, sent)| now.duration_since(**sent) >= config.request_timeout)
+                    .map(|(request, _)| *request)
+                    .collect();
+                for request in expired {
+                    in_flight.remove(&request);
+                    if piece_cmd_tx.send(PieceCommand::BlockTimeout { peer, request }).await.is_err() {
+                        break 'outer PeerCloseKind::Disconnected;
+                    }
+                    consecutive_timeouts += 1;
+                    if consecutive_timeouts >= MAX_CONSECUTIVE_TIMEOUTS {
+                        break 'outer PeerCloseKind::Disconnected;
+                    }
+                }
+                if now.duration_since(last_received) >= config.idle_timeout {
+                    break 'outer PeerCloseKind::Disconnected;
+                }
+            }
+            have = have_rx.recv() => {
+                match have {
+                    Ok(index) => {
+                        if send_peer_message(&mut writer, &Message::Have { index }, write_timeout).await.is_err() {
+                            break 'outer PeerCloseKind::Disconnected;
+                        }
+                    }
+                    // 广播落后（Lagged）或通道关闭：不影响本连接继续下载。
+                    Err(broadcast::error::RecvError::Lagged(_)) | Err(broadcast::error::RecvError::Closed) => {}
+                }
+            }
+            message = msg_rx.recv() => {
+                let Some(message) = message else {
+                    break 'outer PeerCloseKind::Disconnected;
+                };
+                last_received = Instant::now();
+                let message = match message {
+                    Ok(message) => message,
+                    Err(MessageError::Eof) | Err(MessageError::Io(_)) => break 'outer PeerCloseKind::Disconnected,
+                    Err(_) => break 'outer PeerCloseKind::Bad,
+                };
+                match message {
+                    Message::Choke => peer_choking = true,
+                    Message::Unchoke => peer_choking = false,
+                    // 下载端不关心对端的兴趣状态。
+                    Message::Interested | Message::NotInterested => {}
+                    Message::Have { index } => {
+                        // 对端新增拥有一个 piece：更新 PieceManager 中的可用性（供 rarest-first）。
+                        if piece_cmd_tx.send(PieceCommand::PeerHave { peer, index }).await.is_err() {
+                            break 'outer PeerCloseKind::Disconnected;
+                        }
+                    }
+                    Message::Bitfield(bytes) => {
+                        match Bitfield::from_bytes(&bytes, metainfo.piece_count) {
+                            Ok(bitfield) => {
+                                if piece_cmd_tx.send(PieceCommand::PeerBitfield { peer, bitfield }).await.is_err() {
+                                    break 'outer PeerCloseKind::Disconnected;
+                                }
+                            }
+                            Err(_) => break 'outer PeerCloseKind::Bad,
+                        }
+                    }
+                    Message::Piece { index, begin, block } => {
+                        // 只承认在途请求的 (index, begin)；未请求/重复/过期/越界的块直接忽略。
+                        let request = in_flight
+                            .keys()
+                            .find(|request| request.index == index && request.begin == begin)
+                            .copied();
+                        if let Some(request) = request {
+                            in_flight.remove(&request);
+                            consecutive_timeouts = 0;
+                            if piece_cmd_tx
+                                .send(PieceCommand::BlockReceived { peer, request, data: block })
+                                .await
+                                .is_err()
+                            {
+                                break 'outer PeerCloseKind::Disconnected;
+                            }
+                        }
+                    }
+                    Message::Request { .. }
+                    | Message::Cancel { .. }
+                    | Message::Port { .. }
+                    | Message::KeepAlive
+                    | Message::Unknown { .. } => {}
+                }
+            }
+        }
+    };
+    // 结束前尽量把尚未发出的 have 广播发完（例如最后几个 piece 完成时引擎立即要求断开，
+    // 而广播消息已排队在通道中）。发送失败忽略，不阻塞退出。
+    while let Ok(index) = have_rx.try_recv() {
+        if send_peer_message(&mut writer, &Message::Have { index }, write_timeout)
+            .await
+            .is_err()
+        {
+            break;
+        }
+    }
+    let _ = piece_cmd_tx
+        .send(PieceCommand::UnregisterPeer { peer })
+        .await;
+    close_kind
 }
 
 #[cfg(test)]

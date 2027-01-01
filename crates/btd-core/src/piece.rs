@@ -1,17 +1,23 @@
-//! PieceManager：位图、在途请求、顺序 picker、piece 组装与 SHA-1 校验（M4/M5）。
+//! PieceManager：位图、租约、picker、组装与 SHA-1 校验（M4/M5）。
 //!
-//! M4 版本面向单 peer 下载，状态由本结构唯一拥有（不共享锁）；M5 会把调用方换成 actor。
+//! M5 版本支持多 peer：
+//! - 维护每个 peer 的可用 piece 位图（availability），picker 采用 **rarest-first**
+//!   （可选 piece 中拥有者最少的优先，相同时取 index 最小的）；
+//! - 未完成 piece 以**租约**方式只租给一个 peer（租约随该 peer 的进展续期，到期或 peer 断开时归还）；
+//! - 同时组装的 piece 不超过 [`MAX_ACTIVE_PIECES`]（4，`docs/plan.md` §3.3 内存上界）；
+//! - **endgame**：当所有未拥有的 piece 都已租出且全部块都已在途时，允许把在途块向其它拥有该 piece
+//!   的 peer 重复请求（去重）；某副本到达后对其余请求者返回 [`CancelNotice`]；
+//! - 只有 SHA-1 通过的 piece 才以 [`BlockOutcome::PieceReady`] 交给调用方落盘。
 //!
-//! 关键不变量（`docs/plan.md` §3.4）：
-//! - 只有 SHA-1 通过的 piece 才以 [`BlockOutcome::PieceReady`] 交给调用方落盘；
-//!   落盘 → 标记拥有 → 广播 have 的顺序由调用方保证；
-//! - 请求块必须满足 `index < piece_count`、`begin < piece_len`、`begin + len ≤ piece_len`、
-//!   `len ≤ BLOCK_SIZE`（最后一块按实际大小）；
-//! - 一个未完成 piece 同时只租给一个 peer（M4 单 peer：块状态由本管理器独占）；
-//! - 同时在组装的 piece ≤ [`MAX_ACTIVE_PIECES`]（4，plan §3.3 的内存上界）；
-//! - 每个 piece 的 SHA-1 失败次数达到 [`MAX_PIECE_ATTEMPTS`] 后不再重试，由调用方终止下载。
+//! 本结构是纯状态机：不含 I/O、不依赖时钟（时间由调用方传入），由 engine 的 actor 任务串行调用，
+//! 状态由本结构唯一拥有（无共享锁）。关键不变量见 `docs/plan.md` §3.4：
+//! - 只有 SHA-1 通过的 piece 才落盘、标记已拥有、广播 have（顺序由调用方保证）；
+//! - 请求块满足 `index < piece_count`、`begin < piece_len`、`begin + len ≤ piece_len`、`len ≤ BLOCK_SIZE`；
+//! - 一个未完成 piece 同时只租给一个 peer（endgame 例外）；
+//! - 每个 piece 的 SHA-1 失败次数达到 [`MAX_PIECE_ATTEMPTS`] 后不再重试。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::{Duration, Instant};
 
 use sha1::{Digest, Sha1};
 
@@ -19,15 +25,22 @@ use crate::BLOCK_SIZE;
 use crate::metainfo::Metainfo;
 use crate::peer::bitfield::Bitfield;
 
+/// peer 在引擎内部的数字标识（每条连接唯一）。
+pub type PeerId = u64;
+
 /// 同时在组装的 piece 数量上限（`docs/plan.md` §3.3：同时在组装的 piece ≤ 4）。
 pub const MAX_ACTIVE_PIECES: usize = 4;
 
-/// 单个 piece 允许的最大尝试次数：SHA-1 失败次数达到该值后判定该 piece 无法下载。
+/// 单个 piece 允许的最大失败次数（SHA-1 不匹配或块长度错误）。
 pub const MAX_PIECE_ATTEMPTS: u8 = 5;
+
+/// 默认租约空闲超时：租约持有者在此期间没有任何进展（未续租）则归还 piece。
+pub const DEFAULT_LEASE_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// 一个块请求：属于哪个 piece、起点与长度。
 ///
-/// 同一 `(index, begin, length)` 在同一时刻只对应一个在途请求。
+/// 同一 `(index, begin, length)` 在非 endgame 情况下同时只有一个请求者；
+/// endgame 情况下可能有多个（见 [`CancelNotice`]）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct BlockRequest {
     /// piece 索引。
@@ -38,12 +51,24 @@ pub struct BlockRequest {
     pub length: u32,
 }
 
+/// 需要向某个 peer 发送 cancel 的通知（endgame 去重或租约到期）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CancelNotice {
+    /// 应收到 cancel 的 peer。
+    pub peer: PeerId,
+    /// 要取消的块请求。
+    pub request: BlockRequest,
+}
+
 /// [`PieceManager::on_block_received`] 的处理结果。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BlockOutcome {
     /// 块已写入缓冲，piece 尚未收齐。
-    Accepted,
-    /// 块被忽略（重复、未请求、已过期或不属于当前组装的 piece）。
+    Accepted {
+        /// 需要向其它请求者发送的 cancel（endgame 去重时非空）。
+        cancels: Vec<CancelNotice>,
+    },
+    /// 块被忽略（未请求、重复、已过期或不属于当前组装的 piece）。
     Ignored,
     /// piece 已收齐且 SHA-1 校验通过：调用方需要落盘（`spawn_blocking`），
     /// 成功后调用 [`PieceManager::mark_owned`] 再广播 have。
@@ -52,6 +77,8 @@ pub enum BlockOutcome {
         index: u32,
         /// 完整的 piece 数据（长度等于该 piece 的期望长度）。
         data: Vec<u8>,
+        /// 需要向其它请求者发送的 cancel。
+        cancels: Vec<CancelNotice>,
     },
     /// piece 校验失败（SHA-1 不匹配或块长度错误），已重置等待重试。
     PieceFailed {
@@ -61,18 +88,27 @@ pub enum BlockOutcome {
         attempts: u8,
         /// 是否已达到 [`MAX_PIECE_ATTEMPTS`]，为 `true` 时调用方应终止下载。
         exhausted: bool,
+        /// 需要向其它请求者发送的 cancel（该 piece 上残留的在途请求）。
+        cancels: Vec<CancelNotice>,
     },
 }
 
 /// 单个块在组装中的状态。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum BlockState {
     /// 尚未请求，可分配给 peer。
     Pending,
-    /// 已发出请求，等待数据或超时。
-    InFlight,
+    /// 已发出请求，等待数据或超时；记录所有请求者（非 endgame 时只有一个，endgame 时可能多个）。
+    InFlight(Vec<PeerId>),
     /// 已收到数据并写入缓冲。
     Received,
+}
+
+/// piece 租约：记录租给哪个 peer 以及何时到期（无进展则不再续期）。
+#[derive(Debug, Clone, Copy)]
+struct Lease {
+    peer: PeerId,
+    deadline: Instant,
 }
 
 /// 正在组装的 piece。
@@ -82,6 +118,8 @@ struct ActivePiece {
     buffer: Vec<u8>,
     /// 各块的状态（按块顺序）。
     blocks: Vec<BlockState>,
+    /// 当前租约；`None` 表示无主（等待任意拥有该 piece 的 peer 接手）。
+    lease: Option<Lease>,
 }
 
 /// 某个 piece 的期望长度（最后一个 piece 可能不足 `piece_length`）。
@@ -111,7 +149,29 @@ fn block_index_of(piece_len: u32, request: BlockRequest) -> Option<usize> {
     Some((request.begin / BLOCK_SIZE) as usize)
 }
 
-/// 顺序 picker 的 PieceManager（M4 单 peer 版本）。
+/// 把 `piece` 中第一个 `Pending` 块标记为 `InFlight([peer])` 并返回请求；无 `Pending` 块返回 `None`。
+fn assign_pending(
+    index: u32,
+    piece: &mut ActivePiece,
+    total_length: u64,
+    piece_length: u32,
+    peer: PeerId,
+) -> Option<BlockRequest> {
+    let block_index = piece
+        .blocks
+        .iter()
+        .position(|state| matches!(state, BlockState::Pending))?;
+    piece.blocks[block_index] = BlockState::InFlight(vec![peer]);
+    let begin = (block_index as u32) * BLOCK_SIZE;
+    let length = (piece_len(total_length, piece_length, index) - begin).min(BLOCK_SIZE);
+    Some(BlockRequest {
+        index,
+        begin,
+        length,
+    })
+}
+
+/// 多 peer 的 PieceManager 状态机（M5）。
 #[derive(Debug)]
 pub struct PieceManager {
     /// piece 总数。
@@ -122,42 +182,46 @@ pub struct PieceManager {
     total_length: u64,
     /// 各 piece 的期望 SHA-1。
     piece_hashes: Vec<[u8; 20]>,
-    /// 已拥有（已校验通过并落盘）的 piece 位图。
+    /// 已拥有（已校验通过并落盘；含续传重校验的结果）的 piece 位图。
     owned: Bitfield,
-    /// 正在组装的 piece（按 index 升序；最多 [`MAX_ACTIVE_PIECES`] 个）。
+    /// 每个已注册 peer 的可用 piece 位图。
+    peers: BTreeMap<PeerId, Bitfield>,
+    /// 每个 piece 的拥有者数量（由 `peers` 维护，供 rarest-first 快速比较）。
+    availability: Vec<u32>,
+    /// 未拥有、未在组装、且 availability > 0 的 piece 候选集合，按 `(availability, index)` 升序。
+    candidates: BTreeSet<(u32, u32)>,
+    /// 正在组装的 piece（最多 [`MAX_ACTIVE_PIECES`] 个）。
     active: BTreeMap<u32, ActivePiece>,
     /// 每个 piece 的失败次数。
     attempts: Vec<u8>,
-    /// 顺序 picker 的游标：下一个待开启的最小 piece 索引（失败重试会回退）。
-    cursor: u32,
-    /// 当前在途块数量（与各 piece 中 `InFlight` 状态数一致）。
-    in_flight: usize,
+    /// 租约空闲超时。
+    lease_timeout: Duration,
 }
 
 impl PieceManager {
-    /// 为给定 torrent 创建管理器：位图为空，按顺序从 piece 0 开始。
-    pub fn new(metainfo: &Metainfo) -> Self {
+    /// 为给定 torrent 创建管理器。
+    ///
+    /// `initial_owned` 是启动重校验得到的已拥有位图（续传）；全新下载时传全 0 位图
+    /// （可用 [`Bitfield::empty`]）。`lease_timeout` 为租约空闲超时。
+    pub fn new(metainfo: &Metainfo, initial_owned: Bitfield, lease_timeout: Duration) -> Self {
         Self {
             piece_count: metainfo.piece_count,
             piece_length: metainfo.piece_length,
             total_length: metainfo.total_length,
             piece_hashes: metainfo.piece_hashes.clone(),
-            owned: Bitfield::empty(metainfo.piece_count),
+            owned: initial_owned,
+            peers: BTreeMap::new(),
+            availability: vec![0u32; metainfo.piece_count as usize],
+            candidates: BTreeSet::new(),
             active: BTreeMap::new(),
             attempts: vec![0u8; metainfo.piece_count as usize],
-            cursor: 0,
-            in_flight: 0,
+            lease_timeout,
         }
     }
 
     /// 已拥有的 piece 位图。
     pub fn owned(&self) -> &Bitfield {
         &self.owned
-    }
-
-    /// 当前在途块数量。
-    pub fn in_flight(&self) -> usize {
-        self.in_flight
     }
 
     /// 当前正在组装的 piece 数量。
@@ -170,84 +234,191 @@ impl PieceManager {
         self.owned.count() == self.piece_count
     }
 
-    /// 顺序 picker：分配下一个要请求的块；没有可分配的块或已达在途上限时返回 `None`。
+    /// 注册一个 peer（初始可用位图为空，等待其 bitfield / have 更新）。
+    pub fn register_peer(&mut self, peer: PeerId) {
+        self.peers
+            .entry(peer)
+            .or_insert_with(|| Bitfield::empty(self.piece_count));
+    }
+
+    /// 注销一个 peer：释放其租约与在途请求，并更新 availability。
     ///
-    /// 分配规则：
-    /// 1. 在已组装的 piece 中按 index 升序找第一个 `Pending` 块并标记为 `InFlight`；
-    /// 2. 若已组装的 piece 都没有待请求的块，则按顺序开启下一个未拥有的 piece
-    ///    （同时组装的 piece 数不超过 [`MAX_ACTIVE_PIECES`]），分配其第一块；
-    /// 3. 在途块数达到 `max_in_flight` 时直接返回 `None`。
-    pub fn next_request(&mut self, max_in_flight: usize) -> Option<BlockRequest> {
-        if self.in_flight >= max_in_flight {
+    /// 被释放的 piece 留在组装集合中（已收到的块保留），等待其它拥有它的 peer 接手。
+    pub fn unregister_peer(&mut self, peer: PeerId) {
+        if self.peers.remove(&peer).is_none() {
+            return;
+        }
+        for piece in self.active.values_mut() {
+            if piece.lease.as_ref().map(|lease| lease.peer) == Some(peer) {
+                piece.lease = None;
+            }
+            for state in piece.blocks.iter_mut() {
+                if let BlockState::InFlight(requesters) = state {
+                    requesters.retain(|p| *p != peer);
+                    if requesters.is_empty() {
+                        *state = BlockState::Pending;
+                    }
+                }
+            }
+        }
+        self.recompute_availability();
+        self.rebuild_candidates();
+    }
+
+    /// 设置某 peer 的完整可用位图（通常来自对端的 bitfield 消息）。
+    ///
+    /// 位图的 `piece_count` 与当前 torrent 不一致时忽略。
+    pub fn set_peer_bitfield(&mut self, peer: PeerId, bitfield: &Bitfield) {
+        if !self.peers.contains_key(&peer) || bitfield.piece_count() != self.piece_count {
+            return;
+        }
+        self.peers.insert(peer, bitfield.clone());
+        self.recompute_availability();
+        self.rebuild_candidates();
+    }
+
+    /// 处理对端的 have 消息：peer `index` 新增拥有一个 piece。
+    pub fn on_peer_have(&mut self, peer: PeerId, index: u32) {
+        if index >= self.piece_count {
+            return;
+        }
+        let Some(bf) = self.peers.get_mut(&peer) else {
+            return;
+        };
+        if bf.has(index) {
+            return;
+        }
+        bf.set(index);
+        let old = self.availability[index as usize];
+        let new = old.saturating_add(1);
+        self.availability[index as usize] = new;
+        if !self.owned.has(index) && !self.active.contains_key(&index) {
+            if old > 0 {
+                self.candidates.remove(&(old, index));
+            }
+            self.candidates.insert((new, index));
+        }
+    }
+
+    /// 为 `peer` 分配下一块要请求的块；没有可分配的块时返回 `None`。
+    ///
+    /// 决策顺序：
+    /// 1. 该 peer 已持有租约的 piece 中的 `Pending` 块（按 piece index 升序）——分配并续租；
+    /// 2. 无主（租约已到期/持有者断开）的组装中 piece，若该 peer 拥有它且有 `Pending` 块——租给该 peer；
+    /// 3. 新 piece：按 rarest-first 从未拥有、未组装的候选中选该 peer 拥有的 piece（同时在组装 ≤ 4）；
+    /// 4. endgame：所有剩余块均已 `InFlight` 时，把其它 peer 在途的块追加给该 peer（若其拥有该 piece）。
+    pub fn request_work(&mut self, peer: PeerId, now: Instant) -> Option<BlockRequest> {
+        if !self.peers.contains_key(&peer) {
             return None;
         }
         let total_length = self.total_length;
         let piece_length = self.piece_length;
+        let lease_timeout = self.lease_timeout;
 
-        // 1) 已组装的 piece 中按 index 升序找第一个待请求块。
-        let mut assignment: Option<BlockRequest> = None;
+        // 1) 已持有租约的 piece 中的 Pending 块。
+        let mut assignment = None;
         for (&index, piece) in self.active.iter_mut() {
-            if let Some(block_index) = piece
-                .blocks
-                .iter()
-                .position(|state| *state == BlockState::Pending)
-            {
-                piece.blocks[block_index] = BlockState::InFlight;
-                let begin = (block_index as u32) * BLOCK_SIZE;
-                // block_index 由 blocks 长度得来，begin 必小于该 piece 的实际长度。
-                let length = (piece_len(total_length, piece_length, index) - begin).min(BLOCK_SIZE);
-                assignment = Some(BlockRequest {
-                    index,
-                    begin,
-                    length,
-                });
-                break;
+            if piece.lease.as_ref().map(|lease| lease.peer) == Some(peer) {
+                if let Some(request) =
+                    assign_pending(index, piece, total_length, piece_length, peer)
+                {
+                    if let Some(lease) = piece.lease.as_mut() {
+                        lease.deadline = now + lease_timeout;
+                    }
+                    assignment = Some(request);
+                    break;
+                }
             }
         }
-        if let Some(request) = assignment {
-            self.in_flight += 1;
-            return Some(request);
+        if assignment.is_some() {
+            return assignment;
         }
 
-        // 2) 按顺序开启新的 piece。
-        while self.active.len() < MAX_ACTIVE_PIECES && self.cursor < self.piece_count {
-            let index = self.cursor;
-            self.cursor += 1;
-            if self.owned.has(index) {
+        // 2) 无主的组装中 piece：若该 peer 拥有它，租给它。
+        for (&index, piece) in self.active.iter_mut() {
+            if piece.lease.is_some() {
                 continue;
             }
-            let plen = piece_len(total_length, piece_length, index);
-            let block_count = plen.div_ceil(BLOCK_SIZE) as usize;
-            if block_count == 0 {
+            let peer_has_piece = self
+                .peers
+                .get(&peer)
+                .is_some_and(|bitfield| bitfield.has(index));
+            if !peer_has_piece {
                 continue;
             }
-            let mut blocks = vec![BlockState::Pending; block_count];
-            blocks[0] = BlockState::InFlight;
-            let length = plen.min(BLOCK_SIZE);
-            self.active.insert(
-                index,
-                ActivePiece {
+            if let Some(request) = assign_pending(index, piece, total_length, piece_length, peer) {
+                piece.lease = Some(Lease {
+                    peer,
+                    deadline: now + lease_timeout,
+                });
+                return Some(request);
+            }
+        }
+
+        // 3) 新 piece：rarest-first（受同时组装上限约束）。
+        if self.active.len() < MAX_ACTIVE_PIECES {
+            if let Some(index) = self.pick_new_piece(peer) {
+                let plen = piece_len(total_length, piece_length, index);
+                let block_count = plen.div_ceil(BLOCK_SIZE) as usize;
+                let mut piece = ActivePiece {
                     buffer: vec![0u8; plen as usize],
-                    blocks,
-                },
-            );
-            self.in_flight += 1;
-            return Some(BlockRequest {
-                index,
-                begin: 0,
-                length,
-            });
+                    blocks: vec![BlockState::Pending; block_count],
+                    lease: Some(Lease {
+                        peer,
+                        deadline: now + lease_timeout,
+                    }),
+                };
+                let request = assign_pending(index, &mut piece, total_length, piece_length, peer);
+                self.active.insert(index, piece);
+                if request.is_some() {
+                    return request;
+                }
+            }
+        }
+
+        // 4) endgame：把其它 peer 的在途块追加给该 peer（去重）。
+        if self.endgame_active() {
+            if let Some(bitfield) = self.peers.get(&peer) {
+                for (&index, piece) in self.active.iter_mut() {
+                    if !bitfield.has(index) {
+                        continue;
+                    }
+                    let plen = piece_len(total_length, piece_length, index);
+                    for (block_index, state) in piece.blocks.iter_mut().enumerate() {
+                        if let BlockState::InFlight(requesters) = state {
+                            if !requesters.contains(&peer) {
+                                requesters.push(peer);
+                                let begin = (block_index as u32) * BLOCK_SIZE;
+                                let length = (plen - begin).min(BLOCK_SIZE);
+                                return Some(BlockRequest {
+                                    index,
+                                    begin,
+                                    length,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
         }
         None
     }
 
-    /// 处理收到的块。
+    /// 处理 `peer` 收到的块数据。
     ///
-    /// - 未在组装、块未处于 `InFlight` 或请求不合法 → [`BlockOutcome::Ignored`]（重复/过期块）；
-    /// - 数据长度与请求不一致 → 该 piece 失败并重置（[`BlockOutcome::PieceFailed`]）；
-    /// - 收齐后计算整 piece 的 SHA-1：匹配 → [`BlockOutcome::PieceReady`]（此时该 piece 已从组装集合移除，
-    ///   调用方落盘成功后再 `mark_owned`）；不匹配 → 重置该 piece 并累计失败次数。
-    pub fn on_block_received(&mut self, request: BlockRequest, data: &[u8]) -> BlockOutcome {
+    /// - 未在组装、块不在 `InFlight`、或 `peer` 不是该块的请求者 → [`BlockOutcome::Ignored`]
+    ///   （未请求/重复/过期/租约已归还后迟到的块）；
+    /// - 数据长度与请求不一致 → 该 piece 失败并重置；
+    /// - 收齐后计算整 piece 的 SHA-1：匹配 → [`BlockOutcome::PieceReady`]（该 piece 已从组装集合移除，
+    ///   调用方落盘成功后再 [`PieceManager::mark_owned`]）；不匹配 → 重置并累计失败次数；
+    /// - 块在 endgame 下被多个 peer 请求时，返回给其它请求者的 [`CancelNotice`]。
+    pub fn on_block_received(
+        &mut self,
+        peer: PeerId,
+        request: BlockRequest,
+        data: &[u8],
+        now: Instant,
+    ) -> BlockOutcome {
         if request.index >= self.piece_count {
             return BlockOutcome::Ignored;
         }
@@ -255,59 +426,85 @@ impl PieceManager {
         let Some(block_index) = block_index_of(plen, request) else {
             return BlockOutcome::Ignored;
         };
-        let Some(piece) = self.active.get(&request.index) else {
-            return BlockOutcome::Ignored;
+        let is_requester = match self.active.get(&request.index) {
+            Some(piece) => match &piece.blocks[block_index] {
+                BlockState::InFlight(requesters) => requesters.contains(&peer),
+                _ => false,
+            },
+            None => false,
         };
-        if piece.blocks[block_index] != BlockState::InFlight {
+        if !is_requester {
             return BlockOutcome::Ignored;
         }
-        // 长度不符视作坏块：重置整个 piece 等待重试。
+        // 长度不符视作坏块：重置整个 piece 等待重试，并取消该 piece 上残留的在途请求。
         if data.len() != request.length as usize {
             return self.fail_piece(request.index);
         }
 
-        let begin = request.begin as usize;
-        {
+        let lease_timeout = self.lease_timeout;
+        let cancels = {
             let Some(piece) = self.active.get_mut(&request.index) else {
                 return BlockOutcome::Ignored;
             };
-            piece.blocks[block_index] = BlockState::Received;
+            let previous = std::mem::replace(&mut piece.blocks[block_index], BlockState::Received);
+            let requesters = match previous {
+                BlockState::InFlight(requesters) => requesters,
+                _ => Vec::new(),
+            };
+            let begin = request.begin as usize;
             piece.buffer[begin..begin + data.len()].copy_from_slice(data);
-        }
-        self.in_flight -= 1;
+            // 租约持有者的进展：续租；非持有者（endgame 重复请求者）不续租。
+            if let Some(lease) = piece.lease.as_mut() {
+                if lease.peer == peer {
+                    lease.deadline = now + lease_timeout;
+                }
+            }
+            requesters
+                .into_iter()
+                .filter(|other| *other != peer)
+                .map(|other| CancelNotice {
+                    peer: other,
+                    request,
+                })
+                .collect::<Vec<_>>()
+        };
 
-        let complete = self
-            .active
-            .get(&request.index)
-            .is_some_and(|piece| piece.blocks.iter().all(|s| *s == BlockState::Received));
+        let complete = self.active.get(&request.index).is_some_and(|piece| {
+            piece
+                .blocks
+                .iter()
+                .all(|state| matches!(state, BlockState::Received))
+        });
         if !complete {
-            return BlockOutcome::Accepted;
+            return BlockOutcome::Accepted { cancels };
         }
 
-        // 收齐：移除组装缓冲并做 SHA-1 校验（只有通过才交给调用方落盘）。
-        let Some(piece) = self.active.remove(&request.index) else {
+        let index = request.index;
+        let Some(piece) = self.active.remove(&index) else {
             return BlockOutcome::Ignored;
         };
         let digest: [u8; 20] = Sha1::digest(&piece.buffer).into();
-        if self.piece_hashes.get(request.index as usize) == Some(&digest) {
+        if self.piece_hashes.get(index as usize) == Some(&digest) {
             BlockOutcome::PieceReady {
-                index: request.index,
+                index,
                 data: piece.buffer,
+                cancels,
             }
         } else {
-            let attempts = self.record_failure(request.index);
+            let attempts = self.note_failure(index);
+            self.reinsert_candidate(index);
             BlockOutcome::PieceFailed {
-                index: request.index,
+                index,
                 attempts,
                 exhausted: attempts >= MAX_PIECE_ATTEMPTS,
+                cancels,
             }
         }
     }
 
-    /// 处理块请求超时：把该块从 `InFlight` 退回 `Pending`，允许之后重新分配。
-    ///
-    /// 对已不在组装中的 piece 或非 `InFlight` 的块无效果。
-    pub fn on_block_timeout(&mut self, request: BlockRequest) {
+    /// 处理 `peer` 的块请求超时：把该 peer 从块的请求者中移除；
+    /// 没有其它请求者时让块退回 `Pending`，允许之后重新分配。
+    pub fn on_block_timeout(&mut self, peer: PeerId, request: BlockRequest) {
         if request.index >= self.piece_count {
             return;
         }
@@ -318,10 +515,62 @@ impl PieceManager {
         let Some(piece) = self.active.get_mut(&request.index) else {
             return;
         };
-        if piece.blocks[block_index] == BlockState::InFlight {
+        let became_pending = match &mut piece.blocks[block_index] {
+            BlockState::InFlight(requesters) => {
+                requesters.retain(|p| *p != peer);
+                requesters.is_empty()
+            }
+            _ => false,
+        };
+        if became_pending {
             piece.blocks[block_index] = BlockState::Pending;
-            self.in_flight = self.in_flight.saturating_sub(1);
         }
+    }
+
+    /// 处理租约到期：归还无进展的租约，把原持有者的在途请求退回 `Pending`，
+    /// 并返回需要向原持有者发送的 cancel 通知。
+    pub fn expire_leases(&mut self, now: Instant) -> Vec<CancelNotice> {
+        let mut cancels = Vec::new();
+        let total_length = self.total_length;
+        let piece_length = self.piece_length;
+        for (&index, piece) in self.active.iter_mut() {
+            let expired_owner = match piece.lease.as_ref() {
+                Some(lease) if lease.deadline <= now => Some(lease.peer),
+                _ => None,
+            };
+            let Some(owner) = expired_owner else {
+                continue;
+            };
+            piece.lease = None;
+            let plen = piece_len(total_length, piece_length, index);
+            for (block_index, state) in piece.blocks.iter_mut().enumerate() {
+                let (removed_owner, became_pending) = match state {
+                    BlockState::InFlight(requesters) => {
+                        let before = requesters.len();
+                        requesters.retain(|p| *p != owner);
+                        let removed = requesters.len() != before;
+                        (removed, requesters.is_empty())
+                    }
+                    _ => (false, false),
+                };
+                if removed_owner {
+                    let begin = (block_index as u32) * BLOCK_SIZE;
+                    let length = (plen - begin).min(BLOCK_SIZE);
+                    cancels.push(CancelNotice {
+                        peer: owner,
+                        request: BlockRequest {
+                            index,
+                            begin,
+                            length,
+                        },
+                    });
+                }
+                if became_pending {
+                    *state = BlockState::Pending;
+                }
+            }
+        }
+        cancels
     }
 
     /// 落盘成功后标记 piece 已拥有（调用方必须在写盘成功之后、广播 have 之前调用）。
@@ -331,33 +580,111 @@ impl PieceManager {
         }
     }
 
-    /// 把 `index` 移出组装集合并重置（丢弃已收块）：该 piece 之后会按顺序重新分配。
-    ///
-    /// 该 piece 中仍在途的块不再计入在途数（它们迟到的数据会被当作 [`BlockOutcome::Ignored`]）。
+    /// 全部未拥有的 piece 是否都已租出且没有 `Pending` 块（endgame 条件）。
+    fn endgame_active(&self) -> bool {
+        let remaining = self.piece_count - self.owned.count();
+        if remaining == 0 || self.active.len() as u32 != remaining {
+            return false;
+        }
+        self.active.values().all(|piece| {
+            piece
+                .blocks
+                .iter()
+                .all(|state| !matches!(state, BlockState::Pending))
+        })
+    }
+
+    /// rarest-first：从候选集合中选该 peer 拥有的 `(availability 最小, index 最小)` 的 piece，
+    /// 并从候选集合移除。
+    fn pick_new_piece(&mut self, peer: PeerId) -> Option<u32> {
+        let chosen = {
+            let bitfield = self.peers.get(&peer)?;
+            self.candidates
+                .iter()
+                .copied()
+                .find(|(_, index)| bitfield.has(*index))
+                .map(|(_, index)| index)
+        }?;
+        let rarity = self.availability[chosen as usize];
+        self.candidates.remove(&(rarity, chosen));
+        Some(chosen)
+    }
+
+    /// 记录一次失败并返回累计次数。
+    fn note_failure(&mut self, index: u32) -> u8 {
+        let slot = &mut self.attempts[index as usize];
+        *slot = slot.saturating_add(1);
+        *slot
+    }
+
+    /// 把重新可用的 piece 放回候选集合（若它仍未被拥有/组装且有 peer 拥有）。
+    fn reinsert_candidate(&mut self, index: u32) {
+        if self.owned.has(index) || self.active.contains_key(&index) {
+            return;
+        }
+        let availability = self.availability[index as usize];
+        if availability > 0 {
+            self.candidates.insert((availability, index));
+        }
+    }
+
+    /// 重置并移除一个失败的 piece，取消其所有在途请求者。
     fn fail_piece(&mut self, index: u32) -> BlockOutcome {
         let Some(piece) = self.active.remove(&index) else {
             return BlockOutcome::Ignored;
         };
-        let dropped_in_flight = piece
-            .blocks
-            .iter()
-            .filter(|state| **state == BlockState::InFlight)
-            .count();
-        self.in_flight = self.in_flight.saturating_sub(dropped_in_flight);
-        let attempts = self.record_failure(index);
+        let mut cancels = Vec::new();
+        let plen = piece_len(self.total_length, self.piece_length, index);
+        for (block_index, state) in piece.blocks.into_iter().enumerate() {
+            if let BlockState::InFlight(requesters) = state {
+                let begin = (block_index as u32) * BLOCK_SIZE;
+                let length = (plen - begin).min(BLOCK_SIZE);
+                let request = BlockRequest {
+                    index,
+                    begin,
+                    length,
+                };
+                for requester in requesters {
+                    cancels.push(CancelNotice {
+                        peer: requester,
+                        request,
+                    });
+                }
+            }
+        }
+        let attempts = self.note_failure(index);
+        self.reinsert_candidate(index);
         BlockOutcome::PieceFailed {
             index,
             attempts,
             exhausted: attempts >= MAX_PIECE_ATTEMPTS,
+            cancels,
         }
     }
 
-    /// 记录一次失败并回退顺序游标；返回累计失败次数。
-    fn record_failure(&mut self, index: u32) -> u8 {
-        self.cursor = self.cursor.min(index);
-        let slot = &mut self.attempts[index as usize];
-        *slot = slot.saturating_add(1);
-        *slot
+    /// 根据当前 `peers` 重算每个 piece 的拥有者数量。
+    fn recompute_availability(&mut self) {
+        self.availability.clear();
+        self.availability.resize(self.piece_count as usize, 0);
+        for bitfield in self.peers.values() {
+            for index in 0..self.piece_count {
+                if bitfield.has(index) {
+                    self.availability[index as usize] += 1;
+                }
+            }
+        }
+    }
+
+    /// 根据当前状态重建 rarest-first 候选集合。
+    fn rebuild_candidates(&mut self) {
+        self.candidates.clear();
+        for index in 0..self.piece_count {
+            let availability = self.availability[index as usize];
+            if availability == 0 || self.owned.has(index) || self.active.contains_key(&index) {
+                continue;
+            }
+            self.candidates.insert((availability, index));
+        }
     }
 }
 
@@ -404,184 +731,308 @@ mod tests {
         &data[start..end]
     }
 
+    /// 构造「拥有指定 piece」的位图。
+    fn bitfield_with(piece_count: u32, indices: &[u32]) -> Bitfield {
+        let mut bf = Bitfield::empty(piece_count);
+        for &index in indices {
+            bf.set(index);
+        }
+        bf
+    }
+
+    /// 拥有全部 piece 的位图。
+    fn full_bitfield(piece_count: u32) -> Bitfield {
+        let indices: Vec<u32> = (0..piece_count).collect();
+        bitfield_with(piece_count, &indices)
+    }
+
+    /// 创建管理器并注册一个拥有全部 piece 的 peer（`peer = 1`）。
+    fn manager_with_peer1(meta: &Metainfo) -> (PieceManager, Instant) {
+        let now = Instant::now();
+        let mut pm = PieceManager::new(
+            meta,
+            Bitfield::empty(meta.piece_count),
+            Duration::from_secs(60),
+        );
+        pm.register_peer(1);
+        pm.set_peer_bitfield(1, &full_bitfield(meta.piece_count));
+        (pm, now)
+    }
+
+    // ---------- 构造与续传位图 ----------
+
     #[test]
     fn new_manager_starts_empty() {
         let data = sample_data(40000);
         let meta = make_metainfo(16384, &data);
-        let pm = PieceManager::new(&meta);
+        let pm = PieceManager::new(
+            &meta,
+            Bitfield::empty(meta.piece_count),
+            DEFAULT_LEASE_TIMEOUT,
+        );
         assert_eq!(pm.owned().count(), 0);
         assert!(!pm.is_complete());
-        assert_eq!(pm.in_flight(), 0);
         assert_eq!(pm.active_count(), 0);
     }
 
     #[test]
-    fn sequential_picker_assigns_pieces_in_order() {
-        let data = sample_data(40000); // 3 个 piece（16384、16384、7232），每 piece 1 块
+    fn initial_owned_pieces_are_skipped_and_may_complete_immediately() {
+        let data = sample_data(40000); // 3 个 piece
         let meta = make_metainfo(16384, &data);
-        let mut pm = PieceManager::new(&meta);
-        assert_eq!(
-            pm.next_request(8),
-            Some(BlockRequest {
-                index: 0,
-                begin: 0,
-                length: 16384
-            })
-        );
-        assert_eq!(
-            pm.next_request(8),
-            Some(BlockRequest {
-                index: 1,
-                begin: 0,
-                length: 16384
-            })
-        );
-        assert_eq!(
-            pm.next_request(8),
-            Some(BlockRequest {
-                index: 2,
-                begin: 0,
-                length: 7232
-            })
-        );
-        // 3 个 piece 都在组装且块都已发出 → 没有更多可分配的块。
-        assert_eq!(pm.next_request(8), None);
-        assert_eq!(pm.active_count(), 3);
-        assert_eq!(pm.in_flight(), 3);
+        // 续传：piece 0 与 2 已拥有。
+        let owned = bitfield_with(3, &[0, 2]);
+        let mut pm = PieceManager::new(&meta, owned, DEFAULT_LEASE_TIMEOUT);
+        pm.register_peer(1);
+        pm.set_peer_bitfield(1, &full_bitfield(3));
+        assert_eq!(pm.owned().count(), 2);
+        assert!(!pm.is_complete());
+        let request = pm
+            .request_work(1, Instant::now())
+            .expect("应分配缺少的 piece");
+        assert_eq!(request.index, 1, "已拥有的 piece 不应再被分配");
+
+        // 全部拥有 → 立即完成。
+        let all = PieceManager::new(&meta, full_bitfield(3), DEFAULT_LEASE_TIMEOUT);
+        assert!(all.is_complete());
     }
 
     #[test]
-    fn multi_block_piece_splits_into_block_size_requests_with_small_last_block() {
-        // piece_length 40000，整文件即一个 piece：块为 16384、16384、7232。
+    fn request_work_without_registered_peer_returns_none() {
+        let data = sample_data(1000);
+        let meta = make_metainfo(16384, &data);
+        let mut pm = PieceManager::new(&meta, Bitfield::empty(1), DEFAULT_LEASE_TIMEOUT);
+        assert_eq!(pm.request_work(99, Instant::now()), None);
+    }
+
+    // ---------- 连接与可用性 ----------
+
+    #[test]
+    fn peer_availability_comes_from_bitfield_and_have() {
+        let data = sample_data(40000); // 3 个 piece
+        let meta = make_metainfo(16384, &data);
+        let mut pm = PieceManager::new(&meta, Bitfield::empty(3), DEFAULT_LEASE_TIMEOUT);
+        let now = Instant::now();
+        pm.register_peer(1);
+        // 尚未收到 bitfield/have：没有任何可用 piece。
+        assert_eq!(pm.request_work(1, now), None);
+
+        // have 消息逐个到达。
+        pm.on_peer_have(1, 2);
+        assert_eq!(pm.request_work(1, now).map(|r| r.index), Some(2));
+
+        // bitfield 消息覆盖整个可用集合。
+        pm.register_peer(2);
+        pm.set_peer_bitfield(2, &bitfield_with(3, &[0, 1]));
+        assert_eq!(pm.request_work(2, now).map(|r| r.index), Some(0));
+
+        // 越界 have 被忽略；未注册 peer 的 bitfield 被忽略。
+        pm.on_peer_have(1, 99);
+        pm.set_peer_bitfield(99, &full_bitfield(3));
+        assert_eq!(pm.request_work(99, now), None);
+        // piece_count 不匹配的位图被忽略。
+        pm.set_peer_bitfield(2, &full_bitfield(5));
+        assert_eq!(pm.request_work(2, now).map(|r| r.index), Some(1));
+    }
+
+    // ---------- rarest-first ----------
+
+    #[test]
+    fn rarest_first_prefers_rarest_piece_over_lower_index() {
+        // piece 0 被 3 个 peer 拥有（rarity 3），piece 1 只被 A 拥有（rarity 1）。
+        // A 拥有全部：应优先选更稀有的 piece 1，而不是 index 更小的 piece 0。
+        let data = sample_data(2 * 16384);
+        let meta = make_metainfo(16384, &data);
+        let mut pm = PieceManager::new(&meta, Bitfield::empty(2), DEFAULT_LEASE_TIMEOUT);
+        let now = Instant::now();
+        for peer in [1u64, 2, 3] {
+            pm.register_peer(peer);
+        }
+        pm.set_peer_bitfield(1, &full_bitfield(2));
+        pm.set_peer_bitfield(2, &bitfield_with(2, &[0]));
+        pm.set_peer_bitfield(3, &bitfield_with(2, &[0]));
+
+        let request = pm.request_work(1, now).expect("应分配 piece");
+        assert_eq!(request.index, 1, "rarest-first 应选拥有者最少的 piece 1");
+
+        // 另一位只剩 piece 0 可选的 peer 拿到 piece 0。
+        let request = pm.request_work(2, now).expect("应分配 piece");
+        assert_eq!(request.index, 0);
+    }
+
+    #[test]
+    fn rarest_first_tie_breaks_by_index() {
+        let data = sample_data(3 * 16384);
+        let meta = make_metainfo(16384, &data);
+        let (mut pm, now) = manager_with_peer1(&meta);
+        // 所有候选 rarity 相同 → 按 index 升序。
+        for expected in 0..3u32 {
+            let request = pm.request_work(1, now).expect("应分配 piece");
+            assert_eq!(request.index, expected);
+        }
+    }
+
+    #[test]
+    fn peer_only_gets_pieces_it_has() {
+        let data = sample_data(2 * 16384);
+        let meta = make_metainfo(16384, &data);
+        let mut pm = PieceManager::new(&meta, Bitfield::empty(2), DEFAULT_LEASE_TIMEOUT);
+        let now = Instant::now();
+        pm.register_peer(1);
+        pm.register_peer(2);
+        pm.set_peer_bitfield(1, &bitfield_with(2, &[1]));
+        pm.set_peer_bitfield(2, &bitfield_with(2, &[0, 1]));
+
+        let request = pm.request_work(1, now).expect("应分配 piece");
+        assert_eq!(request.index, 1, "peer 1 只有 piece 1，不能分配 piece 0");
+        let request = pm.request_work(2, now).expect("应分配 piece");
+        assert_eq!(request.index, 0, "剩余 piece 0 只有 peer 2 能下载");
+    }
+
+    // ---------- 顺序与流水线 ----------
+
+    #[test]
+    fn single_peer_pipelines_pieces_in_order() {
+        let data = sample_data(40000); // 3 个 piece，每 piece 1 块
+        let meta = make_metainfo(16384, &data);
+        let (mut pm, now) = manager_with_peer1(&meta);
+        assert_eq!(
+            pm.request_work(1, now).map(|r| (r.index, r.length)),
+            Some((0, 16384))
+        );
+        assert_eq!(
+            pm.request_work(1, now).map(|r| (r.index, r.length)),
+            Some((1, 16384))
+        );
+        assert_eq!(
+            pm.request_work(1, now).map(|r| (r.index, r.length)),
+            Some((2, 7232))
+        );
+        assert_eq!(pm.request_work(1, now), None);
+        assert_eq!(pm.active_count(), 3);
+    }
+
+    #[test]
+    fn multi_block_piece_requests_all_blocks_with_small_last_block() {
+        // piece_length 40000，整文件一个 piece：块为 16384、16384、7232。
         let data = sample_data(40000);
         let meta = make_metainfo(40000, &data);
-        let mut pm = PieceManager::new(&meta);
+        let (mut pm, now) = manager_with_peer1(&meta);
+        let requests: Vec<BlockRequest> = std::iter::from_fn(|| pm.request_work(1, now)).collect();
         assert_eq!(
-            pm.next_request(8),
-            Some(BlockRequest {
-                index: 0,
-                begin: 0,
-                length: 16384
-            })
+            requests,
+            vec![
+                BlockRequest {
+                    index: 0,
+                    begin: 0,
+                    length: 16384
+                },
+                BlockRequest {
+                    index: 0,
+                    begin: 16384,
+                    length: 16384
+                },
+                BlockRequest {
+                    index: 0,
+                    begin: 32768,
+                    length: 7232
+                },
+            ]
         );
-        assert_eq!(
-            pm.next_request(8),
-            Some(BlockRequest {
-                index: 0,
-                begin: 16384,
-                length: 16384
-            })
-        );
-        assert_eq!(
-            pm.next_request(8),
-            Some(BlockRequest {
-                index: 0,
-                begin: 32768,
-                length: 7232
-            })
-        );
-        assert_eq!(pm.next_request(8), None);
-        assert_eq!(pm.in_flight(), 3);
-    }
-
-    #[test]
-    fn in_flight_limit_is_respected() {
-        let data = sample_data(40000);
-        let meta = make_metainfo(16384, &data);
-        let mut pm = PieceManager::new(&meta);
-        assert!(pm.next_request(2).is_some());
-        assert!(pm.next_request(2).is_some());
-        assert_eq!(pm.next_request(2), None, "达到在途上限后不应再分配");
-        assert_eq!(pm.in_flight(), 2);
+        assert_eq!(pm.request_work(1, now), None);
     }
 
     #[test]
     fn active_pieces_are_capped_at_four() {
-        // 10 个 piece，每 piece 1 块：在途上限 8，但同时在组装最多 4 个 piece。
         let data = sample_data(10 * 16384);
         let meta = make_metainfo(16384, &data);
-        let mut pm = PieceManager::new(&meta);
+        let (mut pm, now) = manager_with_peer1(&meta);
         for index in 0..4u32 {
-            let request = pm.next_request(8).expect("应能分配到块");
+            let request = pm.request_work(1, now).expect("应能分配到块");
             assert_eq!(request.index, index);
-            assert_eq!(request.length, 16384);
         }
-        assert_eq!(pm.next_request(8), None, "组装中的 piece 已达上限 4");
+        assert_eq!(
+            pm.request_work(1, now),
+            None,
+            "组装中的 piece 已达上限 4 且不能进入 endgame"
+        );
         assert_eq!(pm.active_count(), 4);
-        assert_eq!(pm.in_flight(), 4);
     }
 
     #[test]
     fn completing_a_piece_frees_an_active_slot() {
         let data = sample_data(10 * 16384);
         let meta = make_metainfo(16384, &data);
-        let mut pm = PieceManager::new(&meta);
+        let (mut pm, now) = manager_with_peer1(&meta);
         for _ in 0..4 {
-            pm.next_request(8).expect("前 4 个 piece 应可分配");
+            pm.request_work(1, now).expect("前 4 个 piece 应可分配");
         }
         let request = BlockRequest {
             index: 0,
             begin: 0,
             length: 16384,
         };
-        match pm.on_block_received(request, piece_slice(&data, 16384, 0)) {
-            BlockOutcome::PieceReady { index, data: ready } => {
+        match pm.on_block_received(1, request, piece_slice(&data, 16384, 0), now) {
+            BlockOutcome::PieceReady {
+                index,
+                data: ready,
+                cancels,
+            } => {
                 assert_eq!(index, 0);
                 assert_eq!(ready, piece_slice(&data, 16384, 0));
+                assert!(cancels.is_empty());
             }
             other => panic!("期望 PieceReady，实际：{other:?}"),
         }
         pm.mark_owned(0);
         assert_eq!(pm.active_count(), 3);
-        let next = pm.next_request(8).expect("空出槽位后应开启下一个 piece");
-        assert_eq!(next.index, 4, "顺序 picker 应取下一个未拥有 piece");
+        let next = pm
+            .request_work(1, now)
+            .expect("空出槽位后应开启下一个 piece");
+        assert_eq!(next.index, 4);
     }
 
     #[test]
     fn assembles_piece_from_out_of_order_blocks() {
-        // piece_length 65536 = 4 块；文件 70000 字节 → 2 个 piece（65536、4464）。
-        let data = sample_data(70000);
+        let data = sample_data(70000); // piece_length 65536 → 65536（4 块）+ 4464（1 块）
         let meta = make_metainfo(65536, &data);
-        let mut pm = PieceManager::new(&meta);
-
+        let (mut pm, now) = manager_with_peer1(&meta);
         let mut requests = Vec::new();
-        while let Some(request) = pm.next_request(8) {
+        while let Some(request) = pm.request_work(1, now) {
             requests.push(request);
         }
         assert_eq!(requests.len(), 5, "piece0 4 块 + piece1 1 块");
-
-        let piece0 = piece_slice(&data, 65536, 0);
-        // 乱序接收 piece 0 的 4 个块。
-        for request in [requests[0], requests[2], requests[1], requests[3]] {
-            let begin = request.begin as usize;
-            let block = &piece0[begin..begin + request.length as usize];
-            let outcome = pm.on_block_received(request, block);
-            if request.begin == 49152 {
-                match outcome {
-                    BlockOutcome::PieceReady { index, data: ready } => {
-                        assert_eq!(index, 0);
-                        assert_eq!(ready, piece0);
-                    }
-                    other => panic!("最后一块应触发 PieceReady，实际：{other:?}"),
-                }
-            } else {
-                assert_eq!(outcome, BlockOutcome::Accepted);
-            }
-        }
-        pm.mark_owned(0);
-        assert!(!pm.is_complete());
-
-        // piece 1（最后一块 4464 字节）。
-        let request = requests[4];
         assert_eq!(
-            request,
+            requests[4],
             BlockRequest {
                 index: 1,
                 begin: 0,
                 length: 4464
             }
         );
-        match pm.on_block_received(request, piece_slice(&data, 65536, 1)) {
+
+        let piece0 = piece_slice(&data, 65536, 0);
+        for request in [requests[0], requests[2], requests[1], requests[3]] {
+            let begin = request.begin as usize;
+            let block = &piece0[begin..begin + request.length as usize];
+            let outcome = pm.on_block_received(1, request, block, now);
+            if request.begin == 49152 {
+                match outcome {
+                    BlockOutcome::PieceReady {
+                        index, data: ready, ..
+                    } => {
+                        assert_eq!(index, 0);
+                        assert_eq!(ready, piece0);
+                    }
+                    other => panic!("最后一块应触发 PieceReady，实际：{other:?}"),
+                }
+            } else {
+                assert!(matches!(outcome, BlockOutcome::Accepted { .. }));
+            }
+        }
+        pm.mark_owned(0);
+        assert!(!pm.is_complete());
+
+        match pm.on_block_received(1, requests[4], piece_slice(&data, 65536, 1), now) {
             BlockOutcome::PieceReady { index, .. } => assert_eq!(index, 1),
             other => panic!("期望 PieceReady，实际：{other:?}"),
         }
@@ -589,38 +1040,44 @@ mod tests {
         assert!(pm.is_complete());
         assert_eq!(pm.owned().count(), 2);
         assert_eq!(pm.active_count(), 0);
-        assert_eq!(pm.in_flight(), 0);
+    }
+
+    // ---------- 坏块与重试 ----------
+
+    fn corrupt(piece: &[u8]) -> Vec<u8> {
+        let mut out = piece.to_vec();
+        out[0] ^= 0xFF;
+        out
     }
 
     #[test]
     fn bad_piece_is_detected_and_retried() {
         let data = sample_data(40000); // 3 个 piece，各 1 块
         let meta = make_metainfo(16384, &data);
-        let mut pm = PieceManager::new(&meta);
-
-        let request = pm.next_request(8).expect("应分配到 piece 0");
+        let (mut pm, now) = manager_with_peer1(&meta);
+        let request = pm.request_work(1, now).expect("应分配到 piece 0");
         assert_eq!(request.index, 0);
-        let mut corrupted = piece_slice(&data, 16384, 0).to_vec();
-        corrupted[0] ^= 0xFF;
-        match pm.on_block_received(request, &corrupted) {
+
+        match pm.on_block_received(1, request, &corrupt(piece_slice(&data, 16384, 0)), now) {
             BlockOutcome::PieceFailed {
                 index,
                 attempts,
                 exhausted,
+                cancels,
             } => {
                 assert_eq!(index, 0);
                 assert_eq!(attempts, 1);
                 assert!(!exhausted);
+                assert!(cancels.is_empty(), "完整块收齐后失败：无残留请求者");
             }
             other => panic!("期望 PieceFailed，实际：{other:?}"),
         }
         assert_eq!(pm.active_count(), 0, "失败的 piece 应被移除");
-        assert_eq!(pm.in_flight(), 0, "该 piece 的在途块应清零");
 
-        // 重试：顺序 picker 回到 piece 0。
-        let retry = pm.next_request(8).expect("应重新分配到 piece 0");
+        // 重试：rarest-first 重新选中 piece 0（index 最小）。
+        let retry = pm.request_work(1, now).expect("应重新分配到 piece 0");
         assert_eq!(retry, request);
-        match pm.on_block_received(retry, piece_slice(&data, 16384, 0)) {
+        match pm.on_block_received(1, retry, piece_slice(&data, 16384, 0), now) {
             BlockOutcome::PieceReady { index, .. } => assert_eq!(index, 0),
             other => panic!("重试成功后应为 PieceReady，实际：{other:?}"),
         }
@@ -632,13 +1089,11 @@ mod tests {
     fn bad_piece_fails_after_max_attempts() {
         let data = sample_data(1000);
         let meta = make_metainfo(16384, &data);
-        let mut pm = PieceManager::new(&meta);
-        let mut corrupted = piece_slice(&data, 16384, 0).to_vec();
-        corrupted[0] ^= 0xFF;
-
+        let (mut pm, now) = manager_with_peer1(&meta);
+        let bad = corrupt(piece_slice(&data, 16384, 0));
         for attempt in 1..=MAX_PIECE_ATTEMPTS {
-            let request = pm.next_request(8).expect("应重新分配到唯一 piece");
-            match pm.on_block_received(request, &corrupted) {
+            let request = pm.request_work(1, now).expect("应重新分配到唯一 piece");
+            match pm.on_block_received(1, request, &bad, now) {
                 BlockOutcome::PieceFailed {
                     attempts,
                     exhausted,
@@ -654,100 +1109,394 @@ mod tests {
     }
 
     #[test]
-    fn wrong_block_length_fails_piece_and_releases_in_flight_blocks() {
-        // piece_length 65536 = 4 块；同一 piece 有多个在途块。
-        let data = sample_data(65536);
+    fn wrong_block_length_fails_piece_and_cancels_inflight_requests() {
+        let data = sample_data(65536); // 单 piece 4 块
         let meta = make_metainfo(65536, &data);
-        let mut pm = PieceManager::new(&meta);
-        let first = pm.next_request(8).expect("块 0");
-        let second = pm.next_request(8).expect("块 1");
-        assert_eq!(pm.in_flight(), 2);
+        let (mut pm, now) = manager_with_peer1(&meta);
+        let first = pm.request_work(1, now).expect("块 0");
+        let _second = pm.request_work(1, now).expect("块 1");
+        let third = pm.request_work(1, now).expect("块 2");
 
-        // 块 0 的长度比请求的短 → 整个 piece 失败重置。
-        match pm.on_block_received(first, &[0u8; 100]) {
+        // 块 0 长度比请求短 → 整个 piece 失败，仍在途的块 1、块 2 收到 cancel。
+        match pm.on_block_received(1, first, &[0u8; 100], now) {
             BlockOutcome::PieceFailed {
-                index, attempts, ..
+                index,
+                attempts,
+                cancels,
+                ..
             } => {
                 assert_eq!(index, 0);
                 assert_eq!(attempts, 1);
+                assert_eq!(
+                    cancels.len(),
+                    3,
+                    "所有在途请求都应被取消（含发送者自己的块 0）"
+                );
+                assert!(cancels.contains(&CancelNotice {
+                    peer: 1,
+                    request: first
+                }));
+                assert!(cancels.contains(&CancelNotice {
+                    peer: 1,
+                    request: third
+                }));
             }
             other => panic!("期望 PieceFailed，实际：{other:?}"),
         }
-        assert_eq!(pm.in_flight(), 0, "仍在途的块 1 也应从在途计数中移除");
         assert_eq!(pm.active_count(), 0);
 
         // 迟到的块 1 数据被忽略。
-        let begin = second.begin as usize;
-        let block = &piece_slice(&data, 65536, 0)[begin..begin + second.length as usize];
-        assert_eq!(pm.on_block_received(second, block), BlockOutcome::Ignored);
+        let second_req = pm.request_work(1, now).expect("重试重新分配");
+        assert_eq!(second_req.begin, 0, "重置后从块 0 重新开始");
+        let stale = BlockRequest {
+            index: 0,
+            begin: 16384,
+            length: 16384,
+        };
+        assert_eq!(
+            pm.on_block_received(1, stale, &[0u8; 16384], now),
+            BlockOutcome::Ignored
+        );
     }
 
     #[test]
     fn duplicate_and_unrequested_blocks_are_ignored() {
         let data = sample_data(40000);
         let meta = make_metainfo(16384, &data);
-        let mut pm = PieceManager::new(&meta);
-        let request = pm.next_request(8).expect("应分配到 piece 0");
+        let (mut pm, now) = manager_with_peer1(&meta);
+        pm.register_peer(2);
+        pm.set_peer_bitfield(2, &full_bitfield(3));
+        let request = pm.request_work(1, now).expect("应分配到 piece 0");
 
-        // 未请求过的块（piece 1 尚未分配）。
+        // 未请求过的块（piece 1 尚未分配）→ 忽略。
         let unrequested = BlockRequest {
             index: 1,
             begin: 0,
             length: 16384,
         };
         assert_eq!(
-            pm.on_block_received(unrequested, piece_slice(&data, 16384, 1)),
+            pm.on_block_received(1, unrequested, piece_slice(&data, 16384, 1), now),
             BlockOutcome::Ignored
         );
-
+        // 非请求者（peer 2）发来的块 → 忽略。
+        assert_eq!(
+            pm.on_block_received(2, request, piece_slice(&data, 16384, 0), now),
+            BlockOutcome::Ignored
+        );
         // 第一次合法。
+        assert!(matches!(
+            pm.on_block_received(1, request, piece_slice(&data, 16384, 0), now),
+            BlockOutcome::PieceReady { .. }
+        ));
+        // 重复块 → 忽略。
         assert_eq!(
-            pm.on_block_received(request, piece_slice(&data, 16384, 0)),
-            BlockOutcome::PieceReady {
-                index: 0,
-                data: piece_slice(&data, 16384, 0).to_vec()
-            }
-        );
-        // 同一个块再发一次（重复块）→ 忽略。
-        assert_eq!(
-            pm.on_block_received(request, piece_slice(&data, 16384, 0)),
+            pm.on_block_received(1, request, piece_slice(&data, 16384, 0), now),
             BlockOutcome::Ignored
         );
-        assert_eq!(pm.in_flight(), 0);
     }
 
     #[test]
     fn timeout_returns_block_to_pending_for_retry() {
         let data = sample_data(40000);
         let meta = make_metainfo(16384, &data);
-        let mut pm = PieceManager::new(&meta);
-        let request = pm.next_request(8).expect("应分配到 piece 0");
-        assert_eq!(pm.in_flight(), 1);
+        let (mut pm, now) = manager_with_peer1(&meta);
+        let request = pm.request_work(1, now).expect("应分配到 piece 0");
 
-        pm.on_block_timeout(request);
-        assert_eq!(pm.in_flight(), 0);
+        pm.on_block_timeout(1, request);
         assert_eq!(pm.active_count(), 1, "piece 仍在组装中");
-
         // 重新分配到同一块。
-        assert_eq!(pm.next_request(8), Some(request));
-        assert_eq!(pm.in_flight(), 1);
+        assert_eq!(pm.request_work(1, now), Some(request));
+        // 非请求者/未知块的超时是无操作。
+        pm.on_block_timeout(2, request);
+        pm.on_block_timeout(
+            1,
+            BlockRequest {
+                index: 9,
+                begin: 0,
+                length: 16384,
+            },
+        );
+        // 块仍可由 peer 1 收到并完成。
+        assert!(matches!(
+            pm.on_block_received(1, request, piece_slice(&data, 16384, 0), now),
+            BlockOutcome::PieceReady { .. }
+        ));
+    }
 
-        // 重复的超时通知不改变状态。
-        pm.on_block_timeout(request);
-        pm.on_block_timeout(request);
-        assert_eq!(pm.in_flight(), 0);
+    // ---------- 租约 ----------
+
+    #[test]
+    fn lease_prevents_other_peer_from_taking_the_piece() {
+        let data = sample_data(2 * 16384);
+        let meta = make_metainfo(16384, &data);
+        let mut pm = PieceManager::new(&meta, Bitfield::empty(2), Duration::from_secs(60));
+        let now = Instant::now();
+        for peer in [1u64, 2] {
+            pm.register_peer(peer);
+            pm.set_peer_bitfield(peer, &full_bitfield(2));
+        }
+        // peer 1 租走 piece 0 且不完成。
+        let request = pm.request_work(1, now).expect("peer 1 应租到 piece 0");
+        assert_eq!(request.index, 0);
+
+        // peer 2 只能拿到另一个 piece，不能抢 peer 1 的租约。
+        let request = pm.request_work(2, now).expect("peer 2 应租到 piece 1");
+        assert_eq!(request.index, 1);
+        // 所有剩余块都已在途（都只有 1 块且均 InFlight）→ 进入 endgame：
+        // peer 2 只能拿到 piece 0 块的重复请求，而不是重新租下整个 piece。
+        let duplicate = pm.request_work(2, now).expect("endgame 允许重复请求");
+        assert_eq!(duplicate.index, 0);
+        assert_eq!(duplicate.begin, 0);
     }
 
     #[test]
-    fn timeout_for_unknown_block_is_noop() {
-        let data = sample_data(1000);
+    fn lease_expiry_returns_piece_and_emits_cancel() {
+        let data = sample_data(2 * 16384);
         let meta = make_metainfo(16384, &data);
-        let mut pm = PieceManager::new(&meta);
-        pm.on_block_timeout(BlockRequest {
-            index: 7,
-            begin: 0,
-            length: 16384,
-        });
-        assert_eq!(pm.in_flight(), 0);
+        let lease = Duration::from_secs(30);
+        let mut pm = PieceManager::new(&meta, Bitfield::empty(2), lease);
+        let now = Instant::now();
+        for peer in [1u64, 2] {
+            pm.register_peer(peer);
+            pm.set_peer_bitfield(peer, &full_bitfield(2));
+        }
+        let request = pm.request_work(1, now).expect("peer 1 租 piece 0");
+        assert_eq!(request.index, 0);
+
+        // 租约未到期：不释放。
+        assert!(pm.expire_leases(now + Duration::from_secs(29)).is_empty());
+
+        // 到期：释放 peer 1 的租约并返回针对 peer 1 的 cancel。
+        let cancels = pm.expire_leases(now + Duration::from_secs(31));
+        assert_eq!(
+            cancels,
+            vec![CancelNotice { peer: 1, request }],
+            "应取消 peer 1 在途的块"
+        );
+
+        // 无主且块退回 Pending：peer 2 接手同一块。
+        let after = now + Duration::from_secs(31);
+        let taken = pm.request_work(2, after).expect("peer 2 应接手无主 piece");
+        assert_eq!(taken, request);
+    }
+
+    #[test]
+    fn lease_is_renewed_by_progress() {
+        let data = sample_data(65536);
+        let meta = make_metainfo(65536, &data); // 单 piece 4 块
+        let lease = Duration::from_secs(30);
+        let mut pm = PieceManager::new(&meta, Bitfield::empty(1), lease);
+        let now = Instant::now();
+        pm.register_peer(1);
+        pm.set_peer_bitfield(1, &full_bitfield(1));
+        pm.register_peer(2);
+        pm.set_peer_bitfield(2, &full_bitfield(1));
+
+        let block0 = pm.request_work(1, now).expect("块 0");
+        let block1 = pm.request_work(1, now).expect("块 1");
+        assert_ne!(block0, block1);
+        // 在 t+20s 收到块 0：续租到 t+50s。
+        let t20 = now + Duration::from_secs(20);
+        let block = &piece_slice(&data, 65536, 0)[..16384];
+        assert!(matches!(
+            pm.on_block_received(1, block0, block, t20),
+            BlockOutcome::Accepted { .. }
+        ));
+        // t+40s 时原租约时间（t+30s）已过，但续租到 t+50s，不应过期。
+        assert!(pm.expire_leases(now + Duration::from_secs(40)).is_empty());
+        // t+51s 才过期。
+        let cancels = pm.expire_leases(now + Duration::from_secs(51));
+        assert_eq!(cancels.len(), 1);
+        assert_eq!(cancels[0].peer, 1);
+        assert_eq!(cancels[0].request, block1);
+    }
+
+    #[test]
+    fn unregister_peer_releases_lease_and_inflight_blocks() {
+        let data = sample_data(2 * 16384);
+        let meta = make_metainfo(16384, &data);
+        let mut pm = PieceManager::new(&meta, Bitfield::empty(2), Duration::from_secs(60));
+        let now = Instant::now();
+        for peer in [1u64, 2] {
+            pm.register_peer(peer);
+            pm.set_peer_bitfield(peer, &full_bitfield(2));
+        }
+        let request = pm.request_work(1, now).expect("peer 1 租 piece 0");
+        assert_eq!(request.index, 0);
+
+        // peer 1 断开：租约释放，在途块退回 Pending；availability 重新计算（piece 只剩 peer 2）。
+        pm.unregister_peer(1);
+        let request2 = pm.request_work(2, now).expect("peer 2 应接手 piece 0");
+        assert_eq!(request2, request);
+        // peer 1 迟到的块被忽略。
+        assert_eq!(
+            pm.on_block_received(1, request, piece_slice(&data, 16384, 0), now),
+            BlockOutcome::Ignored
+        );
+    }
+
+    // ---------- endgame ----------
+
+    #[test]
+    fn endgame_is_not_active_while_pending_blocks_remain() {
+        let data = sample_data(65536);
+        let meta = make_metainfo(65536, &data); // 单 piece 4 块
+        let mut pm = PieceManager::new(&meta, Bitfield::empty(1), Duration::from_secs(60));
+        let now = Instant::now();
+        for peer in [1u64, 2] {
+            pm.register_peer(peer);
+            pm.set_peer_bitfield(peer, &full_bitfield(1));
+        }
+        // peer 1 只拿了第一块，其余块仍 Pending。
+        let first = pm.request_work(1, now).expect("块 0");
+        assert_eq!(first.begin, 0);
+        // 还有 Pending 块 → 不是 endgame，peer 2 无法拿到任何重复请求。
+        assert_eq!(pm.request_work(2, now), None);
+    }
+
+    #[test]
+    fn endgame_duplicates_inflight_requests_and_cancels_others() {
+        let data = sample_data(65536);
+        let meta = make_metainfo(65536, &data); // 单 piece 4 块
+        let mut pm = PieceManager::new(&meta, Bitfield::empty(1), Duration::from_secs(60));
+        let now = Instant::now();
+        for peer in [1u64, 2] {
+            pm.register_peer(peer);
+            pm.set_peer_bitfield(peer, &full_bitfield(1));
+        }
+        // peer 1 把 4 块全部发出 → 所有剩余块均 InFlight → 进入 endgame。
+        let mut peer1_requests = Vec::new();
+        while let Some(request) = pm.request_work(1, now) {
+            peer1_requests.push(request);
+            if peer1_requests.len() == 4 {
+                break;
+            }
+        }
+        assert_eq!(peer1_requests.len(), 4);
+
+        // peer 2 得到重复请求（块 0 的副本），且每个块只会给 peer 2 一次。
+        let duplicate0 = pm
+            .request_work(2, now)
+            .expect("endgame 应能给 peer 2 分配重复块");
+        assert_eq!(duplicate0, peer1_requests[0]);
+        let duplicate1 = pm
+            .request_work(2, now)
+            .expect("endgame 应能给 peer 2 分配下一块");
+        assert_eq!(duplicate1, peer1_requests[1]);
+
+        // peer 1 先送来块 0 → Accepted，返回给 peer 2 的 cancel；peer 2 的副本被忽略。
+        let piece = piece_slice(&data, 65536, 0);
+        let block0 = &piece[..16384];
+        let outcome = pm.on_block_received(1, peer1_requests[0], block0, now);
+        match outcome {
+            BlockOutcome::Accepted { cancels } => {
+                assert_eq!(
+                    cancels,
+                    vec![CancelNotice {
+                        peer: 2,
+                        request: duplicate0
+                    }],
+                    "应取消 peer 2 对块 0 的重复请求"
+                );
+            }
+            other => panic!("期望 Accepted，实际：{other:?}"),
+        }
+        assert_eq!(
+            pm.on_block_received(2, duplicate0, block0, now),
+            BlockOutcome::Ignored,
+            "块已收到后，副本应被忽略"
+        );
+        // peer 2 之前被分配了块 1 的副本：它的块 1 到达时仍可被接受（它是请求者），
+        // 并取消 peer 1 的块 1 请求。
+        let piece = piece_slice(&data, 65536, 0);
+        let block1 = &piece[16384..32768];
+        match pm.on_block_received(2, duplicate1, block1, now) {
+            BlockOutcome::Accepted { cancels } => {
+                assert_eq!(
+                    cancels,
+                    vec![CancelNotice {
+                        peer: 1,
+                        request: peer1_requests[1]
+                    }]
+                );
+            }
+            other => panic!("期望 Accepted，实际：{other:?}"),
+        }
+
+        // 其余两块由 peer 1 送达 → 完成并校验通过。
+        let block2 = &piece[32768..49152];
+        let block3 = &piece[49152..65536];
+        assert!(matches!(
+            pm.on_block_received(1, peer1_requests[2], block2, now),
+            BlockOutcome::Accepted { .. }
+        ));
+        match pm.on_block_received(1, peer1_requests[3], block3, now) {
+            BlockOutcome::PieceReady {
+                index, data: ready, ..
+            } => {
+                assert_eq!(index, 0);
+                assert_eq!(ready, piece);
+            }
+            other => panic!("期望 PieceReady，实际：{other:?}"),
+        }
+    }
+
+    // ---------- 组合场景 ----------
+
+    #[test]
+    fn two_peers_split_pieces_and_complete() {
+        // 2 个 piece（每个 65536 = 4 块）；两个 peer 都拥有全部：各自拿到不同 piece 并并行完成。
+        let data = sample_data(131072);
+        let meta = make_metainfo(65536, &data);
+        let mut pm = PieceManager::new(&meta, Bitfield::empty(2), Duration::from_secs(60));
+        let now = Instant::now();
+        for peer in [1u64, 2] {
+            pm.register_peer(peer);
+            pm.set_peer_bitfield(peer, &full_bitfield(2));
+        }
+
+        // peer 1 拿走 piece 0 的全部 4 块。
+        let mut peer1_blocks = Vec::new();
+        for _ in 0..4 {
+            let request = pm.request_work(1, now).expect("peer 1 请求块");
+            assert_eq!(request.index, 0);
+            peer1_blocks.push(request);
+        }
+        // peer 2 拿到 piece 1 的 4 块（piece 0 已租给 peer 1）。
+        let mut peer2_blocks = Vec::new();
+        for _ in 0..4 {
+            let request = pm.request_work(2, now).expect("peer 2 请求块");
+            assert_eq!(request.index, 1);
+            peer2_blocks.push(request);
+        }
+
+        let piece0 = piece_slice(&data, 65536, 0);
+        let piece1 = piece_slice(&data, 65536, 1);
+        let mut ready_pieces = Vec::new();
+        // 交错喂入双方各自的块。
+        for step in 0..4 {
+            for (peer, requests, piece, index) in [
+                (1u64, &peer1_blocks, piece0, 0u32),
+                (2u64, &peer2_blocks, piece1, 1u32),
+            ] {
+                let request = requests[step];
+                let begin = request.begin as usize;
+                let block = &piece[begin..begin + request.length as usize];
+                match pm.on_block_received(peer, request, block, now) {
+                    BlockOutcome::Accepted { .. } => {}
+                    BlockOutcome::PieceReady {
+                        index: ready_index, ..
+                    } => {
+                        assert_eq!(ready_index, index);
+                        pm.mark_owned(index);
+                        ready_pieces.push(ready_index);
+                    }
+                    other => panic!("意外结果：{other:?}"),
+                }
+            }
+        }
+        ready_pieces.sort_unstable();
+        assert_eq!(ready_pieces, vec![0, 1]);
+        assert!(pm.is_complete());
     }
 }

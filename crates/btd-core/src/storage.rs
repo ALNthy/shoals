@@ -46,6 +46,14 @@ pub enum StorageError {
         /// 底层 IO 错误描述。
         detail: String,
     },
+    /// 定位读取文件失败（含文件被截短导致读不满）。
+    #[error("读取文件 {path} 失败：{detail}")]
+    ReadFile {
+        /// 出错的文件路径。
+        path: String,
+        /// 底层 IO 错误描述。
+        detail: String,
+    },
     /// piece 索引越界。
     #[error("piece 索引 {index} 越界（共 {piece_count} 个 piece）")]
     PieceOutOfRange {
@@ -204,6 +212,52 @@ impl Storage {
         }
         Ok(())
     }
+
+    /// 读取第 `index` 个 piece 的完整数据（阻塞定位读；用于启动重校验）。
+    ///
+    /// 与 [`Storage::write_piece`] 对称：按全局偏移与各文件求交后分别读取。
+    /// 每个涉及的文件按需打开、读完立即关闭。
+    ///
+    /// # 错误
+    /// - `index >= piece_count`：[`StorageError::PieceOutOfRange`]；
+    /// - 打开失败或文件被截短导致读不满：[`StorageError::ReadFile`]。
+    pub fn read_piece(&self, index: u32) -> Result<Vec<u8>, StorageError> {
+        if index >= self.piece_count {
+            return Err(StorageError::PieceOutOfRange {
+                index,
+                piece_count: self.piece_count,
+            });
+        }
+        let start = u64::from(index) * u64::from(self.piece_length);
+        let end = (start + u64::from(self.piece_length)).min(self.total_length);
+        let len = (end - start) as usize;
+        let mut data = vec![0u8; len];
+        for file in &self.files {
+            let file_end = file.offset + file.length;
+            let overlap_start = start.max(file.offset);
+            let overlap_end = end.min(file_end);
+            if overlap_start >= overlap_end {
+                continue;
+            }
+            let file_offset = overlap_start - file.offset;
+            let data_start = (overlap_start - start) as usize;
+            let data_end = (overlap_end - start) as usize;
+            let handle = OpenOptions::new()
+                .read(true)
+                .open(&file.path)
+                .map_err(|err| StorageError::ReadFile {
+                    path: file.path.display().to_string(),
+                    detail: err.to_string(),
+                })?;
+            read_exact_at(&handle, file_offset, &mut data[data_start..data_end]).map_err(
+                |err| StorageError::ReadFile {
+                    path: file.path.display().to_string(),
+                    detail: err.to_string(),
+                },
+            )?;
+        }
+        Ok(data)
+    }
 }
 
 /// 在 `offset` 处写入整个 `buf`（阻塞定位写；循环处理部分写入）。
@@ -223,6 +277,28 @@ fn write_all_at(file: &File, mut offset: u64, mut buf: &[u8]) -> io::Result<()> 
         }
         offset += written as u64;
         buf = &buf[written..];
+    }
+    Ok(())
+}
+
+/// 从 `offset` 处读满 `buf`（阻塞定位读；循环处理部分读取）。
+///
+/// Unix 使用 `read_at`，Windows 使用 `seek_read`（`docs/plan.md` §3.7）。
+/// 文件提前结束时返回 `UnexpectedEof`。
+fn read_exact_at(file: &File, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+    let mut filled = 0usize;
+    while filled < buf.len() {
+        #[cfg(unix)]
+        let read = file.read_at(&mut buf[filled..], offset + filled as u64)?;
+        #[cfg(windows)]
+        let read = file.seek_read(&mut buf[filled..], offset + filled as u64)?;
+        if read == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "定位读提前到达文件末尾",
+            ));
+        }
+        filled += read;
     }
     Ok(())
 }
@@ -384,6 +460,69 @@ mod tests {
         assert!(matches!(
             storage.write_piece(0, &pattern(16384, 0)),
             Err(StorageError::WriteFile { .. })
+        ));
+    }
+
+    #[test]
+    fn reads_pieces_back_at_global_offsets() {
+        let dir = tempfile::tempdir().expect("创建临时目录失败");
+        let metainfo = fixture_metainfo(SINGLE_EXACT);
+        let storage = Storage::prepare(dir.path(), &metainfo).expect("准备存储应成功");
+        let piece0 = pattern(16384, 0x11);
+        let piece1 = pattern(16384, 0x22);
+        storage
+            .write_piece(0, &piece0)
+            .expect("写入 piece 0 应成功");
+        storage
+            .write_piece(1, &piece1)
+            .expect("写入 piece 1 应成功");
+        assert_eq!(storage.read_piece(0).expect("读取 piece 0"), piece0);
+        assert_eq!(storage.read_piece(1).expect("读取 piece 1"), piece1);
+    }
+
+    #[test]
+    fn reads_multi_file_piece_across_files() {
+        let dir = tempfile::tempdir().expect("创建临时目录失败");
+        let metainfo = fixture_metainfo(MULTI_MIXED);
+        let storage = Storage::prepare(dir.path(), &metainfo).expect("准备存储应成功");
+        let piece0 = pattern(16384, 0x01);
+        let piece1 = pattern(3616 + 5000, 0x02);
+        storage
+            .write_piece(0, &piece0)
+            .expect("写入 piece 0 应成功");
+        storage
+            .write_piece(1, &piece1)
+            .expect("写入 piece 1 应成功");
+        // 跨文件 piece 1 读取时应还原为连续数据。
+        assert_eq!(storage.read_piece(0).expect("读取 piece 0"), piece0);
+        assert_eq!(storage.read_piece(1).expect("读取 piece 1"), piece1);
+    }
+
+    #[test]
+    fn read_piece_rejects_out_of_range_index() {
+        let dir = tempfile::tempdir().expect("创建临时目录失败");
+        let metainfo = fixture_metainfo(SINGLE_ONE_PIECE);
+        let storage = Storage::prepare(dir.path(), &metainfo).expect("准备存储应成功");
+        assert!(matches!(
+            storage.read_piece(1),
+            Err(StorageError::PieceOutOfRange { .. })
+        ));
+    }
+
+    #[test]
+    fn read_piece_fails_when_file_truncated() {
+        let dir = tempfile::tempdir().expect("创建临时目录失败");
+        let metainfo = fixture_metainfo(SINGLE_EXACT);
+        let storage = Storage::prepare(dir.path(), &metainfo).expect("准备存储应成功");
+        // 外部把文件截短：piece 1 将读不满。
+        let file = OpenOptions::new()
+            .write(true)
+            .open(dir.path().join("exact.bin"))
+            .expect("打开失败");
+        file.set_len(100).expect("截断失败");
+        assert!(matches!(
+            storage.read_piece(1),
+            Err(StorageError::ReadFile { .. })
         ));
     }
 }

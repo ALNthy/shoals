@@ -29,13 +29,16 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo run -p btd -- --help
 ```
 
-子命令：`info`（M1，已实现）、`peers`（M2，已实现）、`probe`（M3，已实现）、`download`（M4，已实现：单 peer）、`serve`（M6）。尚未实现的子命令会提示「未实现」并以退出码 1 结束。
+子命令：`info`（M1，已实现）、`peers`（M2，已实现）、`probe`（M3，已实现）、`download`（M4/M5，已实现：多 peer、多文件、续传）、`serve`（M6）。尚未实现的子命令会提示「未实现」并以退出码 1 结束。
 
-下载（M4：单 peer，单文件）：
+下载（M5：多 peer、多文件、续传；`--peer` 可重复且可选，候选与 tracker 返回的 peers 合并）：
 
 ```bash
-cargo run -p btd -- download <torrent> --out <dir> --peer 127.0.0.1:6881
+cargo run -p btd -- download <torrent> --out <dir> [--peer 127.0.0.1:6881 ...]
 ```
+
+- 输出目录已有数据时会先重校验（续传），只下载缺失/损坏的 piece；
+- 进度行与 tracing 日志写 stderr，完成时 stdout 输出一行结果；Ctrl-C 取消后已落盘的 piece 保留，可再次运行续传。
 
 ## 生成测试夹具（fixturegen）
 

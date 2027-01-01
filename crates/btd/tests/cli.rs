@@ -805,7 +805,12 @@ fn spawn_closing_peer() -> std::net::SocketAddr {
         runtime.block_on(async move {
             let listener =
                 tokio::net::TcpListener::from_std(std_listener).expect("转换 listener 失败");
-            let _ = listener.accept().await;
+            // 每次接受连接后立即关闭：让引擎的连接失败退避重试都能快速失败。
+            loop {
+                if listener.accept().await.is_err() {
+                    break;
+                }
+            }
         });
     });
     addr
@@ -841,10 +846,10 @@ fn download_from_mock_peer_writes_identical_file() {
         std::fs::read(out_dir.join("sample.bin")).expect("应生成 sample.bin"),
         data
     );
-    let expected =
-        format!("Downloaded sample.bin (40000 bytes, 3 pieces) from {addr} to {out_text}\n");
+    // 成功时 stdout 只有一行结果；stderr 可能包含 tracing 日志/进度，不做断言。
+    let expected = format!("Downloaded sample.bin (40000 bytes, 3 pieces) to {out_text}\n");
     assert_eq!(stdout, expected);
-    assert!(stderr.is_empty(), "成功时 stderr 应为空：\n{stderr}");
+    let _ = stderr;
 }
 
 #[test]
@@ -908,17 +913,15 @@ fn download_handshake_failure_exits_1() {
         &bad_text,
     ]);
     assert_eq!(code, Some(1), "对端握手失败应退出 1");
+    // stderr 还包含 tracing 日志与进度行：错误行以 `error: ` 开头。
     assert!(
-        stderr.starts_with("error: "),
-        "stderr 应以 `error:` 开头：\n{stderr}"
+        stderr.lines().any(|line| line.starts_with("error: ")),
+        "stderr 应包含以 `error:` 开头的错误行：\n{stderr}"
     );
 }
 
 #[test]
 fn download_usage_errors_exit_2() {
-    // 缺少 --peer。
-    let (code, _, _) = run(&["download", "some.torrent", "--out", "out"]);
-    assert_eq!(code, Some(2));
     // 缺少 --out。
     let (code, _, _) = run(&["download", "some.torrent", "--peer", "127.0.0.1:1"]);
     assert_eq!(code, Some(2));
@@ -935,4 +938,40 @@ fn download_usage_errors_exit_2() {
         "not-an-addr",
     ]);
     assert_eq!(code, Some(2));
+}
+
+#[test]
+fn download_resumes_existing_data() {
+    let data = sample_data(40000); // 3 个 piece
+    let torrent_bytes = build_real_torrent("resume.bin", &data, 16384);
+    let meta = btd_core::metainfo::from_bytes(&torrent_bytes).expect("生成的 torrent 应合法");
+    let dir = tempfile::tempdir().expect("创建临时目录失败");
+    let torrent_path = write_torrent(&dir, "resume.torrent", &torrent_bytes);
+    let out_dir = dir.path().join("out");
+    std::fs::create_dir_all(&out_dir).expect("创建输出目录失败");
+    // 预置：piece 0 与 2 正确，piece 1 损坏 → 启动重校验后只下载 piece 1。
+    let mut partial = data.clone();
+    partial[16384] ^= 0xFF;
+    std::fs::write(out_dir.join("resume.bin"), &partial).expect("写入预置文件失败");
+    let addr = spawn_seeder(
+        meta.info_hash,
+        meta.piece_count,
+        data.clone(),
+        meta.piece_length,
+    );
+    let out_text = out_dir.to_str().expect("路径应为 UTF-8");
+    let peer_text = addr.to_string();
+    let (code, _stdout, stderr) = run(&[
+        "download",
+        &torrent_path,
+        "--out",
+        out_text,
+        "--peer",
+        &peer_text,
+    ]);
+    assert_eq!(code, Some(0), "续传应成功，stderr：\n{stderr}");
+    assert_eq!(
+        std::fs::read(out_dir.join("resume.bin")).expect("读回文件失败"),
+        data
+    );
 }
