@@ -53,7 +53,7 @@ jobs:
         run: npm ci
 
       - name: Type check
-        run: vue-tsc --noEmit
+        run: npm run typecheck
 
       - name: Build
         run: npm run build
