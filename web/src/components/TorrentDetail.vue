@@ -4,6 +4,7 @@ import {
   ApiError,
   getTorrent,
   updateFilePriorities,
+  updateTorrentLimits,
   type FilePriority,
   type TorrentDetail,
   type TorrentSummary,
@@ -29,6 +30,23 @@ const loadError = ref<string | null>(null)
 /** 文件选择更新中（M13）。 */
 const savingFiles = ref(false)
 const fileError = ref<string | null>(null)
+/** 每 torrent 限速（M14）：输入单位 KB/s，0 = 不单独限制。 */
+const torrentDownKbps = ref(0)
+const torrentUpKbps = ref(0)
+const savingTorrentLimits = ref(false)
+const torrentLimitsError = ref<string | null>(null)
+
+/** 用详情接口返回的数据刷新本地详情与限速/文件输入框。 */
+function applyDetail(updated: TorrentDetail): void {
+  detail.value = updated
+  torrentDownKbps.value = updated.max_down_bps / 1024
+  torrentUpKbps.value = updated.max_up_bps / 1024
+}
+
+/** KB/s 输入 → 字节/秒（非法/负数按 0 处理）。 */
+function torrentKbpsToBps(value: number): number {
+  return Number.isFinite(value) ? Math.max(0, Math.round(value * 1024)) : 0
+}
 
 // 实时的摘要优先来自 SSE 快照（props.summary）；快照尚未到达时退回详情接口返回的摘要。
 const live = computed<TorrentSummary | null>(() => props.summary ?? detail.value)
@@ -37,8 +55,10 @@ async function load(id: number): Promise<void> {
   loading.value = true
   notFound.value = false
   loadError.value = null
+  torrentLimitsError.value = null
+  fileError.value = null
   try {
-    detail.value = await getTorrent(id)
+    applyDetail(await getTorrent(id))
   } catch (err) {
     detail.value = null
     if (err instanceof ApiError && err.code === 'not_found') {
@@ -81,12 +101,32 @@ async function toggleFile(index: number): Promise<void> {
   fileError.value = null
   try {
     const updated = await updateFilePriorities(props.torrentId, priorities)
-    detail.value = updated
+    applyDetail(updated)
     emit('updated', updated)
   } catch (err) {
     fileError.value = err instanceof ApiError ? err.message : '更新文件选择失败'
   } finally {
     savingFiles.value = false
+  }
+}
+
+/** 保存每 torrent 限速（M14，PATCH /limits，立即生效，不重启任务）。 */
+async function saveTorrentLimits(): Promise<void> {
+  if (savingTorrentLimits.value) return
+  savingTorrentLimits.value = true
+  torrentLimitsError.value = null
+  try {
+    const updated = await updateTorrentLimits(
+      props.torrentId,
+      torrentKbpsToBps(torrentDownKbps.value),
+      torrentKbpsToBps(torrentUpKbps.value),
+    )
+    applyDetail(updated)
+    emit('updated', updated)
+  } catch (err) {
+    torrentLimitsError.value = err instanceof ApiError ? err.message : '保存限速失败'
+  } finally {
+    savingTorrentLimits.value = false
   }
 }
 </script>
@@ -121,6 +161,29 @@ async function toggleFile(index: number): Promise<void> {
         </button>
         <button v-else class="btn ghost" @click="onPauseClick">暂停</button>
       </div>
+
+      <div v-if="detail" class="limits-row">
+        <span class="muted">本任务限速</span>
+        <label>
+          下载
+          <input v-model.number="torrentDownKbps" type="number" min="0" step="any" />
+          KB/s
+        </label>
+        <label>
+          上传
+          <input v-model.number="torrentUpKbps" type="number" min="0" step="any" />
+          KB/s
+        </label>
+        <button
+          class="btn ghost small"
+          :disabled="savingTorrentLimits"
+          @click="saveTorrentLimits"
+        >
+          {{ savingTorrentLimits ? '保存中…' : '保存限速' }}
+        </button>
+        <span class="muted">0 = 不单独限制（仅受全局限制）</span>
+      </div>
+      <p v-if="torrentLimitsError" class="row-error">{{ torrentLimitsError }}</p>
 
       <div
         class="progress big"

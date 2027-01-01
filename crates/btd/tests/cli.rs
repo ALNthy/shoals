@@ -1013,6 +1013,30 @@ fn download_help_lists_sequential() {
 }
 
 #[test]
+fn download_help_lists_rate_limit_flags() {
+    let (code, stdout, _) = run(&["download", "--help"]);
+    assert_eq!(code, Some(0), "download --help 应退出 0");
+    for flag in ["--max-down", "--max-up"] {
+        assert!(
+            stdout.contains(flag),
+            "download --help 应列出 {flag}：\n{stdout}"
+        );
+    }
+}
+
+#[test]
+fn serve_help_lists_rate_limit_flags() {
+    let (code, stdout, _) = run(&["serve", "--help"]);
+    assert_eq!(code, Some(0), "serve --help 应退出 0");
+    for flag in ["--max-down", "--max-up"] {
+        assert!(
+            stdout.contains(flag),
+            "serve --help 应列出 {flag}：\n{stdout}"
+        );
+    }
+}
+
+#[test]
 fn serve_help_lists_no_seed() {
     let (code, stdout, _) = run(&["serve", "--help"]);
     assert_eq!(code, Some(0), "serve --help 应退出 0");

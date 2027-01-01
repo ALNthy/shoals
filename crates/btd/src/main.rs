@@ -15,6 +15,7 @@ use std::io::IsTerminal;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -23,6 +24,7 @@ use btd_core::magnet::{self, MagnetOptions};
 use btd_core::metainfo::{self, Metainfo};
 use btd_core::peer::bitfield::format_ranges;
 use btd_core::peer::conn::{self, ProbeOptions, ProbeResult};
+use btd_core::rate::{RateLimitHandles, RateLimiter};
 use btd_core::tracker::{self, AnnounceParams, AnnounceResponse};
 use clap::{ArgAction, Args, Parser, Subcommand};
 use serde::Serialize;
@@ -117,6 +119,12 @@ struct DownloadArgs {
     /// 顺序下载：按 piece index 从小到大请求（忽略优先级与 rarest-first）
     #[arg(long)]
     sequential: bool,
+    /// 每 torrent 下载限速（字节/秒；0 = 不限）
+    #[arg(long, default_value_t = 0)]
+    max_down: u64,
+    /// 每 torrent 上传限速（字节/秒；0 = 不限）
+    #[arg(long, default_value_t = 0)]
+    max_up: u64,
     /// 启用 DHT（BEP 5）的 UDP 监听端口（0 表示由系统分配随机端口）
     #[arg(long)]
     dht_port: Option<u16>,
@@ -359,6 +367,11 @@ fn cmd_download(args: &DownloadArgs) -> Result<()> {
         listen_port: Some(args.port),
         seed_after_complete: args.seed,
         sequential: args.sequential,
+        rate_limits: RateLimitHandles {
+            download: (args.max_down > 0).then(|| Arc::new(RateLimiter::new(args.max_down))),
+            upload: (args.max_up > 0).then(|| Arc::new(RateLimiter::new(args.max_up))),
+            ..RateLimitHandles::default()
+        },
         dht,
         ..EngineConfig::default()
     };

@@ -34,7 +34,7 @@ cargo run -p btd -- --help
 下载（M5：多 peer、多文件、续传；M8：入站监听与做种；M9：magnet；M10：DHT/UDP tracker/PEX；M13：`--sequential` 顺序下载）：
 
 ```bash
-cargo run -p btd -- download <torrent|magnet> --out <dir> [--peer 127.0.0.1:6881 ...] [--port 6881] [--seed] [--sequential] [--dht-port <port>] [--dht-bootstrap <addr> ...]
+cargo run -p btd -- download <torrent|magnet> --out <dir> [--peer 127.0.0.1:6881 ...] [--port 6881] [--seed] [--sequential] [--max-down <B/s>] [--max-up <B/s>] [--dht-port <port>] [--dht-bootstrap <addr> ...]
 ```
 
 - `<torrent>` 也可以是 `magnet:?xt=urn:btih:<40 位 hex 或 32 位 base32>[&tr=...][&dn=...]`（M9）：先通过 BEP 10 扩展握手 + BEP 9 `ut_metadata` 从 `--peer` 或 tracker 返回的 peer 拉取 info 原始字节（16 KiB 分块；拼接后 SHA-1 必须等于 `btih`，错误 metadata 被拒绝并尝试下一个 peer），成功后把重建的 `.torrent` 保存到 `<out>/<name>.torrent`，再走与普通 `.torrent` 相同的下载/做种流程；`dn` 仅作展示，v2（`btmh`）不支持；
@@ -44,6 +44,7 @@ cargo run -p btd -- download <torrent|magnet> --out <dir> [--peer 127.0.0.1:6881
 - `--port`：入站监听端口（绑定 `0.0.0.0`，默认 6881，`0` 由系统分配随机端口）；下载期间即接受入站连接，只提供已通过校验的 piece；对端 request 严格按 plan §3.4 校验，非法/越界请求忽略；
 - 做种（M8）：最多同时 unchoke 4 个入站 peer，默认每 30s 周期轮换；`--seed` 时下载完成后继续做种（tracker 收到 `completed` 后保持周期 announce，Ctrl-C 退出时 announce `stopped` 并以退出码 0 结束）；不做种时 Ctrl-C 取消下载，已落盘的 piece 保留可再次运行续传；
 - `--sequential`（M13）：顺序下载，按 piece index 从小到大请求（忽略优先级与 rarest-first）；
+- 限速（M14）：`--max-down <字节/秒>`、`--max-up <字节/秒>`（0/省略 = 不限）用令牌桶限制本 torrent 的下载/上传吞吐（本地回环下载与做种上传同样受限，取消时立即退出等待）；
 - DHT（M10，BEP 5）：`--dht-port <port>`（`0` 随机）或 `--dht-bootstrap <addr>`（可重复）任一给出即启用；UDP 监听端口记录在日志字段 `dht_port` 中；自动周期 `get_peers`/`announce_peer`，发现的 peer 加入候选（启用 DHT 时即使 tracker 都失败也不会因无候选立即报 `NoPeers`）；简化实现：仅 IPv4，通告地址为本机 BT 监听端口的 `127.0.0.1`（面向本机/局域网验证，公网 NAT 需另行配置）；
 - UDP tracker（M10，BEP 15）：tracker URL 支持 `udp://host:port/announce`（connect + announce，超时重试 3 次，错误包按失败处理）；
 - PEX（M10，BEP 11）：出站连接默认置扩展位并发送只声明 `ut_pex` 的 BEP 10 扩展握手，收到对端 PEX 的 `added` 列表即加入候选并拨号；默认每 60s 把已知未拉黑候选（排除对端自身）发送给声明了 `ut_pex` 的对端；
@@ -52,17 +53,18 @@ cargo run -p btd -- download <torrent|magnet> --out <dir> [--peer 127.0.0.1:6881
 ## 守护进程与 HTTP API（serve）
 
 ```bash
-cargo run -p btd -- serve --port 3030 --listen-port 6881 --out <dir> [--no-seed]
+cargo run -p btd -- serve --port 3030 --listen-port 6881 --out <dir> [--no-seed] [--max-down <B/s>] [--max-up <B/s>]
 ```
 
 - HTTP 只监听 `127.0.0.1`（默认端口 3030；`--port 0` 由系统分配）；`--out` 为默认下载目录；同时托管 `web/dist` 静态资源（未知路径回退 `index.html`）。启动时 stderr 打印 `listening on http://127.0.0.1:<port>` 与 `bt listening on 0.0.0.0:<port>`。
 - `--listen-port`（M12，绑定 `0.0.0.0`，默认 6881，`0` 随机）：共享 BT 监听端口。accept 后窥视对端 68 字节握手按 `info_hash` 路由到对应 torrent 的入站队列；未知/已释放的 `info_hash`、非法握手或握手超时立即关闭；多个 torrent 共享同一端口互不干扰。
 - API（前缀 `/api/v1`）：
-  - `GET /session`：版本与默认下载目录；
+  - `GET /session`：版本、默认下载目录与全局限速（`max_down_bps`/`max_up_bps`，字节/秒，0 = 不限）；`PATCH /session`（M14）：请求 `{"max_down_bps": u64, "max_up_bps": u64}` 动态更新全局限速并返回会话信息；`--max-down/--max-up` 为全局初值（字节/秒）；
   - `GET /torrents`：摘要列表；`POST /torrents`：multipart 上传 `.torrent`（字段 `file`，≤ 10 MiB）；
-  - `GET /torrents/{id}`：详情（摘要 + 文件列表，文件项含 `priority`：`skip`/`normal`/`high`）；`DELETE /torrents/{id}?delete_files=false`：移除；
+  - `GET /torrents/{id}`：详情（摘要 + 文件列表，文件项含 `priority`：`skip`/`normal`/`high`；含每 torrent 限速 `max_down_bps`/`max_up_bps`）；`DELETE /torrents/{id}?delete_files=false`：移除；
   - `POST /torrents/{id}/pause`：暂停（M11：取消任务、断开 peer、尽力 announce `stopped`、保留已落盘数据；对已暂停幂等）；`POST /torrents/{id}/resume`：恢复（重新启动并重校验已有数据；仅 `paused` 允许）；成功均返回 200 + 详情 DTO，不存在 404，状态不合法 409 `invalid_state`；重启 serve 不保留 `paused`；
   - `PATCH /torrents/{id}/files`（M13）：更新文件选择/优先级，请求体 `{"priorities":["normal","skip",...]}`（长度 = 文件数且至少一个非 `skip`）；成功 200 + 详情，非法参数 400 `invalid_request`，不存在 404，`error` 状态 409 `invalid_state`；`paused` 只保存待恢复生效，其余状态以新选择重启任务并重校验。进度 `progress` 以选中（needed）piece 覆盖字节数为分母，`total_bytes` 仍为 torrent 总长度；
+  - `PATCH /torrents/{id}/limits`（M14）：动态更新每 torrent 限速，请求体 `{"max_down_bps": u64, "max_up_bps": u64}`（字节/秒，0 = 不单独限制、仅受全局限制）；成功 200 + 详情，不重启任务、不改变状态；不存在 404，非法请求体 400；详情 DTO 含 `max_down_bps`/`max_up_bps`；
   - `GET /events`：SSE（1 Hz `snapshot` + 即时 `added`/`completed`/`error`/`removed`/`paused`/`resumed`），`state` 含 `paused`（M11）与 `seeding`（M12）。
 - 文件选择（M13）：`skip` 文件不请求、不校验、不写盘；只含纯 `skip` piece 的文件不创建。跨文件 piece 边界规则：需要下载的 piece 若同时覆盖选中文件与 `skip` 文件，仍整块下载并校验，`skip` 文件的边界部分字节也会写入（仅按需惰性创建，保持整 piece 可续传重校验）；重启重校验只覆盖 needed piece。
 - 做种（M12）：所有 torrent 下载/校验完成后进入 `seeding` 并保持做种（未完成时也可向入站 peer 提供已校验 piece）；`seeding` 可暂停/恢复；删除或暂停时注销路由并断开入站连接；`up_bps` 由入站上传字节计算。`--no-seed` 可关闭做种：完成后停在 `done`（仍广播 `completed`），入站连接关闭，`done` 状态不可暂停/恢复。
@@ -79,7 +81,7 @@ npm run dev   # Vite 把 /api（含 SSE）代理到 127.0.0.1:3030
 ```
 
 - 构建与校验：`cd web && npm ci && npx vue-tsc --noEmit && npm run build`（产物在 `web/dist`，已 gitignore）；生产环境由 `btd serve` 托管 `web/dist`（SPA 回退 `index.html`；`/assets/` 下 hash 资源长缓存，HTML `no-cache`）。
-- 功能：列表页（进度条、速度、状态、错误；添加按钮与拖拽上传 `.torrent`；暂停/恢复按钮（下载中与做种中可暂停）；带确认的删除，可选同时删除文件）；详情页（进度、速率、peer 数、文件列表与勾选（M13：取消勾选即 `skip`，调用 PATCH 更新选择并重启任务）；暂停/恢复按钮）；1 Hz SSE 快照实时更新；断线时提示并以指数退避自动重连（期间回退轮询）。
+- 功能：列表页（进度条、速度、状态、错误；添加按钮与拖拽上传 `.torrent`；暂停/恢复按钮（下载中与做种中可暂停）；带确认的删除，可选同时删除文件）；详情页（进度、速率、peer 数、文件列表与勾选（M13：取消勾选即 `skip`，调用 PATCH 更新选择并重启任务）；每 torrent 限速输入（M14，KB/s，0 = 不单独限制）；暂停/恢复按钮）；顶栏「限速设置」面板（M14：全局限速，KB/s，0 = 不限）；1 Hz SSE 快照实时更新；断线时提示并以指数退避自动重连（期间回退轮询）。
 
 ## 生成测试夹具（fixturegen）
 

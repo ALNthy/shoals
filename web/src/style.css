@@ -446,6 +446,39 @@ code {
   white-space: nowrap;
 }
 
+.settings-panel {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 12px;
+  padding: 10px 14px;
+  background: var(--panel);
+  border: 1px solid var(--panel-border);
+  border-radius: 8px;
+  font-size: 13px;
+}
+
+.settings-panel input,
+.limits-row input {
+  width: 90px;
+  margin-left: 6px;
+  padding: 4px 6px;
+  background: #0b1015;
+  border: 1px solid var(--panel-border);
+  border-radius: 6px;
+  color: inherit;
+}
+
+.limits-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+  margin: 8px 0;
+  font-size: 13px;
+}
+
 .drop-overlay {
   position: fixed;
   inset: 0;

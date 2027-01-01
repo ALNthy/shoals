@@ -37,15 +37,23 @@ export interface TorrentFile {
   priority: FilePriority
 }
 
-/** 详情 DTO：摘要 + 文件列表。 */
+/** 详情 DTO：摘要 + 文件列表 + 每 torrent 限速（M14）。 */
 export interface TorrentDetail extends TorrentSummary {
   files: TorrentFile[]
+  /** 每 torrent 下载限速（字节/秒；0 = 不单独限制）。 */
+  max_down_bps: number
+  /** 每 torrent 上传限速（字节/秒；0 = 不单独限制）。 */
+  max_up_bps: number
 }
 
 /** `GET /api/v1/session` 响应。 */
 export interface SessionInfo {
   version: string
   default_out_dir: string
+  /** 全局下载限速（字节/秒；0 = 不限）。 */
+  max_down_bps: number
+  /** 全局上传限速（字节/秒；0 = 不限）。 */
+  max_up_bps: number
 }
 
 /** API 错误（后端统一 `{code, message}` JSON，或网络错误）。 */
@@ -138,6 +146,28 @@ export function updateFilePriorities(
     method: 'PATCH',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ priorities }),
+  })
+}
+
+/** 更新全局限速（M14；字节/秒，0 = 不限）；返回更新后的会话信息。 */
+export function updateSessionLimits(maxDownBps: number, maxUpBps: number): Promise<SessionInfo> {
+  return request<SessionInfo>('/api/v1/session', {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ max_down_bps: maxDownBps, max_up_bps: maxUpBps }),
+  })
+}
+
+/** 更新每 torrent 限速（M14；字节/秒，0 = 不单独限制）；返回更新后的详情。 */
+export function updateTorrentLimits(
+  id: number,
+  maxDownBps: number,
+  maxUpBps: number,
+): Promise<TorrentDetail> {
+  return request<TorrentDetail>(`/api/v1/torrents/${id}/limits`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ max_down_bps: maxDownBps, max_up_bps: maxUpBps }),
   })
 }
 

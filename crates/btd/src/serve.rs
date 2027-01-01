@@ -26,7 +26,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::convert::Infallible;
 use std::net::{Ipv4Addr, SocketAddr};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
@@ -55,6 +55,7 @@ use tower_http::services::{ServeDir, ServeFile};
 use btd_core::engine::{EngineConfig, EngineError, Progress, TorrentEngine};
 use btd_core::metainfo::{self, FileEntry, FilePriority, Metainfo};
 use btd_core::peer::handshake;
+use btd_core::rate::{RateLimitHandles, RateLimiter};
 use btd_core::{HANDSHAKE_TIMEOUT, MAX_TORRENT_SIZE};
 
 /// 优雅关闭的等待上限：超过则强制关闭所有连接（含不会自行结束的 SSE 长连接）。
@@ -80,6 +81,12 @@ pub(crate) struct ServeArgs {
     /// 下载完成后不继续做种（默认做种直到暂停/删除/退出；给出后完成态为 `done`）
     #[arg(long)]
     pub(crate) no_seed: bool,
+    /// 全局下载限速（字节/秒；0 = 不限）
+    #[arg(long, default_value_t = 0)]
+    pub(crate) max_down: u64,
+    /// 全局上传限速（字节/秒；0 = 不限）
+    #[arg(long, default_value_t = 0)]
+    pub(crate) max_up: u64,
     /// 默认下载目录（相对路径的文件下载到此目录；不存在时在添加 torrent 时创建）
     #[arg(long)]
     pub(crate) out: PathBuf,
@@ -104,7 +111,13 @@ pub(crate) fn cmd_serve(args: &ServeArgs) -> anyhow::Result<()> {
         eprintln!("listening on http://{addr}");
         eprintln!("bt listening on {bt_addr}");
         tracing::info!(%addr, %bt_addr, out = %args.out.display(), "btd serve 启动");
-        let session = Session::start(args.out.clone(), bt_listener, !args.no_seed)?;
+        let session = Session::start(
+            args.out.clone(),
+            bt_listener,
+            !args.no_seed,
+            args.max_down,
+            args.max_up,
+        )?;
         run_server(listener, session, PathBuf::from(WEB_DIST_DIR), async {
             let _ = tokio::signal::ctrl_c().await;
         })
@@ -212,12 +225,16 @@ struct TorrentSummary {
     error: Option<String>,
 }
 
-/// torrent 详情 DTO：摘要素 + 文件列表。
+/// torrent 详情 DTO：摘要素 + 文件列表 + 每 torrent 限速（M14）。
 #[derive(Debug, Clone, PartialEq, Serialize)]
 struct TorrentDetail {
     #[serde(flatten)]
     summary: TorrentSummary,
     files: Vec<FileDto>,
+    /// 每 torrent 下载限速（字节/秒；0 = 不单独限制，仅受全局限制）。
+    max_down_bps: u64,
+    /// 每 torrent 上传限速（字节/秒；0 = 不单独限制，仅受全局限制）。
+    max_up_bps: u64,
 }
 
 /// 详情 DTO 中的文件条目。
@@ -253,6 +270,10 @@ fn parse_priority(text: &str) -> Option<FilePriority> {
 struct SessionInfo {
     version: &'static str,
     default_out_dir: String,
+    /// 全局下载限速（字节/秒；0 = 不限）。
+    max_down_bps: u64,
+    /// 全局上传限速（字节/秒；0 = 不限）。
+    max_up_bps: u64,
 }
 
 /// 单个 torrent 的共享句柄（Session 与后台下载任务共同持有）。
@@ -273,6 +294,9 @@ struct TorrentHandle {
     progress: Mutex<Option<Arc<Progress>>>,
     down_bps: AtomicU64,
     up_bps: AtomicU64,
+    /// 每 torrent 下载/上传限速（M14；字节/秒，0 = 不单独限制）。
+    max_down_bps: AtomicU64,
+    max_up_bps: AtomicU64,
 }
 
 impl TorrentHandle {
@@ -291,6 +315,8 @@ impl TorrentHandle {
             progress: Mutex::new(None),
             down_bps: AtomicU64::new(0),
             up_bps: AtomicU64::new(0),
+            max_down_bps: AtomicU64::new(0),
+            max_up_bps: AtomicU64::new(0),
         }
     }
 
@@ -455,6 +481,12 @@ impl TorrentHandle {
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = priorities;
     }
 
+    /// 记录每 torrent 限速（M14；字节/秒，0 = 不单独限制）。
+    fn set_limits(&self, max_down_bps: u64, max_up_bps: u64) {
+        self.max_down_bps.store(max_down_bps, Ordering::Relaxed);
+        self.max_up_bps.store(max_up_bps, Ordering::Relaxed);
+    }
+
     fn detail(&self) -> TorrentDetail {
         let priorities = self.file_priorities();
         TorrentDetail {
@@ -474,6 +506,8 @@ impl TorrentHandle {
                     ),
                 })
                 .collect(),
+            max_down_bps: self.max_down_bps.load(Ordering::Relaxed),
+            max_up_bps: self.max_up_bps.load(Ordering::Relaxed),
         }
     }
 }
@@ -535,6 +569,15 @@ enum SelectionError {
     Closed,
 }
 
+/// 更新限速的错误（M14）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum LimitsError {
+    /// 指定 id 不存在。
+    NotFound,
+    /// Session 已关闭。
+    Closed,
+}
+
 /// Session actor 的命令（API 处理器经 mpsc 发送）。
 enum SessionCommand {
     Add {
@@ -558,6 +601,12 @@ enum SessionCommand {
         id: u64,
         priorities: Vec<FilePriority>,
         reply: oneshot::Sender<Result<TorrentDetail, SelectionError>>,
+    },
+    SetTorrentLimits {
+        id: u64,
+        max_down_bps: u64,
+        max_up_bps: u64,
+        reply: oneshot::Sender<Result<TorrentDetail, LimitsError>>,
     },
     List {
         reply: oneshot::Sender<Vec<TorrentSummary>>,
@@ -679,6 +728,9 @@ struct Session {
     cmd_tx: mpsc::Sender<SessionCommand>,
     events: broadcast::Sender<SessionEvent>,
     default_out_dir: Arc<PathBuf>,
+    /// 全局下载/上传限速桶（M14；跨全部 torrent 共享，可动态改速率）。
+    global_down: Arc<RateLimiter>,
+    global_up: Arc<RateLimiter>,
     /// 共享 BT 监听的关闭令牌与任务句柄（关闭时等待监听退出，释放端口）。
     bt_cancel: CancellationToken,
     bt_task: Arc<Mutex<Option<JoinHandle<()>>>>,
@@ -691,6 +743,9 @@ struct Entry {
     metainfo: Arc<Metainfo>,
     /// 引擎配置（peer_id 在一次添加期间保持不变）。
     config: EngineConfig,
+    /// 每 torrent 下载/上传限速桶（M14；与引擎共享同一个 `Arc`，可动态改速率）。
+    download_limit: Arc<RateLimiter>,
+    upload_limit: Arc<RateLimiter>,
     /// 当前后台任务的取消令牌（恢复时换成新的）。
     cancel: CancellationToken,
     /// 当前后台任务句柄；暂停并等待结束后为 None。
@@ -708,10 +763,13 @@ impl Session {
     ///
     /// `bt_listener` 已绑定；其端口用于向 tracker 通告并转发给各引擎。
     /// `seeding` 为 false 时（`--no-seed`）任务完成后停在 `done` 并停止做种。
+    /// `max_down_bps`/`max_up_bps` 为全局限速初值（字节/秒；0 = 不限）。
     fn start(
         default_out_dir: PathBuf,
         bt_listener: TcpListener,
         seeding: bool,
+        max_down_bps: u64,
+        max_up_bps: u64,
     ) -> anyhow::Result<Self> {
         let bt_port = bt_listener
             .local_addr()
@@ -721,6 +779,8 @@ impl Session {
         let (events, _) = broadcast::channel(256);
         let default_out_dir = Arc::new(default_out_dir);
         let router = InboundRouter::new();
+        let global_down = Arc::new(RateLimiter::new(max_down_bps));
+        let global_up = Arc::new(RateLimiter::new(max_up_bps));
         let bt_cancel = CancellationToken::new();
         let bt_task = tokio::spawn(run_bt_listener(
             bt_listener,
@@ -734,19 +794,34 @@ impl Session {
             router,
             bt_port,
             seeding,
+            Arc::clone(&global_down),
+            Arc::clone(&global_up),
         ));
         Ok(Self {
             cmd_tx,
             events,
             default_out_dir,
+            global_down,
+            global_up,
             bt_cancel,
             bt_task: Arc::new(Mutex::new(Some(bt_task))),
         })
     }
 
-    /// 默认下载目录。
-    fn default_out_dir(&self) -> &Path {
-        self.default_out_dir.as_path()
+    /// 当前会话信息（版本、默认目录与全局限速）。
+    fn info(&self) -> SessionInfo {
+        SessionInfo {
+            version: env!("CARGO_PKG_VERSION"),
+            default_out_dir: self.default_out_dir.display().to_string(),
+            max_down_bps: self.global_down.rate(),
+            max_up_bps: self.global_up.rate(),
+        }
+    }
+
+    /// 动态更新全局限速（M14；字节/秒，0 = 不限）。
+    fn set_global_limits(&self, max_down_bps: u64, max_up_bps: u64) {
+        self.global_down.set_rate(max_down_bps);
+        self.global_up.set_rate(max_up_bps);
     }
 
     /// 订阅会话事件（SSE 使用）。
@@ -836,6 +911,30 @@ impl Session {
         rx.await.unwrap_or(Err(SelectionError::Closed))
     }
 
+    /// 动态更新每 torrent 限速（M14；不重启任务），返回更新后的详情。
+    async fn set_torrent_limits(
+        &self,
+        id: u64,
+        max_down_bps: u64,
+        max_up_bps: u64,
+    ) -> Result<TorrentDetail, LimitsError> {
+        let (reply, rx) = oneshot::channel();
+        if self
+            .cmd_tx
+            .send(SessionCommand::SetTorrentLimits {
+                id,
+                max_down_bps,
+                max_up_bps,
+                reply,
+            })
+            .await
+            .is_err()
+        {
+            return Err(LimitsError::Closed);
+        }
+        rx.await.unwrap_or(Err(LimitsError::Closed))
+    }
+
     /// 全部 torrent 摘要（按 id 升序）。
     async fn list(&self) -> Vec<TorrentSummary> {
         let (reply, rx) = oneshot::channel();
@@ -889,6 +988,7 @@ impl Session {
 }
 
 /// Session actor 主循环：串行处理命令，并每秒计算速度、检测下载完成、广播快照。
+#[allow(clippy::too_many_arguments)]
 async fn session_actor(
     mut cmd_rx: mpsc::Receiver<SessionCommand>,
     events: broadcast::Sender<SessionEvent>,
@@ -896,6 +996,8 @@ async fn session_actor(
     router: InboundRouter,
     bt_port: u16,
     seeding: bool,
+    global_download: Arc<RateLimiter>,
+    global_upload: Arc<RateLimiter>,
 ) {
     let mut entries: BTreeMap<u64, Entry> = BTreeMap::new();
     let mut next_id: u64 = 1;
@@ -924,11 +1026,20 @@ async fn session_actor(
                             default_out_dir.as_ref().clone(),
                         ));
                         let metainfo = Arc::new(metainfo);
+                        // 每 torrent 限速桶（M14）：初值 0（不单独限制），可由 API 动态改速率。
+                        let download_limit = Arc::new(RateLimiter::new(0));
+                        let upload_limit = Arc::new(RateLimiter::new(0));
                         // 每个 torrent 使用一次性随机 peer_id；默认在下载完成后保持做种（M12），
                         // `--no-seed` 时改为完成后停在 `done`。
                         let config = EngineConfig {
                             peer_id: btd_core::tracker::generate_peer_id(),
                             seed_after_complete: seeding,
+                            rate_limits: RateLimitHandles {
+                                download: Some(Arc::clone(&download_limit)),
+                                upload: Some(Arc::clone(&upload_limit)),
+                                global_download: Some(Arc::clone(&global_download)),
+                                global_upload: Some(Arc::clone(&global_upload)),
+                            },
                             ..EngineConfig::default()
                         };
                         let cancel = CancellationToken::new();
@@ -946,6 +1057,8 @@ async fn session_actor(
                                 handle,
                                 metainfo,
                                 config,
+                                download_limit,
+                                upload_limit,
                                 cancel,
                                 join: Some(join),
                                 last_bytes: 0,
@@ -1108,6 +1221,29 @@ async fn session_actor(
                             id,
                             info_hash = %entry.handle.info_hash,
                             "已更新文件选择并重启任务"
+                        );
+                        let _ = reply.send(Ok(entry.handle.detail()));
+                    }
+                    SessionCommand::SetTorrentLimits {
+                        id,
+                        max_down_bps,
+                        max_up_bps,
+                        reply,
+                    } => {
+                        let Some(entry) = entries.get(&id) else {
+                            let _ = reply.send(Err(LimitsError::NotFound));
+                            continue;
+                        };
+                        // 直接改共享令牌桶速率（M14）：不重启任务、不改变状态。
+                        entry.download_limit.set_rate(max_down_bps);
+                        entry.upload_limit.set_rate(max_up_bps);
+                        entry.handle.set_limits(max_down_bps, max_up_bps);
+                        tracing::info!(
+                            id,
+                            info_hash = %entry.handle.info_hash,
+                            max_down_bps,
+                            max_up_bps,
+                            "已更新 torrent 限速"
                         );
                         let _ = reply.send(Ok(entry.handle.detail()));
                     }
@@ -1385,10 +1521,54 @@ fn multipart_error(status: StatusCode, detail: impl Into<String>) -> ApiError {
 
 /// `GET /api/v1/session`
 async fn get_session(State(state): State<AppState>) -> Json<SessionInfo> {
-    Json(SessionInfo {
-        version: env!("CARGO_PKG_VERSION"),
-        default_out_dir: state.session.default_out_dir().display().to_string(),
-    })
+    Json(state.session.info())
+}
+
+/// `PATCH /api/v1/session` 与 `PATCH /api/v1/torrents/{id}/limits` 的请求体（M14）。
+#[derive(Debug, Deserialize)]
+struct LimitsRequest {
+    /// 下载限速（字节/秒；0 = 不限）。
+    max_down_bps: u64,
+    /// 上传限速（字节/秒；0 = 不限）。
+    max_up_bps: u64,
+}
+
+/// `PATCH /api/v1/session`：动态更新全局限速（M14）；返回更新后的 SessionInfo。
+async fn patch_session(
+    State(state): State<AppState>,
+    payload: Result<Json<LimitsRequest>, JsonRejection>,
+) -> Result<Json<SessionInfo>, ApiError> {
+    let Json(request) =
+        payload.map_err(|err| ApiError::bad_request(format!("请求体无效：{}", err.body_text())))?;
+    state
+        .session
+        .set_global_limits(request.max_down_bps, request.max_up_bps);
+    tracing::info!(
+        max_down_bps = request.max_down_bps,
+        max_up_bps = request.max_up_bps,
+        "已更新全局限速"
+    );
+    Ok(Json(state.session.info()))
+}
+
+/// `PATCH /api/v1/torrents/{id}/limits`：动态更新每 torrent 限速（M14；不重启任务）。
+async fn patch_torrent_limits(
+    State(state): State<AppState>,
+    id: Result<AxumPath<u64>, PathRejection>,
+    payload: Result<Json<LimitsRequest>, JsonRejection>,
+) -> Result<Json<TorrentDetail>, ApiError> {
+    let AxumPath(id) = id.map_err(|_| ApiError::bad_request("torrent id 必须是正整数"))?;
+    let Json(request) =
+        payload.map_err(|err| ApiError::bad_request(format!("请求体无效：{}", err.body_text())))?;
+    state
+        .session
+        .set_torrent_limits(id, request.max_down_bps, request.max_up_bps)
+        .await
+        .map(Json)
+        .map_err(|err| match err {
+            LimitsError::NotFound => ApiError::not_found(format!("torrent {id} 不存在")),
+            LimitsError::Closed => ApiError::internal("会话已关闭"),
+        })
 }
 
 /// `GET /api/v1/torrents`
@@ -1670,7 +1850,7 @@ fn origin_allowed(origin: &str) -> bool {
 /// 构建完整路由：`/api/v1` 嵌套 API 路由 + `/api/v1` 外静态资源（SPA 回退 index.html）+ 安全中间件。
 fn build_router(session: Session, web_dir: PathBuf) -> Router {
     let api = Router::new()
-        .route("/session", get(get_session))
+        .route("/session", get(get_session).patch(patch_session))
         .route(
             "/torrents",
             get(list_torrents)
@@ -1681,6 +1861,7 @@ fn build_router(session: Session, web_dir: PathBuf) -> Router {
         .route("/torrents/{id}/pause", post(pause_torrent))
         .route("/torrents/{id}/resume", post(resume_torrent))
         .route("/torrents/{id}/files", patch(set_torrent_files))
+        .route("/torrents/{id}/limits", patch(patch_torrent_limits))
         .route("/events", get(events_handler))
         .fallback(api_not_found)
         .with_state(AppState { session });
@@ -1748,7 +1929,7 @@ mod tests {
             .await
             .expect("绑定 BT 端口失败");
         let bt_port = bt_listener.local_addr().expect("获取 BT 地址失败").port();
-        let session = Session::start(out_dir.path().to_path_buf(), bt_listener, seeding)
+        let session = Session::start(out_dir.path().to_path_buf(), bt_listener, seeding, 0, 0)
             .expect("启动 Session 失败");
         let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
         let task = tokio::spawn(run_server(
@@ -3028,6 +3209,128 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn limits_api_updates_global_and_per_torrent() {
+        let server = start_test_server().await;
+        let client = reqwest::Client::new();
+
+        // 初始全局限速为 0（不限）。
+        let info: serde_json::Value = client
+            .get(format!("{}/api/v1/session", server.base))
+            .send()
+            .await
+            .expect("请求失败")
+            .json()
+            .await
+            .expect("JSON");
+        assert_eq!(info["max_down_bps"], 0);
+        assert_eq!(info["max_up_bps"], 0);
+
+        // PATCH /session 动态更新全局限速并返回新 SessionInfo。
+        let response = client
+            .patch(format!("{}/api/v1/session", server.base))
+            .json(&serde_json::json!({ "max_down_bps": 123456, "max_up_bps": 7890 }))
+            .send()
+            .await
+            .expect("请求失败");
+        assert_eq!(response.status(), 200);
+        let updated: serde_json::Value = response.json().await.expect("JSON");
+        assert_eq!(updated["max_down_bps"], 123456);
+        assert_eq!(updated["max_up_bps"], 7890);
+        let info: serde_json::Value = client
+            .get(format!("{}/api/v1/session", server.base))
+            .send()
+            .await
+            .expect("请求失败")
+            .json()
+            .await
+            .expect("JSON");
+        assert_eq!(info["max_down_bps"], 123456);
+        assert_eq!(info["max_up_bps"], 7890);
+
+        // 非法请求体（非 JSON / 负数）→ 400。
+        let response = client
+            .patch(format!("{}/api/v1/session", server.base))
+            .header("content-type", "application/json")
+            .body("{not json")
+            .send()
+            .await
+            .expect("请求失败");
+        assert_error_json(response, 400, "invalid_request").await;
+        let response = client
+            .patch(format!("{}/api/v1/session", server.base))
+            .json(&serde_json::json!({ "max_down_bps": -1, "max_up_bps": 0 }))
+            .send()
+            .await
+            .expect("请求失败");
+        assert_error_json(response, 400, "invalid_request").await;
+
+        // 添加完整 torrent（进入 seeding），详情默认每 torrent 限速 0。
+        let data = sample_data(1000, 31);
+        std::fs::write(server.out_dir.path().join("limited.bin"), &data).expect("写入失败");
+        let torrent = build_torrent("limited.bin", &data, 16384);
+        let created: serde_json::Value = upload(&client, &server.base, &torrent)
+            .await
+            .json()
+            .await
+            .expect("JSON");
+        let id = created["id"].as_u64().expect("id");
+        let detail = wait_for_state(&client, &server.base, id, "seeding").await;
+        assert_eq!(detail["max_down_bps"], 0);
+        assert_eq!(detail["max_up_bps"], 0);
+
+        // PATCH /torrents/{id}/limits：动态更新，不改变任务状态（不重启）。
+        let response = client
+            .patch(format!("{}/api/v1/torrents/{id}/limits", server.base))
+            .json(&serde_json::json!({ "max_down_bps": 1111, "max_up_bps": 2222 }))
+            .send()
+            .await
+            .expect("请求失败");
+        assert_eq!(response.status(), 200);
+        let updated: serde_json::Value = response.json().await.expect("JSON");
+        assert_eq!(updated["state"], "seeding", "改限速不应重启任务");
+        assert_eq!(updated["max_down_bps"], 1111);
+        assert_eq!(updated["max_up_bps"], 2222);
+        let detail: serde_json::Value = client
+            .get(format!("{}/api/v1/torrents/{id}", server.base))
+            .send()
+            .await
+            .expect("请求失败")
+            .json()
+            .await
+            .expect("JSON");
+        assert_eq!(detail["max_down_bps"], 1111);
+        assert_eq!(detail["max_up_bps"], 2222);
+        // 全局限速保持独立。
+        let info: serde_json::Value = client
+            .get(format!("{}/api/v1/session", server.base))
+            .send()
+            .await
+            .expect("请求失败")
+            .json()
+            .await
+            .expect("JSON");
+        assert_eq!(info["max_down_bps"], 123456);
+
+        // 不存在 / 非法请求体。
+        let response = client
+            .patch(format!("{}/api/v1/torrents/999/limits", server.base))
+            .json(&serde_json::json!({ "max_down_bps": 1, "max_up_bps": 1 }))
+            .send()
+            .await
+            .expect("请求失败");
+        assert_error_json(response, 404, "not_found").await;
+        let response = client
+            .patch(format!("{}/api/v1/torrents/{id}/limits", server.base))
+            .header("content-type", "application/json")
+            .body("{bad")
+            .send()
+            .await
+            .expect("请求失败");
+        assert_error_json(response, 400, "invalid_request").await;
+        server.stop().await;
+    }
+
+    #[tokio::test]
     async fn pause_and_resume_emit_sse_events_and_snapshots() {
         let server = start_test_server().await;
         let client = reqwest::Client::new();
@@ -3525,7 +3828,7 @@ mod tests {
             .await
             .expect("绑定 BT 端口失败");
         let bt_addr = bt_listener.local_addr().expect("获取 BT 地址失败");
-        let session = Session::start(out_dir.path().to_path_buf(), bt_listener, true)
+        let session = Session::start(out_dir.path().to_path_buf(), bt_listener, true, 0, 0)
             .expect("启动 Session 失败");
         let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
 

@@ -278,9 +278,21 @@ async fn run_peer_session(
 
     // 3. 读消息放进独立 reader 任务经 channel 转发，避免 select! 取消半读而损坏流。
     let (msg_tx, mut msg_rx) = mpsc::channel::<Result<Message, MessageError>>(16);
+    let download_limits = config.rate_limits.clone();
+    let reader_cancel = cancel.clone();
     let reader_task = tokio::spawn(async move {
         loop {
             let result = message::read_message(&mut reader).await;
+            // M14 下载限速：读到数据块后、转交主循环前按块字节数申请配额（暂停继续读
+            // socket 形成反压）；被取消时不转发消息并退出。
+            if let Ok(Message::Piece { block, .. }) = &result {
+                if !download_limits
+                    .acquire_download(block.len() as u64, &reader_cancel)
+                    .await
+                {
+                    break;
+                }
+            }
             let failed = result.is_err();
             if msg_tx.send(result).await.is_err() {
                 break;
@@ -731,6 +743,15 @@ pub(crate) async fn run_inbound_task(
                             let end = start + length as usize;
                             let Some(slice) = data.get(start..end) else { continue; };
                             let block = slice.to_vec();
+                            // M14 上传限速：按块字节数申请上传配额（每 torrent + 全局桶）；
+                            // 被取消时结束连接。
+                            if !config
+                                .rate_limits
+                                .acquire_upload(block.len() as u64, &cancel)
+                                .await
+                            {
+                                break;
+                            }
                             progress.add_uploaded_bytes(block.len() as u64);
                             let piece_message = Message::Piece { index, begin, block };
                             if send_peer_message(&mut writer, &piece_message, write_timeout).await.is_err() {

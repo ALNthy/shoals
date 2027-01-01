@@ -39,6 +39,7 @@ use crate::peer::manager::{
 use crate::piece::{
     BlockOutcome, BlockRequest, CancelNotice, DEFAULT_LEASE_TIMEOUT, PeerId, PieceManager,
 };
+use crate::rate::RateLimitHandles;
 use crate::storage::{Storage, StorageError};
 use crate::tracker::{self, AnnounceEvent, AnnounceParams};
 use crate::{
@@ -116,6 +117,8 @@ pub struct EngineConfig {
     pub file_priorities: Vec<FilePriority>,
     /// 顺序下载（M13）：按 piece index 升序挑选，忽略优先级与 rarest-first。
     pub sequential: bool,
+    /// 限速器句柄（M14）：每 torrent 与全局的下载/上传令牌桶；默认全部 `None` = 不限速。
+    pub rate_limits: RateLimitHandles,
 }
 
 impl Default for EngineConfig {
@@ -151,6 +154,7 @@ impl Default for EngineConfig {
             pex_interval: Duration::from_secs(60),
             file_priorities: Vec::new(),
             sequential: false,
+            rate_limits: RateLimitHandles::default(),
         }
     }
 }
@@ -3346,5 +3350,69 @@ mod tests {
             Ok(_) => panic!("数量不符的优先级应被拒绝"),
             Err(other) => panic!("期望 InvalidSelection，实际：{other}"),
         }
+    }
+
+    // ---------- M14 限速 ----------
+
+    #[tokio::test]
+    async fn download_rate_limit_keeps_throughput_near_target() {
+        let data = sample_data(3_000_000);
+        let meta = make_metainfo(16384, &data);
+        let (addr, _stats) =
+            spawn_mock_seeder(meta.clone(), Arc::new(data), MockBehavior::default()).await;
+        let dir = tempfile::tempdir().expect("创建临时目录失败");
+        let mut config = test_config(vec![addr]);
+        config.rate_limits.download = Some(Arc::new(crate::rate::RateLimiter::new(1_000_000)));
+        let start = Instant::now();
+        let stats = run_engine(meta, dir.path(), config)
+            .await
+            .expect("下载应成功");
+        let elapsed = start.elapsed().as_secs_f64();
+        assert_eq!(stats.downloaded_pieces, 184, "3_000_000 字节 = 184 piece");
+        let throughput = 3_000_000.0 / elapsed;
+        assert!(
+            (850_000.0..=1_150_000.0).contains(&throughput),
+            "下载吞吐 {throughput:.0} B/s 偏离 1 MB/s 超过 15%（耗时 {elapsed:.2}s）"
+        );
+    }
+
+    #[tokio::test]
+    async fn upload_rate_limit_keeps_throughput_near_target() {
+        let data = sample_data(2_500_000);
+        let meta = make_metainfo(16384, &data);
+        let dir = tempfile::tempdir().expect("创建临时目录失败");
+        std::fs::write(dir.path().join("file.bin"), &data).expect("写入预置文件失败");
+        let port = pick_free_port();
+        let mut config = test_config(Vec::new());
+        config.listen_port = Some(port);
+        config.seed_after_complete = true;
+        config.rate_limits.upload = Some(Arc::new(crate::rate::RateLimiter::new(500_000)));
+        let engine = TorrentEngine::new(meta.clone(), dir.path(), config)
+            .await
+            .expect("创建引擎失败");
+        let cancel = CancellationToken::new();
+        let run_cancel = cancel.clone();
+        let run_task = tokio::spawn(async move { engine.run(run_cancel).await });
+        let addr: SocketAddr = ([127, 0, 0, 1], port).into();
+        wait_port_ready(addr).await;
+
+        let start = Instant::now();
+        let received = tokio::time::timeout(Duration::from_secs(15), leecher_download(addr, &meta))
+            .await
+            .expect("leecher 下载超时");
+        let elapsed = start.elapsed().as_secs_f64();
+        assert_eq!(received, data, "做种端发出的数据应与源一致");
+        let throughput = 2_500_000.0 / elapsed;
+        assert!(
+            (425_000.0..=575_000.0).contains(&throughput),
+            "上传吞吐 {throughput:.0} B/s 偏离 500 KB/s 超过 15%（耗时 {elapsed:.2}s）"
+        );
+
+        cancel.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(5), run_task)
+            .await
+            .expect("做种退出超时")
+            .expect("任务不应 panic")
+            .expect("做种被取消应返回 Ok");
     }
 }

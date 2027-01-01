@@ -4,10 +4,12 @@ import {
   addTorrent,
   ApiError,
   deleteTorrent,
+  getSession,
   listTorrents,
   pauseTorrent,
   resumeTorrent,
   subscribeEvents,
+  updateSessionLimits,
   type ConnectionState,
   type TorrentSummary,
 } from './api'
@@ -24,6 +26,12 @@ const dragging = ref(false)
 /** 当前详情页的 torrent id（由 hash 路由 `#/torrent/<id>` 决定；null 表示列表页）。 */
 const routeId = ref<number | null>(readRouteId())
 const fileInput = ref<HTMLInputElement | null>(null)
+/** 全局限速设置面板（M14）：输入单位 KB/s，0 = 不限。 */
+const showSettings = ref(false)
+const limitDownKbps = ref(0)
+const limitUpKbps = ref(0)
+const savingLimits = ref(false)
+const limitsError = ref<string | null>(null)
 
 let unsubscribe: (() => void) | null = null
 let pollTimer: number | null = null
@@ -170,6 +178,36 @@ async function handlePause(id: number): Promise<void> {
   }
 }
 
+/** KB/s 输入 → 字节/秒（非法/负数按 0 = 不限处理）。 */
+function kbpsToBps(value: number): number {
+  return Number.isFinite(value) ? Math.max(0, Math.round(value * 1024)) : 0
+}
+
+/** 切换顶栏的全局限速设置面板。 */
+function toggleSettings(): void {
+  showSettings.value = !showSettings.value
+  limitsError.value = null
+}
+
+/** 保存全局限速（PATCH /api/v1/session，立即生效）。 */
+async function saveGlobalLimits(): Promise<void> {
+  savingLimits.value = true
+  limitsError.value = null
+  try {
+    const info = await updateSessionLimits(
+      kbpsToBps(limitDownKbps.value),
+      kbpsToBps(limitUpKbps.value),
+    )
+    limitDownKbps.value = info.max_down_bps / 1024
+    limitUpKbps.value = info.max_up_bps / 1024
+    showSettings.value = false
+  } catch (err) {
+    limitsError.value = err instanceof ApiError ? err.message : '保存限速失败'
+  } finally {
+    savingLimits.value = false
+  }
+}
+
 /** 恢复已暂停的 torrent。 */
 async function handleResume(id: number): Promise<void> {
   errorBanner.value = null
@@ -198,6 +236,13 @@ onMounted(() => {
   void refreshList().finally(() => {
     loading.value = false
   })
+  // 读取全局限速初值（失败时不阻塞页面，保存时会再次校验）。
+  void getSession()
+    .then((info) => {
+      limitDownKbps.value = info.max_down_bps / 1024
+      limitUpKbps.value = info.max_up_bps / 1024
+    })
+    .catch(() => {})
 })
 
 onBeforeUnmount(() => {
@@ -216,6 +261,7 @@ onBeforeUnmount(() => {
         <span v-if="connection !== 'connected'" class="conn conn-off">
           {{ connection === 'connecting' ? '正在连接后端…' : '连接已断开，正在重连…' }}
         </span>
+        <button class="btn ghost" @click="toggleSettings">限速设置</button>
         <button class="btn primary" :disabled="uploading" @click="chooseFile">
           {{ uploading ? '上传中…' : '添加 Torrent' }}
         </button>
@@ -236,6 +282,25 @@ onBeforeUnmount(() => {
     <div v-if="errorBanner" class="banner error">
       <span>{{ errorBanner }}</span>
       <button class="btn ghost small" @click="errorBanner = null">关闭</button>
+    </div>
+    <div v-if="showSettings" class="settings-panel">
+      <strong>全局限速</strong>
+      <label>
+        下载
+        <input v-model.number="limitDownKbps" type="number" min="0" step="any" />
+        KB/s
+      </label>
+      <label>
+        上传
+        <input v-model.number="limitUpKbps" type="number" min="0" step="any" />
+        KB/s
+      </label>
+      <span class="muted">0 = 不限</span>
+      <button class="btn primary small" :disabled="savingLimits" @click="saveGlobalLimits">
+        {{ savingLimits ? '保存中…' : '保存' }}
+      </button>
+      <button class="btn ghost small" @click="showSettings = false">取消</button>
+      <span v-if="limitsError" class="error-text">{{ limitsError }}</span>
     </div>
 
     <main class="content">
