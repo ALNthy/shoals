@@ -87,11 +87,20 @@ cargo run -p fixturegen -- --out /tmp/btd-fx --name sample --size 40000 --piece-
 
 ## 与 rqbit 互通测试
 
-M3 起可用 [rqbit](https://github.com/ikatson/rqbit) 作为真实对端做手动或 ignored 的互通测试（见 `docs/plan.md` §5）：
+[rqbit](https://github.com/ikatson/rqbit) 是真实第三方客户端，可用作对端做互通验收（见 `docs/plan.md` §5）。互通测试需要本机安装 rqbit（`cargo install rqbit`，或用环境变量 `RQBIT_BIN` 指定可执行文件路径；已在 rqbit 9.1.0 上验证），不进 CI，CI 只跑离线测试。
 
-- 做种：`rqbit download -o <dir> <file>.torrent`（数据已在目录中；若需 overwrite 相关开关，以 `rqbit --help` 为准），监听地址看日志。
-- 注意：rqbit 默认 HTTP API 也使用 `127.0.0.1:3030`，与 `btd serve` 默认端口冲突，测试时错开端口。
-- 互通测试需要本机安装 rqbit，不进 CI；CI 只跑离线测试。
+自动化（ignored 集成测试，全部走本机回环且关闭 rqbit 的 DHT/LSD/UPnP/tracker）：
+
+```bash
+cargo test -p btd --test rqbit_interop -- --ignored --test-threads=1
+```
+
+覆盖：M4 rqbit 做种 → `btd download`（小于 1 piece、整 2 piece、非整倍数三种尺寸）；M5 多文件（空文件、子目录、非 ASCII 文件名）逐文件一致；M8 `btd --seed` 做种 → rqbit 完整下载；M9 rqbit 做种 → btd magnet；M10 `udp://` tracker（本地 mock 转发到真实 rqbit 对端）与 PEX 接收（rqbit 发来的 PEX 给 btd 带来新 peer 并完成下载）。未找到 rqbit 时各测试打印「跳过」并返回。
+
+手动：
+
+- 做种：`rqbit download -o <dir> <file>.torrent`（已有数据时需加 `--overwrite`，监听地址看日志）；一次性下载可加 `-e --disable-http-api --initial-peers 127.0.0.1:<port>`。
+- 注意：rqbit 默认 HTTP API 也使用 `127.0.0.1:3030`，与 `btd serve` 默认端口冲突，测试时错开端口或加 `--disable-http-api`；rqbit 默认对端读超时为 10 s（`--peer-read-write-timeout`），无流量的连接会被它断开。
 
 ## 许可证
 
