@@ -25,8 +25,8 @@ pub const DEFAULT_PORT: u16 = 6881;
 /// 默认向 tracker 请求的 peer 数量（`numwant`）。
 pub const DEFAULT_NUMWANT: u32 = 50;
 
-/// 连接超时（10 s，见 `docs/plan.md` §3.3）。
-pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// 连接超时（10 s，见 `docs/plan.md` §3.3）；定义在 crate 根，供各模块共用。
+pub use crate::CONNECT_TIMEOUT;
 
 /// announce 的默认总超时（20 s，CLI `--timeout` 的默认值）。
 pub const DEFAULT_ANNOUNCE_TIMEOUT: Duration = Duration::from_secs(20);

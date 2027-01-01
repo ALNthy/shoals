@@ -23,3 +23,9 @@ pub const MAX_BENCODE_DEPTH: usize = 64;
 
 /// piece 长度上限（256 MiB，见 `docs/plan.md` §3.3）。
 pub const MAX_PIECE_LENGTH: u64 = 256 * 1024 * 1024;
+
+/// TCP 连接超时（10 s，见 `docs/plan.md` §3.3）。
+pub const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// 单条 peer 消息的帧长度上限（1 MiB，见 `docs/plan.md` §3.3）。
+pub const MAX_MESSAGE_SIZE: usize = 1024 * 1024;

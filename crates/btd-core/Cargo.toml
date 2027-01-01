@@ -10,7 +10,7 @@ rand = "0.8"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 sha1 = "0.10"
 thiserror = "2"
-tokio = { version = "1", features = ["net", "time", "rt"] }
+tokio = { version = "1", features = ["net", "time", "rt", "io-util"] }
 url = "2"
 
 [dev-dependencies]

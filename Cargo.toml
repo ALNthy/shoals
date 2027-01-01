@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/btd-core", "crates/btd"]
+members = ["crates/btd-core", "crates/btd", "crates/fixturegen"]
 
 [workspace.package]
 version = "0.1.0"

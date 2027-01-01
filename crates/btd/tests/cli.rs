@@ -1,4 +1,5 @@
-//! `btd` 命令行集成测试（M0 冒烟 + M1 `btd info` + M2 `btd peers`，见 `docs/plan.md` §6）。
+//! `btd` 命令行集成测试（M0 冒烟 + M1 `btd info` + M2 `btd peers` + M3 `btd probe`，
+//! 见 `docs/plan.md` §6）。
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -6,6 +7,7 @@ use std::process::Command;
 use std::sync::{Arc, Mutex};
 
 use btd_core::bencode::Node;
+use btd_core::peer::handshake::Handshake;
 
 /// single-exact.torrent 的 info_hash（由独立实现核对，见 fixtures/README.md）。
 const SINGLE_EXACT_HASH: &str = "e7d445c641467485a109bfaa0cfca4e49c2aeecc";
@@ -54,7 +56,7 @@ fn help_lists_all_subcommands() {
 /// 尚未实现的子命令应明确提示「未实现」，stderr 以 `error:` 开头，退出码 1。
 #[test]
 fn unimplemented_subcommand_exits_1_with_error_prefix() {
-    let (code, _, stderr) = run(&["probe"]);
+    let (code, _, stderr) = run(&["download"]);
     assert_eq!(code, Some(1), "未实现的子命令应退出 1");
     assert!(
         stderr.starts_with("error: "),
@@ -520,4 +522,156 @@ fn peers_nonexistent_torrent_exits_1() {
     assert_eq!(code, Some(1));
     assert!(stdout.is_empty());
     assert!(stderr.starts_with("error: "), "stderr：\n{stderr}");
+}
+
+// ---------- M3：btd probe ----------
+
+/// single-one-piece.torrent 的 info_hash 原始字节。
+const SINGLE_ONE_PIECE_INFO_HASH: [u8; 20] = [
+    0x1a, 0xc5, 0xc1, 0x8b, 0x7e, 0x7f, 0x33, 0x5d, 0x65, 0x23, 0x02, 0x83, 0xfa, 0x71, 0x82, 0xf8,
+    0xfe, 0x1c, 0xeb, 0xa0,
+];
+/// dummy peer 的 peer_id。
+const DUMMY_PEER_ID: [u8; 20] = [0x33; 20];
+
+/// 拼一条原始消息帧（4 字节大端长度 + id + 负载）。
+fn frame(id: u8, payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(5 + payload.len());
+    out.extend_from_slice(&((payload.len() + 1) as u32).to_be_bytes());
+    out.push(id);
+    out.extend_from_slice(payload);
+    out
+}
+
+/// 在后台线程启动 dummy peer：接受一个连接，读取 68 字节握手后把 `response` 字节写回并关闭。
+fn spawn_dummy_peer(response: Vec<u8>) -> std::net::SocketAddr {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let std_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("绑定 dummy peer 失败");
+    std_listener
+        .set_nonblocking(true)
+        .expect("设置 dummy peer 非阻塞失败");
+    let addr = std_listener.local_addr().expect("获取 dummy peer 地址失败");
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("创建 dummy peer 运行时失败");
+        runtime.block_on(async move {
+            let listener =
+                tokio::net::TcpListener::from_std(std_listener).expect("转换 listener 失败");
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            let mut handshake = [0u8; 68];
+            if stream.read_exact(&mut handshake).await.is_err() {
+                return;
+            }
+            let _ = stream.write_all(&response).await;
+            let _ = stream.flush().await;
+        });
+    });
+    addr
+}
+
+#[test]
+fn probe_without_torrent_exits_2() {
+    let (code, _, _) = run(&["probe", "127.0.0.1:1"]);
+    assert_eq!(code, Some(2), "缺少 --torrent 应退出 2");
+}
+
+#[test]
+fn probe_connection_refused_exits_1() {
+    // 绑定后立即释放，得到一个本地未监听端口。
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("绑定失败");
+    let addr = listener.local_addr().expect("获取地址失败");
+    drop(listener);
+
+    let torrent = fixture("single-one-piece.torrent");
+    let addr_text = addr.to_string();
+    let (code, stdout, stderr) = run(&[
+        "probe",
+        &addr_text,
+        "--torrent",
+        torrent.to_str().expect("夹具路径应为 UTF-8"),
+        "--timeout",
+        "2",
+    ]);
+    assert_eq!(code, Some(1), "连接被拒应退出 1");
+    assert!(stdout.is_empty(), "失败时 stdout 应为空：\n{stdout}");
+    assert!(
+        stderr.starts_with("error: "),
+        "stderr 应以 `error:` 开头：\n{stderr}"
+    );
+}
+
+#[test]
+fn probe_human_output_matches_snapshot() {
+    // 对端握手：reserved 声明 ext(0x10) + dht(0x01) + fast(0x04)。
+    let mut handshake = Handshake::new(SINGLE_ONE_PIECE_INFO_HASH, DUMMY_PEER_ID);
+    handshake.reserved = [0, 0, 0, 0, 0, 0x10, 0, 0x05];
+    let mut response = handshake.encode().to_vec();
+    response.extend_from_slice(&frame(4, &0u32.to_be_bytes())); // have 0
+    response.extend_from_slice(&frame(5, &[0x80])); // bitfield: 1 个 piece 已拥有
+    let addr = spawn_dummy_peer(response);
+
+    let torrent = fixture("single-one-piece.torrent");
+    let addr_text = addr.to_string();
+    let (code, stdout, stderr) = run(&[
+        "probe",
+        &addr_text,
+        "--torrent",
+        torrent.to_str().expect("夹具路径应为 UTF-8"),
+        "--timeout",
+        "2",
+        "--wait",
+        "1",
+    ]);
+    assert_eq!(code, Some(0), "握手成功应退出 0，stderr：\n{stderr}");
+    let expected = format!(
+        "Connected: {addr}\n\
+Peer ID: {}\n\
+Reserved: 0000000000100005\n\
+Extensions: ext=yes dht=yes fast=yes\n\
+Pieces: 1/1\n\
+Have: 0\n",
+        "33".repeat(20)
+    );
+    assert_eq!(stdout, expected);
+    assert!(stderr.is_empty(), "成功时 stderr 应为空：\n{stderr}");
+}
+
+#[test]
+fn probe_without_bitfield_matches_snapshot() {
+    // 对端发完握手就关闭连接。
+    let handshake = Handshake::new(SINGLE_ONE_PIECE_INFO_HASH, DUMMY_PEER_ID);
+    let addr = spawn_dummy_peer(handshake.encode().to_vec());
+
+    let torrent = fixture("single-one-piece.torrent");
+    let addr_text = addr.to_string();
+    let (code, stdout, stderr) = run(&[
+        "probe",
+        &addr_text,
+        "--torrent",
+        torrent.to_str().expect("夹具路径应为 UTF-8"),
+        "--timeout",
+        "2",
+        "--wait",
+        "1",
+    ]);
+    assert_eq!(
+        code,
+        Some(0),
+        "握手成功但无 bitfield 仍应退出 0，stderr：\n{stderr}"
+    );
+    let expected = format!(
+        "Connected: {addr}\n\
+Peer ID: {}\n\
+Reserved: 0000000000000000\n\
+Extensions: ext=no dht=no fast=no\n\
+Pieces: unknown (no bitfield received)\n\
+Have: <none>\n",
+        "33".repeat(20)
+    );
+    assert_eq!(stdout, expected);
 }

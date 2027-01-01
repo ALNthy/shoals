@@ -1,7 +1,8 @@
 //! `btd`：BitTorrent 下载器的命令行入口。
 //!
-//! 已实现：`info`（M1，解析 `.torrent` 并展示元数据）、`peers`（M2，通过 HTTP(S) tracker 查询 peer）。
-//! 其余子命令（`probe`、`download`、`serve`）已注册但尚未实现，
+//! 已实现：`info`（M1，解析 `.torrent` 并展示元数据）、`peers`（M2，通过 HTTP(S) tracker 查询 peer）、
+//! `probe`（M3，对单个 peer 做握手 + 消息探测）。
+//! 其余子命令（`download`、`serve`）已注册但尚未实现，
 //! 调用时会明确提示「未实现」并以退出码 1 结束；各子命令计划见 `docs/plan.md` §6。
 
 #![forbid(unsafe_code)]
@@ -16,6 +17,8 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use btd_core::metainfo::{self, Metainfo};
+use btd_core::peer::bitfield::format_ranges;
+use btd_core::peer::conn::{self, ProbeOptions, ProbeResult};
 use btd_core::tracker::{self, AnnounceParams, AnnounceResponse};
 use clap::{ArgAction, Args, Parser, Subcommand};
 use serde::Serialize;
@@ -46,8 +49,8 @@ enum Command {
     },
     /// 通过 tracker 查询 peer 列表（M2 已实现）
     Peers(PeersArgs),
-    /// 探测单个 peer 连接（M3 实现）
-    Probe,
+    /// 探测单个 peer 连接（M3 已实现）
+    Probe(ProbeArgs),
     /// 下载 .torrent（M4 实现）
     Download,
     /// 启动本地守护进程与 HTTP API（M6 实现）
@@ -73,6 +76,22 @@ struct PeersArgs {
     timeout: u64,
 }
 
+/// `btd probe` 的参数。
+#[derive(Debug, Args)]
+struct ProbeArgs {
+    /// 对端地址（如 `127.0.0.1:6881` 或 `[::1]:6881`）
+    addr: SocketAddr,
+    /// .torrent 文件路径（必需）
+    #[arg(long)]
+    torrent: PathBuf,
+    /// 连接、握手与等待单条消息的空闲超时（秒，默认 10）
+    #[arg(long, default_value_t = 10)]
+    timeout: u64,
+    /// 握手成功后收集消息的总时长（秒，默认 3）
+    #[arg(long, default_value_t = 3)]
+    wait: u64,
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     init_logging(cli.verbose);
@@ -93,7 +112,7 @@ fn run(cli: Cli) -> Result<()> {
     match cli.command {
         Command::Info { path, json } => cmd_info(&path, json),
         Command::Peers(args) => cmd_peers(&args),
-        Command::Probe => bail!("未实现：btd probe，将在 M3 实现"),
+        Command::Probe(args) => cmd_probe(&args),
         Command::Download => bail!("未实现：btd download，将在 M4 实现"),
         Command::Serve => bail!("未实现：btd serve，将在 M6 实现"),
     }
@@ -165,6 +184,85 @@ fn render_human(m: &Metainfo) -> String {
         let length = file.length;
         let _ = writeln!(out, "  - {display_path} ({length})");
     }
+    out
+}
+
+/// `btd probe`：读取 `.torrent`，对单个 peer 做连接探测并输出结果。
+///
+/// 退出码：只要握手成功且之后没有协议错误即为 0（即使未收到 bitfield）；
+/// 连接、握手或协议错误返回错误（stderr `error: ...`，退出 1）。
+fn cmd_probe(args: &ProbeArgs) -> Result<()> {
+    let bytes = read_torrent_file(&args.torrent)?;
+    let metainfo = metainfo::from_bytes(&bytes)?;
+    let options = ProbeOptions {
+        addr: args.addr,
+        info_hash: metainfo.info_hash,
+        // probe 每次使用一次性随机 peer_id，不持久化。
+        peer_id: tracker::generate_peer_id(),
+        piece_count: metainfo.piece_count,
+        timeout: Duration::from_secs(args.timeout),
+        wait: Duration::from_secs(args.wait),
+    };
+    // core 的 probe 是异步的；CLI 用单线程 runtime 驱动。
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .context("创建异步运行时失败")?;
+    let result = runtime.block_on(conn::probe(&options))?;
+    print!("{}", render_probe_human(&result));
+    Ok(())
+}
+
+/// 把 `bool` 渲染为 `yes` / `no`。
+fn yes_no(value: bool) -> &'static str {
+    if value { "yes" } else { "no" }
+}
+
+/// 把升序去重的索引列表合并为闭区间（如 `[0, 1, 3, 4, 5]` → `[(0, 1), (3, 5)]`）。
+fn indices_to_ranges(indices: &[u32]) -> Vec<(u32, u32)> {
+    let mut ranges: Vec<(u32, u32)> = Vec::new();
+    for &index in indices {
+        match ranges.last_mut() {
+            Some((_, end)) if end.checked_add(1) == Some(index) => *end = index,
+            _ => ranges.push((index, index)),
+        }
+    }
+    ranges
+}
+
+/// `btd probe` 的人类可读输出（稳定格式，见 `docs/plan.md` §6 M3）。
+///
+/// 未收到 bitfield 时输出 `Pieces: unknown (no bitfield received)`；
+/// 没有 have 时输出 `Have: <none>`；have 以闭区间文本显示（如 `0-1`）。
+fn render_probe_human(result: &ProbeResult) -> String {
+    let mut out = String::new();
+    let connected = result.addr;
+    let peer_id = hex_lower(&result.handshake.peer_id);
+    let reserved = hex_lower(&result.handshake.reserved);
+    let ext = yes_no(result.handshake.supports_extended());
+    let dht = yes_no(result.handshake.supports_dht());
+    let fast = yes_no(result.handshake.supports_fast());
+
+    let _ = writeln!(out, "Connected: {connected}");
+    let _ = writeln!(out, "Peer ID: {peer_id}");
+    let _ = writeln!(out, "Reserved: {reserved}");
+    let _ = writeln!(out, "Extensions: ext={ext} dht={dht} fast={fast}");
+    match &result.bitfield {
+        Some(bitfield) => {
+            let have_count = bitfield.count();
+            let total = bitfield.piece_count();
+            let _ = writeln!(out, "Pieces: {have_count}/{total}");
+        }
+        None => {
+            let _ = writeln!(out, "Pieces: unknown (no bitfield received)");
+        }
+    }
+    let have_text = if result.have.is_empty() {
+        "<none>".to_string()
+    } else {
+        format_ranges(&indices_to_ranges(&result.have))
+    };
+    let _ = writeln!(out, "Have: {have_text}");
     out
 }
 

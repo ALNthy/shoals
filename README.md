@@ -4,7 +4,7 @@
 
 - `crates/btd-core`：协议与引擎库
 - `crates/btd`：命令行 `btd` 与本地守护进程
-- `crates/fixturegen`：测试夹具生成工具（M3 起）
+- `crates/fixturegen`：测试夹具生成工具（开发辅助，不随发布分发）
 - `web/`：Vite + Vue 3 + TypeScript 前端（M7 起）
 
 需求规范与里程碑计划见 [docs/plan.md](docs/plan.md)。
@@ -29,7 +29,15 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo run -p btd -- --help
 ```
 
-子命令：`info`（M1，已实现）、`peers`（M2，已实现）、`probe`（M3）、`download`（M4）、`serve`（M6）。尚未实现的子命令会提示「未实现」并以退出码 1 结束。
+子命令：`info`（M1，已实现）、`peers`（M2，已实现）、`probe`（M3，已实现）、`download`（M4）、`serve`（M6）。尚未实现的子命令会提示「未实现」并以退出码 1 结束。
+
+## 生成测试夹具（fixturegen）
+
+```bash
+cargo run -p fixturegen -- --out /tmp/btd-fx --name sample --size 40000 --piece-length 16384
+```
+
+生成确定性的 `<out>/<name>.bin` 与对应的单文件 `<out>/<name>.torrent`（`info.name` 为 `<name>.bin`；可加 `--announce <url>`）。
 
 ## 与 rqbit 互通测试
 

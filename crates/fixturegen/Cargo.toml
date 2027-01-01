@@ -1,0 +1,18 @@
+[package]
+name = "fixturegen"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "fixturegen"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+btd-core = { path = "../btd-core" }
+clap = { version = "4", features = ["derive"] }
+sha1 = "0.10"
+
+[dev-dependencies]
+tempfile = "3"

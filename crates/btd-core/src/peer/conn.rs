@@ -1,0 +1,470 @@
+//! peer 连接逻辑（M3 只实现 [`probe`] 单连接探测；完整连接状态机在 M4，见 `docs/plan.md` §6）。
+//!
+//! probe 流程：连接 → 发送自己的握手 → 读取并校验对端握手 → 收集消息直到收到 bitfield、
+//! `wait` 到期或空闲超时；期间记录 have，忽略 keepalive 等其它消息。
+
+use std::net::SocketAddr;
+use std::time::Duration;
+
+use tokio::io::AsyncWriteExt;
+use tokio::net::TcpStream;
+use tokio::time::{Instant, timeout};
+
+use crate::peer::bitfield::{Bitfield, BitfieldError};
+use crate::peer::handshake::{self, Handshake, HandshakeError};
+use crate::peer::message::{self, Message, MessageError};
+
+/// probe 参数。
+#[derive(Debug, Clone)]
+pub struct ProbeOptions {
+    /// 对端地址。
+    pub addr: SocketAddr,
+    /// 期望的 info hash（来自 metainfo）。
+    pub info_hash: [u8; 20],
+    /// 自己的 peer id（发握手用；也用于拒绝「对端 peer_id == 自己」的握手）。
+    pub peer_id: [u8; 20],
+    /// piece 数量（用于校验对端 bitfield 的长度与尾位）。
+    pub piece_count: u32,
+    /// 连接超时、握手超时与等待单条消息的空闲超时（CLI `--timeout`）。
+    pub timeout: Duration,
+    /// 握手成功后收集消息的总时长上限（CLI `--wait`）。
+    pub wait: Duration,
+}
+
+/// probe 结果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProbeResult {
+    /// 连接的对端地址。
+    pub addr: SocketAddr,
+    /// 对端握手（含 reserved 与 peer_id）。
+    pub handshake: Handshake,
+    /// 对端发来的 bitfield；未收到时为 `None`。
+    pub bitfield: Option<Bitfield>,
+    /// 收集到的 have 索引（升序去重；只包含收到 bitfield 之前或未收到 bitfield 时的）。
+    pub have: Vec<u32>,
+}
+
+/// probe 错误。
+#[derive(Debug, thiserror::Error)]
+pub enum ProbeError {
+    /// TCP 连接失败。
+    #[error("连接 {addr} 失败：{source}")]
+    Connect {
+        /// 目标地址。
+        addr: SocketAddr,
+        /// 底层 IO 错误。
+        #[source]
+        source: std::io::Error,
+    },
+    /// TCP 连接超时。
+    #[error("连接 {addr} 超时")]
+    ConnectTimeout {
+        /// 目标地址。
+        addr: SocketAddr,
+    },
+    /// 发送或等待对端握手超时。
+    #[error("握手超时")]
+    HandshakeTimeout,
+    /// 握手失败（协议错误、info_hash 不匹配、连接到自己、IO 等）。
+    #[error("握手失败：{0}")]
+    Handshake(#[from] HandshakeError),
+    /// 收到无效的 bitfield（长度不符或尾位非 0）。
+    #[error("bitfield 无效：{0}")]
+    Bitfield(#[from] BitfieldError),
+    /// 消息层协议错误（长度超限、结构长度不符、读 IO 错误等）。
+    #[error("协议错误：{0}")]
+    Protocol(#[from] MessageError),
+}
+
+/// 单连接探测：连接 → 发握手 → 读握手 → 收集消息。
+///
+/// 行为细节：
+/// - 连接与握手各自受 `timeout` 限制；握手阶段（写自己的握手 + 读对端握手）整体也在一个 `timeout` 内。
+/// - 握手成功后最多等待 `wait`；每次等待下一条消息的超时取 `min(剩余 wait, timeout)`（空闲超时）。
+/// - 记录 have（最后升序去重）；忽略 keepalive 等其它消息。
+/// - 收到 bitfield 时校验位图（长度与尾位），随后立即结束收集，不再读取后续消息。
+/// - 对端在消息边界处正常关闭（[`MessageError::Eof`]）视为收集结束。
+/// - `wait` 到期或空闲超时都正常返回已收集的结果（哪怕没收到 bitfield）。
+///
+/// # 错误
+/// - 连接失败/超时：[`ProbeError::Connect`]、[`ProbeError::ConnectTimeout`]；
+/// - 握手超时或失败：[`ProbeError::HandshakeTimeout`]、[`ProbeError::Handshake`]；
+/// - 消息层协议错误：[`ProbeError::Protocol`]；
+/// - bitfield 无效：[`ProbeError::Bitfield`]。
+///
+/// 只要握手成功且之后没有协议错误，就返回 `Ok`。
+pub async fn probe(options: &ProbeOptions) -> Result<ProbeResult, ProbeError> {
+    let stream = match timeout(options.timeout, TcpStream::connect(options.addr)).await {
+        Ok(Ok(stream)) => stream,
+        Ok(Err(source)) => {
+            return Err(ProbeError::Connect {
+                addr: options.addr,
+                source,
+            });
+        }
+        Err(_) => {
+            return Err(ProbeError::ConnectTimeout { addr: options.addr });
+        }
+    };
+    let (mut reader, mut writer) = stream.into_split();
+
+    // 发送自己的握手（reserved 全 0）并读取校验对端握手；整个过程受同一个握手超时约束。
+    let handshake = timeout(options.timeout, async {
+        let own = Handshake::new(options.info_hash, options.peer_id);
+        writer.write_all(&own.encode()).await?;
+        writer.flush().await?;
+        handshake::read_handshake(&mut reader, &options.info_hash, &options.peer_id).await
+    })
+    .await
+    .map_err(|_| ProbeError::HandshakeTimeout)??;
+
+    let deadline = Instant::now() + options.wait;
+    let mut bitfield = None;
+    let mut have: Vec<u32> = Vec::new();
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        // 既不超过 --wait 的剩余时间，也不超过单条消息的空闲超时。
+        let step_timeout = (deadline - now).min(options.timeout);
+        match timeout(step_timeout, message::read_message(&mut reader)).await {
+            // wait 到期或空闲超时：结束收集。
+            Err(_) => break,
+            Ok(Ok(Message::Have { index })) => have.push(index),
+            Ok(Ok(Message::Bitfield(bytes))) => {
+                bitfield = Some(Bitfield::from_bytes(&bytes, options.piece_count)?);
+                break;
+            }
+            // 忽略其它消息（keepalive、choke、unchoke 等）。
+            Ok(Ok(_)) => {}
+            // 对端在消息边界处正常关闭：结束收集。
+            Ok(Err(MessageError::Eof)) => break,
+            Ok(Err(err)) => return Err(ProbeError::Protocol(err)),
+        }
+    }
+    have.sort_unstable();
+    have.dedup();
+
+    Ok(ProbeResult {
+        addr: options.addr,
+        handshake,
+        bitfield,
+        have,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    use crate::MAX_MESSAGE_SIZE;
+    use crate::peer::handshake::HANDSHAKE_LEN;
+
+    const INFO_HASH: [u8; 20] = [0x11; 20];
+    const OWN_PEER_ID: [u8; 20] = [0x22; 20];
+    const REMOTE_PEER_ID: [u8; 20] = [0x33; 20];
+
+    /// dummy peer 记录到的客户端握手字节。
+    type RecordedHandshake = Arc<Mutex<Option<[u8; HANDSHAKE_LEN]>>>;
+
+    /// 基础测试参数：piece_count 2，timeout 2 s，wait 500 ms。
+    fn test_options(addr: SocketAddr) -> ProbeOptions {
+        ProbeOptions {
+            addr,
+            info_hash: INFO_HASH,
+            peer_id: OWN_PEER_ID,
+            piece_count: 2,
+            timeout: Duration::from_secs(2),
+            wait: Duration::from_millis(500),
+        }
+    }
+
+    /// 对端握手字节（info_hash 正确、peer_id 为远端）。
+    fn remote_handshake() -> [u8; HANDSHAKE_LEN] {
+        Handshake::new(INFO_HASH, REMOTE_PEER_ID).encode()
+    }
+
+    /// 拼一条原始消息帧：4 字节大端长度（含 id）+ id + 负载。
+    fn frame(id: u8, payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(5 + payload.len());
+        out.extend_from_slice(&((payload.len() + 1) as u32).to_be_bytes());
+        out.push(id);
+        out.extend_from_slice(payload);
+        out
+    }
+
+    /// 启动 dummy peer：接受一个连接、读取 68 字节客户端握手，然后把 `script` 返回的字节写回并关闭连接。
+    async fn spawn_dummy_peer<F>(script: F) -> (SocketAddr, RecordedHandshake)
+    where
+        F: FnOnce(&[u8; HANDSHAKE_LEN]) -> Vec<u8> + Send + 'static,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("绑定 dummy peer 失败");
+        let addr = listener.local_addr().expect("获取 dummy peer 地址失败");
+        let recorded: RecordedHandshake = Arc::new(Mutex::new(None));
+        let recorded_for_task = recorded.clone();
+        tokio::spawn(async move {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            let mut client_handshake = [0u8; HANDSHAKE_LEN];
+            if stream.read_exact(&mut client_handshake).await.is_err() {
+                return;
+            }
+            if let Ok(mut guard) = recorded_for_task.lock() {
+                *guard = Some(client_handshake);
+            }
+            let response = script(&client_handshake);
+            let _ = stream.write_all(&response).await;
+            let _ = stream.flush().await;
+        });
+        (addr, recorded)
+    }
+
+    #[tokio::test]
+    async fn probe_collects_have_and_stops_at_bitfield() {
+        let (addr, recorded) = spawn_dummy_peer(|_| {
+            let mut response = remote_handshake().to_vec();
+            response.extend_from_slice(&frame(4, &0u32.to_be_bytes())); // have 0
+            response.extend_from_slice(&frame(4, &1u32.to_be_bytes())); // have 1
+            response.extend_from_slice(&frame(5, &[0xC0])); // bitfield: piece 0、1
+            // bitfield 之后的消息不应再被读取。
+            response.extend_from_slice(&frame(4, &0u32.to_be_bytes()));
+            response
+        })
+        .await;
+
+        let result = probe(&test_options(addr)).await.expect("probe 应成功");
+        assert_eq!(result.addr, addr);
+        assert_eq!(result.handshake.peer_id, REMOTE_PEER_ID);
+        assert_eq!(result.handshake.reserved, [0u8; 8]);
+        let bitfield = result.bitfield.expect("应收到 bitfield");
+        assert_eq!(bitfield.piece_count(), 2);
+        assert_eq!(bitfield.count(), 2);
+        assert_eq!(bitfield.ranges(), vec![(0, 1)]);
+        assert_eq!(result.have, vec![0, 1]);
+
+        // dummy 收到的客户端握手应是 probe 提供的 own peer_id + reserved 全 0。
+        let recorded = recorded.lock().expect("锁").expect("应记录客户端握手");
+        assert_eq!(recorded, Handshake::new(INFO_HASH, OWN_PEER_ID).encode());
+    }
+
+    #[tokio::test]
+    async fn probe_without_bitfield_succeeds_after_peer_closes() {
+        let (addr, _recorded) = spawn_dummy_peer(|_| remote_handshake().to_vec()).await;
+        let result = probe(&test_options(addr))
+            .await
+            .expect("握手成功后应成功返回");
+        assert!(result.bitfield.is_none());
+        assert!(result.have.is_empty());
+    }
+
+    #[tokio::test]
+    async fn probe_records_have_and_ignores_other_messages() {
+        let (addr, _recorded) = spawn_dummy_peer(|_| {
+            let mut response = remote_handshake().to_vec();
+            response.extend_from_slice(&[0, 0, 0, 0]); // keepalive
+            response.extend_from_slice(&frame(1, &[])); // unchoke
+            response.extend_from_slice(&frame(4, &1u32.to_be_bytes())); // have 1
+            response.extend_from_slice(&frame(4, &0u32.to_be_bytes())); // have 0
+            response.extend_from_slice(&frame(4, &1u32.to_be_bytes())); // have 1（重复）
+            response
+        })
+        .await;
+
+        let result = probe(&test_options(addr)).await.expect("应成功返回");
+        assert!(result.bitfield.is_none());
+        assert_eq!(result.have, vec![0, 1], "have 应升序去重");
+    }
+
+    #[tokio::test]
+    async fn probe_rejects_garbage_after_handshake() {
+        let (addr, _recorded) = spawn_dummy_peer(|_| {
+            let mut response = remote_handshake().to_vec();
+            response.extend_from_slice(&[0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x01]);
+            response
+        })
+        .await;
+
+        let err = probe(&test_options(addr))
+            .await
+            .expect_err("乱码应报协议错误");
+        assert!(
+            matches!(err, ProbeError::Protocol(MessageError::TooLarge { .. })),
+            "实际：{err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn probe_rejects_oversized_message() {
+        let (addr, _recorded) = spawn_dummy_peer(|_| {
+            let mut response = remote_handshake().to_vec();
+            response.extend_from_slice(&((MAX_MESSAGE_SIZE as u32) + 1).to_be_bytes());
+            response
+        })
+        .await;
+
+        let err = probe(&test_options(addr))
+            .await
+            .expect_err("超长消息应报协议错误");
+        assert!(
+            matches!(err, ProbeError::Protocol(MessageError::TooLarge { .. })),
+            "实际：{err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn probe_rejects_handshake_with_wrong_info_hash() {
+        let (addr, _recorded) =
+            spawn_dummy_peer(|_| Handshake::new([0x99; 20], REMOTE_PEER_ID).encode().to_vec())
+                .await;
+
+        let err = probe(&test_options(addr))
+            .await
+            .expect_err("info_hash 不匹配应失败");
+        assert!(
+            matches!(err, ProbeError::Handshake(HandshakeError::InfoHashMismatch)),
+            "实际：{err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn probe_rejects_self_connection() {
+        let (addr, _recorded) =
+            spawn_dummy_peer(|_| Handshake::new(INFO_HASH, OWN_PEER_ID).encode().to_vec()).await;
+
+        let err = probe(&test_options(addr))
+            .await
+            .expect_err("对端 peer_id 等于自己应失败");
+        assert!(
+            matches!(err, ProbeError::Handshake(HandshakeError::SelfConnection)),
+            "实际：{err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn probe_rejects_invalid_bitfield() {
+        let (addr, _recorded) = spawn_dummy_peer(|_| {
+            let mut response = remote_handshake().to_vec();
+            // piece_count = 2，末字节只有高 2 位有效；0x01 落在填充位上。
+            response.extend_from_slice(&frame(5, &[0x01]));
+            response
+        })
+        .await;
+
+        let err = probe(&test_options(addr))
+            .await
+            .expect_err("非法 bitfield 应报错");
+        assert!(
+            matches!(err, ProbeError::Bitfield(BitfieldError::TailBits)),
+            "实际：{err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn probe_reports_connection_failure() {
+        // 绑定后立即释放端口，得到一个本地未监听端口。
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("绑定失败");
+        let addr = listener.local_addr().expect("获取地址失败");
+        drop(listener);
+
+        let err = probe(&test_options(addr))
+            .await
+            .expect_err("连接被拒应失败");
+        // Windows 对本地未监听端口的连接会重试到超时，其它平台通常立刻被拒：
+        // 两种情况都应报告为连接失败。
+        assert!(
+            matches!(
+                err,
+                ProbeError::Connect { .. } | ProbeError::ConnectTimeout { .. }
+            ),
+            "实际：{err:?}"
+        );
+    }
+
+    /// 启动一个只完成握手、之后保持连接但不发任何消息的 dummy peer。
+    async fn spawn_silent_peer() -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("绑定失败");
+        let addr = listener.local_addr().expect("获取地址失败");
+        tokio::spawn(async move {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            let mut buf = [0u8; HANDSHAKE_LEN];
+            if stream.read_exact(&mut buf).await.is_err() {
+                return;
+            }
+            if stream.write_all(&remote_handshake()).await.is_err() {
+                return;
+            }
+            let _ = stream.flush().await;
+            // 保持连接打开、不发送任何消息，直到测试结束（运行时关闭）。
+            tokio::time::sleep(Duration::from_secs(10)).await;
+        });
+        addr
+    }
+
+    #[tokio::test]
+    async fn probe_returns_when_wait_expires_without_messages() {
+        let addr = spawn_silent_peer().await;
+        let options = ProbeOptions {
+            wait: Duration::from_millis(150),
+            timeout: Duration::from_secs(2),
+            ..test_options(addr)
+        };
+        let start = Instant::now();
+        let result = probe(&options).await.expect("wait 到期应正常返回");
+        assert!(result.bitfield.is_none());
+        assert!(result.have.is_empty());
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "wait 到期后应尽快返回，实际耗时 {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn probe_idle_timeout_ends_collection_early() {
+        let addr = spawn_silent_peer().await;
+        let options = ProbeOptions {
+            wait: Duration::from_secs(5),
+            timeout: Duration::from_millis(300),
+            ..test_options(addr)
+        };
+        let start = Instant::now();
+        let result = probe(&options).await.expect("空闲超时应正常返回");
+        assert!(result.bitfield.is_none());
+        assert!(result.have.is_empty());
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "空闲超时后应提前返回，实际耗时 {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn probe_times_out_waiting_for_handshake() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("绑定失败");
+        let addr = listener.local_addr().expect("获取地址失败");
+        tokio::spawn(async move {
+            // 接受连接但从不回应握手；保持连接打开。
+            let Ok((_stream, _)) = listener.accept().await else {
+                return;
+            };
+            tokio::time::sleep(Duration::from_secs(10)).await;
+        });
+
+        let options = ProbeOptions {
+            timeout: Duration::from_millis(200),
+            ..test_options(addr)
+        };
+        let err = probe(&options).await.expect_err("等待握手超时应失败");
+        assert!(matches!(err, ProbeError::HandshakeTimeout), "实际：{err:?}");
+    }
+}
