@@ -1,5 +1,5 @@
-//! `btd` 命令行集成测试（M0 冒烟 + M1 `btd info` + M2 `btd peers` + M3 `btd probe`，
-//! 见 `docs/plan.md` §6）。
+//! `btd` 命令行集成测试（M0 冒烟 + M1 `btd info` + M2 `btd peers` + M3 `btd probe`
+//! + M4 `btd download`，见 `docs/plan.md` §6）。
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 
 use btd_core::bencode::Node;
 use btd_core::peer::handshake::Handshake;
+use sha1::{Digest, Sha1};
 
 /// single-exact.torrent 的 info_hash（由独立实现核对，见 fixtures/README.md）。
 const SINGLE_EXACT_HASH: &str = "e7d445c641467485a109bfaa0cfca4e49c2aeecc";
@@ -56,7 +57,7 @@ fn help_lists_all_subcommands() {
 /// 尚未实现的子命令应明确提示「未实现」，stderr 以 `error:` 开头，退出码 1。
 #[test]
 fn unimplemented_subcommand_exits_1_with_error_prefix() {
-    let (code, _, stderr) = run(&["download"]);
+    let (code, _, stderr) = run(&["serve"]);
     assert_eq!(code, Some(1), "未实现的子命令应退出 1");
     assert!(
         stderr.starts_with("error: "),
@@ -674,4 +675,264 @@ Have: <none>\n",
         "33".repeat(20)
     );
     assert_eq!(stdout, expected);
+}
+
+// ---------- M4：btd download ----------
+
+/// 生成确定性源数据（与 fixturegen 相同公式）。
+fn sample_data(len: usize) -> Vec<u8> {
+    (0..len)
+        .map(|index| ((index as u64 * 31 + 7) % 256) as u8)
+        .collect()
+}
+
+/// 构造带真实 piece 哈希的单文件 torrent（info.name = <name>，无 tracker）。
+fn build_real_torrent(name: &str, data: &[u8], piece_length: u32) -> Vec<u8> {
+    let pieces: Vec<u8> = data
+        .chunks(piece_length as usize)
+        .flat_map(|chunk| <[u8; 20]>::from(Sha1::digest(chunk)))
+        .collect();
+    let info = Node::dict(vec![
+        ("length", Node::integer(data.len() as i64)),
+        ("name", Node::bytes(name)),
+        ("piece length", Node::integer(i64::from(piece_length))),
+        ("pieces", Node::bytes(pieces)),
+    ]);
+    Node::dict(vec![("info", info)]).encode()
+}
+
+/// 在后台线程启动做种 mock：握手后响应 interested=unchoke、request=真实数据块，并发送全 1 bitfield。
+fn spawn_seeder(
+    info_hash: [u8; 20],
+    piece_count: u32,
+    data: Vec<u8>,
+    piece_length: u32,
+) -> std::net::SocketAddr {
+    use btd_core::peer::bitfield::Bitfield;
+    use btd_core::peer::message::{self, Message};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let std_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("绑定 seeder 失败");
+    std_listener
+        .set_nonblocking(true)
+        .expect("设置 seeder 非阻塞失败");
+    let addr = std_listener.local_addr().expect("获取 seeder 地址失败");
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("创建 seeder 运行时失败");
+        runtime.block_on(async move {
+            let listener =
+                tokio::net::TcpListener::from_std(std_listener).expect("转换 listener 失败");
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            let mut handshake = [0u8; 68];
+            if stream.read_exact(&mut handshake).await.is_err() {
+                return;
+            }
+            let own = Handshake::new(info_hash, [0x55; 20]).encode();
+            if stream.write_all(&own).await.is_err() {
+                return;
+            }
+            // 全部 piece 拥有的 bitfield。
+            let byte_len = Bitfield::byte_len(piece_count);
+            let mut bits = vec![0xFFu8; byte_len];
+            if piece_count % 8 != 0 {
+                bits[byte_len - 1] = 0xFFu8 << (8 - piece_count % 8);
+            }
+            if message::write_message(&mut stream, &Message::Bitfield(bits))
+                .await
+                .is_err()
+            {
+                return;
+            }
+            loop {
+                let Ok(msg) = message::read_message(&mut stream).await else {
+                    break;
+                };
+                match msg {
+                    Message::Interested => {
+                        if message::write_message(&mut stream, &Message::Unchoke)
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Message::Request {
+                        index,
+                        begin,
+                        length,
+                    } => {
+                        let start = index as usize * piece_length as usize + begin as usize;
+                        let end = (start + length as usize).min(data.len());
+                        let block = data
+                            .get(start..end)
+                            .map(|slice| slice.to_vec())
+                            .unwrap_or_default();
+                        let piece_message = Message::Piece {
+                            index,
+                            begin,
+                            block,
+                        };
+                        if message::write_message(&mut stream, &piece_message)
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        });
+    });
+    addr
+}
+
+/// 在后台线程启动一个「接受连接后立刻关闭」的对端：用于制造握手阶段失败。
+fn spawn_closing_peer() -> std::net::SocketAddr {
+    let std_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("绑定失败");
+    std_listener.set_nonblocking(true).expect("设置非阻塞失败");
+    let addr = std_listener.local_addr().expect("获取地址失败");
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("创建运行时失败");
+        runtime.block_on(async move {
+            let listener =
+                tokio::net::TcpListener::from_std(std_listener).expect("转换 listener 失败");
+            let _ = listener.accept().await;
+        });
+    });
+    addr
+}
+
+#[test]
+fn download_from_mock_peer_writes_identical_file() {
+    let data = sample_data(40000);
+    let torrent_bytes = build_real_torrent("sample.bin", &data, 16384);
+    let meta = btd_core::metainfo::from_bytes(&torrent_bytes).expect("生成的 torrent 应合法");
+    let addr = spawn_seeder(
+        meta.info_hash,
+        meta.piece_count,
+        data.clone(),
+        meta.piece_length,
+    );
+    let dir = tempfile::tempdir().expect("创建临时目录失败");
+    let torrent_path = write_torrent(&dir, "sample.torrent", &torrent_bytes);
+    // 不存在的嵌套输出目录应自动创建。
+    let out_dir = dir.path().join("out").join("nested");
+    let out_text = out_dir.to_str().expect("路径应为 UTF-8");
+    let peer_text = addr.to_string();
+    let (code, stdout, stderr) = run(&[
+        "download",
+        &torrent_path,
+        "--out",
+        out_text,
+        "--peer",
+        &peer_text,
+    ]);
+    assert_eq!(code, Some(0), "下载应成功退出，stderr：\n{stderr}");
+    assert_eq!(
+        std::fs::read(out_dir.join("sample.bin")).expect("应生成 sample.bin"),
+        data
+    );
+    let expected =
+        format!("Downloaded sample.bin (40000 bytes, 3 pieces) from {addr} to {out_text}\n");
+    assert_eq!(stdout, expected);
+    assert!(stderr.is_empty(), "成功时 stderr 应为空：\n{stderr}");
+}
+
+#[test]
+fn download_falls_back_to_next_peer_candidate() {
+    let data = sample_data(1000);
+    let torrent_bytes = build_real_torrent("small.bin", &data, 16384);
+    let meta = btd_core::metainfo::from_bytes(&torrent_bytes).expect("生成的 torrent 应合法");
+    let bad = spawn_closing_peer();
+    let good = spawn_seeder(
+        meta.info_hash,
+        meta.piece_count,
+        data.clone(),
+        meta.piece_length,
+    );
+    let dir = tempfile::tempdir().expect("创建临时目录失败");
+    let torrent_path = write_torrent(&dir, "small.torrent", &torrent_bytes);
+    let out_dir = dir.path().join("out");
+    let out_text = out_dir.to_str().expect("路径应为 UTF-8");
+    let bad_text = bad.to_string();
+    let good_text = good.to_string();
+    let (code, stdout, stderr) = run(&[
+        "download",
+        &torrent_path,
+        "--out",
+        out_text,
+        "--peer",
+        &bad_text,
+        "--peer",
+        &good_text,
+    ]);
+    assert_eq!(
+        code,
+        Some(0),
+        "第一个候选失败后应回退到第二个，stderr：\n{stderr}"
+    );
+    assert_eq!(
+        std::fs::read(out_dir.join("small.bin")).expect("应生成 small.bin"),
+        data
+    );
+    assert!(
+        stdout.starts_with("Downloaded small.bin (1000 bytes, 1 pieces)"),
+        "stdout：\n{stdout}"
+    );
+}
+
+#[test]
+fn download_handshake_failure_exits_1() {
+    let data = sample_data(1000);
+    let torrent_bytes = build_real_torrent("small.bin", &data, 16384);
+    let dir = tempfile::tempdir().expect("创建临时目录失败");
+    let torrent_path = write_torrent(&dir, "small.torrent", &torrent_bytes);
+    let out_dir = dir.path().join("out");
+    let out_text = out_dir.to_str().expect("路径应为 UTF-8");
+    let bad_text = spawn_closing_peer().to_string();
+    let (code, _, stderr) = run(&[
+        "download",
+        &torrent_path,
+        "--out",
+        out_text,
+        "--peer",
+        &bad_text,
+    ]);
+    assert_eq!(code, Some(1), "对端握手失败应退出 1");
+    assert!(
+        stderr.starts_with("error: "),
+        "stderr 应以 `error:` 开头：\n{stderr}"
+    );
+}
+
+#[test]
+fn download_usage_errors_exit_2() {
+    // 缺少 --peer。
+    let (code, _, _) = run(&["download", "some.torrent", "--out", "out"]);
+    assert_eq!(code, Some(2));
+    // 缺少 --out。
+    let (code, _, _) = run(&["download", "some.torrent", "--peer", "127.0.0.1:1"]);
+    assert_eq!(code, Some(2));
+    // 缺少 torrent 路径。
+    let (code, _, _) = run(&["download", "--out", "out", "--peer", "127.0.0.1:1"]);
+    assert_eq!(code, Some(2));
+    // 非法 peer 地址。
+    let (code, _, _) = run(&[
+        "download",
+        "some.torrent",
+        "--out",
+        "out",
+        "--peer",
+        "not-an-addr",
+    ]);
+    assert_eq!(code, Some(2));
 }

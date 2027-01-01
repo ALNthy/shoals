@@ -1,4 +1,389 @@
-//! 存储层：全局偏移与文件的映射、整 piece 写盘、重校验与跨平台定位 I/O（M4/M5 实现）。
+//! 存储层：把全局数据流按偏移写入 `out_dir` 下的各个文件（M4/M5）。
 //!
-//! 计划要点：阻塞定位读写经 `spawn_blocking` 执行；Unix 用 `read_at`/`write_at`，
-//! Windows 用 `seek_read`/`seek_write`（`docs/plan.md` §3.7）。
+//! - 关键不变量（`docs/plan.md` §3.4）：只有 SHA-1 校验通过的 piece 才会调用 [`Storage::write_piece`]；
+//!   写盘 → 标记拥有 → 广播 have 的顺序由调用方保证。
+//! - 定位写是阻塞 I/O：Unix 用 `FileExt::write_at`，Windows 用 `FileExt::seek_write`
+//!   （`docs/plan.md` §3.7），调用方用 `tokio::task::spawn_blocking` 包裹。
+//! - 句柄策略：不长期持有文件句柄（Windows 下打开的文件不能删除，`docs/plan.md` §3.7）；
+//!   每次写 piece 时按需打开涉及的文件、写完立即关闭。
+//! - 一个 piece 可以跨多个文件：按全局偏移与各文件的 `[offset, offset + length)` 求交后拆分写入。
+
+use std::fs::{self, File, OpenOptions};
+use std::io;
+use std::path::{Path, PathBuf};
+
+#[cfg(unix)]
+use std::os::unix::fs::FileExt as _;
+#[cfg(windows)]
+use std::os::windows::fs::FileExt as _;
+
+use crate::metainfo::Metainfo;
+
+/// 存储层错误。
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum StorageError {
+    /// 创建输出目录或子目录失败。
+    #[error("创建目录 {path} 失败：{detail}")]
+    CreateDir {
+        /// 出错的目录路径。
+        path: String,
+        /// 底层 IO 错误描述。
+        detail: String,
+    },
+    /// 准备输出文件失败（打开、创建或设置长度）。
+    #[error("准备文件 {path} 失败：{detail}")]
+    PrepareFile {
+        /// 出错的文件路径。
+        path: String,
+        /// 底层 IO 错误描述。
+        detail: String,
+    },
+    /// 定位写入文件失败。
+    #[error("写入文件 {path} 失败：{detail}")]
+    WriteFile {
+        /// 出错的文件路径。
+        path: String,
+        /// 底层 IO 错误描述。
+        detail: String,
+    },
+    /// piece 索引越界。
+    #[error("piece 索引 {index} 越界（共 {piece_count} 个 piece）")]
+    PieceOutOfRange {
+        /// 传入的索引。
+        index: u32,
+        /// torrent 的 piece 总数。
+        piece_count: u32,
+    },
+    /// piece 数据长度与该 piece 的期望长度不符。
+    #[error("piece {index} 数据长度不符：期望 {expected} 字节，实际 {actual} 字节")]
+    PieceLength {
+        /// piece 索引。
+        index: u32,
+        /// 期望的字节数。
+        expected: usize,
+        /// 实际传入的字节数。
+        actual: usize,
+    },
+}
+
+/// 单个输出文件的位置信息。
+#[derive(Debug, Clone)]
+struct StoredFile {
+    /// 完整输出路径。
+    path: PathBuf,
+    /// 在整个数据流中的起始偏移。
+    offset: u64,
+    /// 文件字节数。
+    length: u64,
+}
+
+/// 输出文件集合：把整块 piece 数据按全局偏移写入对应文件。
+#[derive(Debug)]
+pub struct Storage {
+    /// 每个 piece 的字节长度。
+    piece_length: u32,
+    /// 数据流总字节数。
+    total_length: u64,
+    /// piece 总数。
+    piece_count: u32,
+    /// 各输出文件（按 metainfo 中的顺序）。
+    files: Vec<StoredFile>,
+}
+
+impl Storage {
+    /// 准备输出：创建 `out_dir` 及所有子目录与文件，并把每个文件的长度设为声明值。
+    ///
+    /// 已存在的文件不会被清空内容，只调整长度到声明值（`set_len`）——
+    /// 这样 M5 的续传逻辑可以在已有数据上重校验，而 M4 的覆盖写也照常工作。
+    ///
+    /// # 错误
+    /// - 目录创建失败：[`StorageError::CreateDir`]；
+    /// - 文件打开或设置长度失败：[`StorageError::PrepareFile`]。
+    pub fn prepare(out_dir: &Path, metainfo: &Metainfo) -> Result<Self, StorageError> {
+        fs::create_dir_all(out_dir).map_err(|err| StorageError::CreateDir {
+            path: out_dir.display().to_string(),
+            detail: err.to_string(),
+        })?;
+
+        let mut files = Vec::with_capacity(metainfo.files.len());
+        for entry in &metainfo.files {
+            // 路径组件已由 metainfo 校验（非空、无分隔符、无 .. 等），这里只做拼接。
+            let mut path = out_dir.to_path_buf();
+            for component in &entry.path {
+                path.push(component);
+            }
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent).map_err(|err| StorageError::CreateDir {
+                    path: parent.display().to_string(),
+                    detail: err.to_string(),
+                })?;
+            }
+            let file = OpenOptions::new()
+                .write(true)
+                .create(true)
+                // 不清空已有内容：长度由后面的 set_len 统一调整（为 M5 续传保留已有数据）。
+                .truncate(false)
+                .open(&path)
+                .map_err(|err| StorageError::PrepareFile {
+                    path: path.display().to_string(),
+                    detail: err.to_string(),
+                })?;
+            file.set_len(entry.length)
+                .map_err(|err| StorageError::PrepareFile {
+                    path: path.display().to_string(),
+                    detail: err.to_string(),
+                })?;
+            files.push(StoredFile {
+                path,
+                offset: entry.offset,
+                length: entry.length,
+            });
+        }
+
+        Ok(Self {
+            piece_length: metainfo.piece_length,
+            total_length: metainfo.total_length,
+            piece_count: metainfo.piece_count,
+            files,
+        })
+    }
+
+    /// 写入第 `index` 个 piece 的完整数据（阻塞定位写；调用方用 `spawn_blocking` 包裹）。
+    ///
+    /// 全局区间 `[index * piece_length, min((index + 1) * piece_length, total_length))`
+    /// 与每个文件的 `[offset, offset + length)` 求交，按文件顺序拆分写入；支持跨文件 piece。
+    /// 每个涉及的文件按需打开、写完立即关闭（不长期持有句柄）。
+    ///
+    /// # 错误
+    /// - `index >= piece_count`：[`StorageError::PieceOutOfRange`]；
+    /// - `data.len()` 不等于该 piece 的期望长度：[`StorageError::PieceLength`]；
+    /// - 打开或写入失败：[`StorageError::WriteFile`]。
+    pub fn write_piece(&self, index: u32, data: &[u8]) -> Result<(), StorageError> {
+        if index >= self.piece_count {
+            return Err(StorageError::PieceOutOfRange {
+                index,
+                piece_count: self.piece_count,
+            });
+        }
+        let start = u64::from(index) * u64::from(self.piece_length);
+        let end = (start + u64::from(self.piece_length)).min(self.total_length);
+        let expected_len = (end - start) as usize;
+        if data.len() != expected_len {
+            return Err(StorageError::PieceLength {
+                index,
+                expected: expected_len,
+                actual: data.len(),
+            });
+        }
+
+        for file in &self.files {
+            let file_end = file.offset + file.length;
+            let overlap_start = start.max(file.offset);
+            let overlap_end = end.min(file_end);
+            if overlap_start >= overlap_end {
+                continue;
+            }
+            let file_offset = overlap_start - file.offset;
+            let data_start = (overlap_start - start) as usize;
+            let data_end = (overlap_end - start) as usize;
+
+            let handle = OpenOptions::new()
+                .write(true)
+                .open(&file.path)
+                .map_err(|err| StorageError::WriteFile {
+                    path: file.path.display().to_string(),
+                    detail: err.to_string(),
+                })?;
+            write_all_at(&handle, file_offset, &data[data_start..data_end]).map_err(|err| {
+                StorageError::WriteFile {
+                    path: file.path.display().to_string(),
+                    detail: err.to_string(),
+                }
+            })?;
+            // 句柄在此处 drop（关闭），不留到下一次写入。
+        }
+        Ok(())
+    }
+}
+
+/// 在 `offset` 处写入整个 `buf`（阻塞定位写；循环处理部分写入）。
+///
+/// Unix 使用 `write_at`，Windows 使用 `seek_write`（`docs/plan.md` §3.7）。
+fn write_all_at(file: &File, mut offset: u64, mut buf: &[u8]) -> io::Result<()> {
+    while !buf.is_empty() {
+        #[cfg(unix)]
+        let written = file.write_at(buf, offset)?;
+        #[cfg(windows)]
+        let written = file.seek_write(buf, offset)?;
+        if written == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "定位写返回 0 字节",
+            ));
+        }
+        offset += written as u64;
+        buf = &buf[written..];
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SINGLE_ONE_PIECE: &[u8] = include_bytes!("../../../fixtures/single-one-piece.torrent");
+    const SINGLE_EXACT: &[u8] = include_bytes!("../../../fixtures/single-exact.torrent");
+    const MULTI_MIXED: &[u8] = include_bytes!("../../../fixtures/multi-mixed.torrent");
+
+    /// 解析夹具得到 Metainfo。
+    fn fixture_metainfo(bytes: &[u8]) -> Metainfo {
+        crate::metainfo::from_bytes(bytes).expect("夹具应可解析")
+    }
+
+    /// 生成确定性字节序列。
+    fn pattern(len: usize, seed: u8) -> Vec<u8> {
+        (0..len)
+            .map(|index| (index as u8).wrapping_mul(31).wrapping_add(seed))
+            .collect()
+    }
+
+    #[test]
+    fn prepare_creates_nested_out_dir_and_single_file() {
+        let dir = tempfile::tempdir().expect("创建临时目录失败");
+        let out = dir.path().join("nested").join("out");
+        let metainfo = fixture_metainfo(SINGLE_ONE_PIECE);
+        let storage = Storage::prepare(&out, &metainfo).expect("准备存储应成功");
+        let path = out.join("hello.bin");
+        assert!(path.is_file(), "应创建 hello.bin");
+        assert_eq!(
+            fs::metadata(&path).expect("metadata").len(),
+            1000,
+            "文件长度应被设置为声明长度"
+        );
+        // 占位：storage 在本次调用中没有被写入，只验证可用。
+        let _ = storage;
+    }
+
+    #[test]
+    fn writes_single_piece_file() {
+        let dir = tempfile::tempdir().expect("创建临时目录失败");
+        let metainfo = fixture_metainfo(SINGLE_ONE_PIECE);
+        let storage = Storage::prepare(dir.path(), &metainfo).expect("准备存储应成功");
+        let piece = pattern(1000, 0x5A);
+        storage.write_piece(0, &piece).expect("写入 piece 应成功");
+        let written = fs::read(dir.path().join("hello.bin")).expect("读回文件失败");
+        assert_eq!(written, piece);
+    }
+
+    #[test]
+    fn writes_pieces_at_global_offsets_in_any_order() {
+        let dir = tempfile::tempdir().expect("创建临时目录失败");
+        let metainfo = fixture_metainfo(SINGLE_EXACT);
+        let storage = Storage::prepare(dir.path(), &metainfo).expect("准备存储应成功");
+        let piece0 = pattern(16384, 0x11);
+        let piece1 = pattern(16384, 0x22);
+        // 先写第二块再写第一块：定位写应落在正确偏移。
+        storage
+            .write_piece(1, &piece1)
+            .expect("写入 piece 1 应成功");
+        storage
+            .write_piece(0, &piece0)
+            .expect("写入 piece 0 应成功");
+        let written = fs::read(dir.path().join("exact.bin")).expect("读回文件失败");
+        let mut expected = piece0;
+        expected.extend_from_slice(&piece1);
+        assert_eq!(written, expected);
+    }
+
+    #[test]
+    fn writes_multi_file_piece_across_files() {
+        let dir = tempfile::tempdir().expect("创建临时目录失败");
+        let metainfo = fixture_metainfo(MULTI_MIXED);
+        let storage = Storage::prepare(dir.path(), &metainfo).expect("准备存储应成功");
+
+        // 多文件夹具：a.txt 20000 B、sub/b.bin 5000 B、empty.txt 0 B；piece 16384。
+        let piece0 = pattern(16384, 0x01);
+        let piece1 = pattern(3616 + 5000, 0x02);
+        storage
+            .write_piece(0, &piece0)
+            .expect("写入 piece 0 应成功");
+        storage
+            .write_piece(1, &piece1)
+            .expect("写入 piece 1 应成功");
+
+        let a_txt = fs::read(dir.path().join("a.txt")).expect("读回 a.txt 失败");
+        let mut expected_a = piece0;
+        expected_a.extend_from_slice(&piece1[..3616]);
+        assert_eq!(a_txt, expected_a);
+
+        let b_bin = fs::read(dir.path().join("sub").join("b.bin")).expect("读回 sub/b.bin 失败");
+        assert_eq!(b_bin, &piece1[3616..]);
+
+        let empty = fs::read(dir.path().join("empty.txt")).expect("读回 empty.txt 失败");
+        assert!(empty.is_empty(), "空文件应存在且长度为 0");
+    }
+
+    #[test]
+    fn rejects_out_of_range_piece_index() {
+        let dir = tempfile::tempdir().expect("创建临时目录失败");
+        let metainfo = fixture_metainfo(SINGLE_ONE_PIECE);
+        let storage = Storage::prepare(dir.path(), &metainfo).expect("准备存储应成功");
+        match storage.write_piece(1, &[]) {
+            Err(StorageError::PieceOutOfRange { index, piece_count }) => {
+                assert_eq!(index, 1);
+                assert_eq!(piece_count, 1);
+            }
+            other => panic!("期望 PieceOutOfRange，实际：{other:?}"),
+        }
+    }
+
+    #[test]
+    fn rejects_wrong_piece_data_length() {
+        let dir = tempfile::tempdir().expect("创建临时目录失败");
+        let metainfo = fixture_metainfo(SINGLE_ONE_PIECE);
+        let storage = Storage::prepare(dir.path(), &metainfo).expect("准备存储应成功");
+        match storage.write_piece(0, &[0u8; 999]) {
+            Err(StorageError::PieceLength {
+                index,
+                expected,
+                actual,
+            }) => {
+                assert_eq!(index, 0);
+                assert_eq!(expected, 1000);
+                assert_eq!(actual, 999);
+            }
+            other => panic!("期望 PieceLength，实际：{other:?}"),
+        }
+        // 最后一块不足 piece_length 的合法长度也不接受错误长度（多了 1 字节）。
+        assert!(matches!(
+            storage.write_piece(0, &[0u8; 1001]),
+            Err(StorageError::PieceLength { .. })
+        ));
+    }
+
+    #[test]
+    fn prepare_resizes_existing_file_to_declared_length() {
+        let dir = tempfile::tempdir().expect("创建临时目录失败");
+        let path = dir.path().join("hello.bin");
+        fs::write(&path, vec![0xEE; 5000]).expect("写入预置文件失败");
+        let metainfo = fixture_metainfo(SINGLE_ONE_PIECE);
+        Storage::prepare(dir.path(), &metainfo).expect("准备存储应成功");
+        assert_eq!(
+            fs::metadata(&path).expect("metadata").len(),
+            1000,
+            "已有文件应被调整到声明长度"
+        );
+    }
+
+    #[test]
+    fn write_piece_fails_when_file_missing() {
+        let dir = tempfile::tempdir().expect("创建临时目录失败");
+        let metainfo = fixture_metainfo(SINGLE_EXACT);
+        let storage = Storage::prepare(dir.path(), &metainfo).expect("准备存储应成功");
+        fs::remove_file(dir.path().join("exact.bin")).expect("删除文件失败");
+        assert!(matches!(
+            storage.write_piece(0, &pattern(16384, 0)),
+            Err(StorageError::WriteFile { .. })
+        ));
+    }
+}

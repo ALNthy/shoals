@@ -44,6 +44,14 @@ impl Bitfield {
         u64::from(piece_count).div_ceil(8) as usize
     }
 
+    /// 构造全 0 的空位图：`piece_count` 个 piece 都未拥有。
+    pub fn empty(piece_count: u32) -> Self {
+        Self {
+            bytes: vec![0u8; Self::byte_len(piece_count)],
+            piece_count,
+        }
+    }
+
     /// 从字节解析并校验位图。
     ///
     /// # 错误

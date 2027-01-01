@@ -29,7 +29,13 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo run -p btd -- --help
 ```
 
-子命令：`info`（M1，已实现）、`peers`（M2，已实现）、`probe`（M3，已实现）、`download`（M4）、`serve`（M6）。尚未实现的子命令会提示「未实现」并以退出码 1 结束。
+子命令：`info`（M1，已实现）、`peers`（M2，已实现）、`probe`（M3，已实现）、`download`（M4，已实现：单 peer）、`serve`（M6）。尚未实现的子命令会提示「未实现」并以退出码 1 结束。
+
+下载（M4：单 peer，单文件）：
+
+```bash
+cargo run -p btd -- download <torrent> --out <dir> --peer 127.0.0.1:6881
+```
 
 ## 生成测试夹具（fixturegen）
 

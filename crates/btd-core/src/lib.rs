@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 
 pub mod bencode;
+pub mod engine;
 pub mod error;
 pub mod metainfo;
 pub mod peer;
@@ -26,6 +27,21 @@ pub const MAX_PIECE_LENGTH: u64 = 256 * 1024 * 1024;
 
 /// TCP 连接超时（10 s，见 `docs/plan.md` §3.3）。
 pub const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// 握手超时（10 s，见 `docs/plan.md` §3.3）。
+pub const HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// 消息空闲超时：超过该时长未收到任何消息即认为连接失效（180 s，见 `docs/plan.md` §3.3）。
+pub const MESSAGE_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
+
+/// keepalive 发送间隔（100 s，见 `docs/plan.md` §3.3）。
+pub const KEEPALIVE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(100);
+
+/// 单个块请求的超时（30 s，见 `docs/plan.md` §3.3）。
+pub const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// 块大小（16 KiB，见 `docs/plan.md` §3.3）。
+pub const BLOCK_SIZE: u32 = 16384;
 
 /// 单条 peer 消息的帧长度上限（1 MiB，见 `docs/plan.md` §3.3）。
 pub const MAX_MESSAGE_SIZE: usize = 1024 * 1024;

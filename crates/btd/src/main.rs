@@ -1,8 +1,8 @@
 //! `btd`：BitTorrent 下载器的命令行入口。
 //!
 //! 已实现：`info`（M1，解析 `.torrent` 并展示元数据）、`peers`（M2，通过 HTTP(S) tracker 查询 peer）、
-//! `probe`（M3，对单个 peer 做握手 + 消息探测）。
-//! 其余子命令（`download`、`serve`）已注册但尚未实现，
+//! `probe`（M3，对单个 peer 做握手 + 消息探测）、`download`（M4，单 peer 下载）。
+//! 其余子命令（`serve`）已注册但尚未实现，
 //! 调用时会明确提示「未实现」并以退出码 1 结束；各子命令计划见 `docs/plan.md` §6。
 
 #![forbid(unsafe_code)]
@@ -13,12 +13,15 @@ use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
+use btd_core::engine::{self, DownloadParams};
 use btd_core::metainfo::{self, Metainfo};
 use btd_core::peer::bitfield::format_ranges;
 use btd_core::peer::conn::{self, ProbeOptions, ProbeResult};
+use btd_core::storage::Storage;
 use btd_core::tracker::{self, AnnounceParams, AnnounceResponse};
 use clap::{ArgAction, Args, Parser, Subcommand};
 use serde::Serialize;
@@ -51,8 +54,8 @@ enum Command {
     Peers(PeersArgs),
     /// 探测单个 peer 连接（M3 已实现）
     Probe(ProbeArgs),
-    /// 下载 .torrent（M4 实现）
-    Download,
+    /// 下载 .torrent（M4 已实现：单 peer）
+    Download(DownloadArgs),
     /// 启动本地守护进程与 HTTP API（M6 实现）
     Serve,
 }
@@ -92,6 +95,19 @@ struct ProbeArgs {
     wait: u64,
 }
 
+/// `btd download` 的参数。
+#[derive(Debug, Args)]
+struct DownloadArgs {
+    /// .torrent 文件路径
+    path: PathBuf,
+    /// 输出目录（不存在时自动创建）
+    #[arg(long)]
+    out: PathBuf,
+    /// 对端地址（可重复指定；依次尝试直到某个对端下载成功）
+    #[arg(long = "peer", value_name = "ADDR", required = true)]
+    peers: Vec<SocketAddr>,
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     init_logging(cli.verbose);
@@ -113,7 +129,7 @@ fn run(cli: Cli) -> Result<()> {
         Command::Info { path, json } => cmd_info(&path, json),
         Command::Peers(args) => cmd_peers(&args),
         Command::Probe(args) => cmd_probe(&args),
-        Command::Download => bail!("未实现：btd download，将在 M4 实现"),
+        Command::Download(args) => cmd_download(&args),
         Command::Serve => bail!("未实现：btd serve，将在 M6 实现"),
     }
 }
@@ -264,6 +280,52 @@ fn render_probe_human(result: &ProbeResult) -> String {
     };
     let _ = writeln!(out, "Have: {have_text}");
     out
+}
+
+/// `btd download`：下载 `.torrent` 到输出目录（M4：单 peer）。
+///
+/// 对 `--peer` 候选按顺序逐个尝试，直到某个对端完成整个下载；全部失败时返回最后一个错误。
+/// 成功时在 stdout 输出一行结果并以退出码 0 结束。
+fn cmd_download(args: &DownloadArgs) -> Result<()> {
+    let bytes = read_torrent_file(&args.path)?;
+    let metainfo = metainfo::from_bytes(&bytes)?;
+    // core 的下载引擎是异步的；CLI 用单线程 runtime 驱动。
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .context("创建异步运行时失败")?;
+    let summary: engine::DownloadSummary = runtime.block_on(async {
+        let storage = Arc::new(Storage::prepare(&args.out, &metainfo)?);
+        let peer_id = tracker::generate_peer_id();
+        let mut last_error: Option<engine::DownloadError> = None;
+        for &peer_addr in &args.peers {
+            let params = DownloadParams::new(peer_addr, peer_id);
+            match engine::download_from_peer(&metainfo, Arc::clone(&storage), &params).await {
+                Ok(summary) => return Ok(summary),
+                Err(err) => last_error = Some(err),
+            }
+        }
+        match last_error {
+            Some(err) => Err(err.into()),
+            None => bail!("未指定 peer"),
+        }
+    })?;
+    print!("{}", render_download(&metainfo, &args.out, &summary));
+    Ok(())
+}
+
+/// `btd download` 完成后的输出（稳定格式；M4 的 plan 未规定具体文本，保持简单一行）。
+fn render_download(
+    metainfo: &Metainfo,
+    out_dir: &Path,
+    summary: &engine::DownloadSummary,
+) -> String {
+    let name = &metainfo.name;
+    let total_bytes = summary.total_bytes;
+    let pieces = summary.pieces;
+    let peer_addr = summary.peer_addr;
+    let out = out_dir.display();
+    format!("Downloaded {name} ({total_bytes} bytes, {pieces} pieces) from {peer_addr} to {out}\n")
 }
 
 /// 单个 tracker 的查询结果（输出与退出码都基于它）。

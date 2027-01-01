@@ -16,4 +16,5 @@ url = "2"
 [dev-dependencies]
 axum = "0.8"
 proptest = "1"
-tokio = { version = "1", features = ["macros", "rt"] }
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "rt", "io-util"] }
