@@ -1858,16 +1858,18 @@ mod tests {
             .expect("多文件下载应成功");
         assert_eq!(stats.pieces, 2);
         assert_eq!(stats.total_bytes, 25000);
+        // 多文件输出在 <out>/<name>/ 下（name = "multi"）。
+        let root = dir.path().join("multi");
         assert_eq!(
-            std::fs::read(dir.path().join("a.txt")).expect("读回 a.txt 失败"),
+            std::fs::read(root.join("a.txt")).expect("读回 a.txt 失败"),
             &data[..20000]
         );
         assert_eq!(
-            std::fs::read(dir.path().join("sub").join("b.bin")).expect("读回 sub/b.bin 失败"),
+            std::fs::read(root.join("sub").join("b.bin")).expect("读回 sub/b.bin 失败"),
             &data[20000..25000]
         );
         assert_eq!(
-            std::fs::metadata(dir.path().join("empty.txt"))
+            std::fs::metadata(root.join("empty.txt"))
                 .expect("empty.txt 应存在")
                 .len(),
             0

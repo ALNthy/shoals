@@ -210,6 +210,8 @@ struct SessionInfo {
 struct TorrentHandle {
     id: u64,
     name: String,
+    /// 是否单文件 torrent（决定输出文件位于 `out_dir` 下还是 `out_dir/<name>/` 下）。
+    is_single_file: bool,
     info_hash: String,
     total_bytes: u64,
     files: Vec<FileEntry>,
@@ -227,6 +229,7 @@ impl TorrentHandle {
         Self {
             id,
             name: metainfo.name.clone(),
+            is_single_file: metainfo.is_single_file,
             info_hash,
             total_bytes: metainfo.total_length,
             files: metainfo.files.clone(),
@@ -668,9 +671,17 @@ fn fail_and_notify(
 }
 
 /// 删除某个 torrent 列出的输出文件（不存在则忽略；失败仅记录日志）。
+///
+/// 路径规则与 `Storage::prepare` 一致：单文件位于 `out_dir/<name>`，多文件位于
+/// `out_dir/<name>/<path 组件...>`。
 async fn delete_torrent_files(handle: &TorrentHandle) {
+    let root = if handle.is_single_file {
+        handle.out_dir.clone()
+    } else {
+        handle.out_dir.join(&handle.name)
+    };
     for file in &handle.files {
-        let mut path = handle.out_dir.clone();
+        let mut path = root.clone();
         for component in &file.path {
             path.push(component);
         }
@@ -1098,6 +1109,36 @@ mod tests {
         Node::dict(vec![("info", info)]).encode()
     }
 
+    /// 构造带真实 piece 哈希的多文件 torrent（目录名 `name`：`a.txt` + `sub/b.bin`）。
+    fn build_multifile_torrent(name: &str, a: &[u8], b: &[u8], piece_length: u32) -> Vec<u8> {
+        let mut data = a.to_vec();
+        data.extend_from_slice(b);
+        let pieces: Vec<u8> = data
+            .chunks(piece_length as usize)
+            .flat_map(|chunk| <[u8; 20]>::from(Sha1::digest(chunk)))
+            .collect();
+        let files = Node::list(vec![
+            Node::dict(vec![
+                ("length", Node::integer(a.len() as i64)),
+                ("path", Node::list(vec![Node::bytes("a.txt")])),
+            ]),
+            Node::dict(vec![
+                ("length", Node::integer(b.len() as i64)),
+                (
+                    "path",
+                    Node::list(vec![Node::bytes("sub"), Node::bytes("b.bin")]),
+                ),
+            ]),
+        ]);
+        let info = Node::dict(vec![
+            ("files", files),
+            ("name", Node::bytes(name)),
+            ("piece length", Node::integer(i64::from(piece_length))),
+            ("pieces", Node::bytes(pieces)),
+        ]);
+        Node::dict(vec![("info", info)]).encode()
+    }
+
     /// 通过 multipart 上传 `.torrent`（字段名 file）。
     async fn upload(
         client: &reqwest::Client,
@@ -1290,6 +1331,47 @@ mod tests {
             .await
             .expect("JSON");
         assert_eq!(list, serde_json::json!([]));
+        server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn delete_multi_file_torrent_removes_files_under_name_dir() {
+        let server = start_test_server().await;
+        let client = reqwest::Client::new();
+        let a = sample_data(1000, 1);
+        let b = sample_data(700, 2);
+        let torrent = build_multifile_torrent("bundle", &a, &b, 16384);
+        // 预置完整数据：多文件按标准布局放在 <out>/bundle/ 下（与 Storage::prepare 一致）。
+        let root = server.out_dir.path().join("bundle");
+        std::fs::create_dir_all(root.join("sub")).expect("创建目录失败");
+        std::fs::write(root.join("a.txt"), &a).expect("写入预置文件失败");
+        std::fs::write(root.join("sub").join("b.bin"), &b).expect("写入预置文件失败");
+
+        let created: serde_json::Value = upload(&client, &server.base, &torrent)
+            .await
+            .json()
+            .await
+            .expect("JSON");
+        let id = created["id"].as_u64().expect("应有 id");
+        wait_for_state(&client, &server.base, id, "done").await;
+
+        let response = client
+            .delete(format!(
+                "{}/api/v1/torrents/{id}?delete_files=true",
+                server.base
+            ))
+            .send()
+            .await
+            .expect("请求失败");
+        assert_eq!(response.status(), 204);
+        assert!(
+            !root.join("a.txt").exists(),
+            "delete_files=true 应删除 <name>/a.txt"
+        );
+        assert!(
+            !root.join("sub").join("b.bin").exists(),
+            "delete_files=true 应删除 <name>/sub/b.bin"
+        );
         server.stop().await;
     }
 

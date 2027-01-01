@@ -7,6 +7,9 @@
 //! - 句柄策略：不长期持有文件句柄（Windows 下打开的文件不能删除，`docs/plan.md` §3.7）；
 //!   每次写 piece 时按需打开涉及的文件、写完立即关闭。
 //! - 一个 piece 可以跨多个文件：按全局偏移与各文件的 `[offset, offset + length)` 求交后拆分写入。
+//! - 输出布局：单文件 torrent 写到 `<out_dir>/<name>`；多文件 torrent 按标准约定
+//!   （也是 `docs/plan.md` §6 M1「多文件的 `name`（目录名）」与 rqbit 的做法）写到
+//!   `<out_dir>/<name>/<path 组件...>`，便于与其它客户端互相使用下载/做种目录。
 
 use std::fs::{self, File, OpenOptions};
 use std::io;
@@ -101,6 +104,8 @@ pub struct Storage {
 impl Storage {
     /// 准备输出：创建 `out_dir` 及所有子目录与文件，并把每个文件的长度设为声明值。
     ///
+    /// 输出布局：单文件写到 `<out_dir>/<name>`；多文件写到 `<out_dir>/<name>/<path 组件...>`
+    /// （`name` 是目录名，与标准客户端/rqbit 一致，便于互通时互相使用对方的数据目录）。
     /// 已存在的文件不会被清空内容，只调整长度到声明值（`set_len`）——
     /// 这样 M5 的续传逻辑可以在已有数据上重校验，而 M4 的覆盖写也照常工作。
     ///
@@ -113,10 +118,18 @@ impl Storage {
             detail: err.to_string(),
         })?;
 
+        // 多文件 torrent 的文件放在以 info.name 命名的目录下；单文件的 entry.path 本身就是
+        // [name]，因此直接用 out_dir 即可（见 storage 模块文档的输出布局说明）。
+        let root = if metainfo.is_single_file {
+            out_dir.to_path_buf()
+        } else {
+            out_dir.join(&metainfo.name)
+        };
+
         let mut files = Vec::with_capacity(metainfo.files.len());
         for entry in &metainfo.files {
             // 路径组件已由 metainfo 校验（非空、无分隔符、无 .. 等），这里只做拼接。
-            let mut path = out_dir.to_path_buf();
+            let mut path = root.clone();
             for component in &entry.path {
                 path.push(component);
             }
@@ -387,16 +400,22 @@ mod tests {
             .write_piece(1, &piece1)
             .expect("写入 piece 1 应成功");
 
-        let a_txt = fs::read(dir.path().join("a.txt")).expect("读回 a.txt 失败");
+        // 多文件输出在 <out>/<info.name>/ 目录下（与标准客户端一致）。
+        let root = dir.path().join("multi-mixed");
+        let a_txt = fs::read(root.join("a.txt")).expect("读回 a.txt 失败");
         let mut expected_a = piece0;
         expected_a.extend_from_slice(&piece1[..3616]);
         assert_eq!(a_txt, expected_a);
 
-        let b_bin = fs::read(dir.path().join("sub").join("b.bin")).expect("读回 sub/b.bin 失败");
+        let b_bin = fs::read(root.join("sub").join("b.bin")).expect("读回 sub/b.bin 失败");
         assert_eq!(b_bin, &piece1[3616..]);
 
-        let empty = fs::read(dir.path().join("empty.txt")).expect("读回 empty.txt 失败");
+        let empty = fs::read(root.join("empty.txt")).expect("读回 empty.txt 失败");
         assert!(empty.is_empty(), "空文件应存在且长度为 0");
+        assert!(
+            !dir.path().join("a.txt").exists(),
+            "多文件不应直接写到输出目录根下"
+        );
     }
 
     #[test]
