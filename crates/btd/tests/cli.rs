@@ -1003,6 +1003,16 @@ fn serve_without_out_exits_2() {
 }
 
 #[test]
+fn download_help_lists_sequential() {
+    let (code, stdout, _) = run(&["download", "--help"]);
+    assert_eq!(code, Some(0), "download --help 应退出 0");
+    assert!(
+        stdout.contains("--sequential"),
+        "download --help 应列出 --sequential：\n{stdout}"
+    );
+}
+
+#[test]
 fn serve_help_lists_no_seed() {
     let (code, stdout, _) = run(&["serve", "--help"]);
     assert_eq!(code, Some(0), "serve --help 应退出 0");

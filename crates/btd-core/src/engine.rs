@@ -30,7 +30,7 @@ use sha1::{Digest, Sha1};
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
-use crate::metainfo::Metainfo;
+use crate::metainfo::{FilePriority, Metainfo};
 use crate::peer::bitfield::Bitfield;
 use crate::peer::manager::{
     INITIAL_BACKOFF, MAX_BACKOFF, MAX_BAD_SCORE, MAX_CONCURRENT_PEERS, MAX_CONNECT_FAILURES,
@@ -111,6 +111,11 @@ pub struct EngineConfig {
     pub pex_enabled: bool,
     /// PEX 发送周期。
     pub pex_interval: Duration,
+    /// 每个文件的优先级（M13）：空表示全部 `Normal`；非空时长度必须等于文件数，
+    /// 否则 [`TorrentEngine::new`] 返回 [`EngineError::InvalidSelection`]。
+    pub file_priorities: Vec<FilePriority>,
+    /// 顺序下载（M13）：按 piece index 升序挑选，忽略优先级与 rarest-first。
+    pub sequential: bool,
 }
 
 impl Default for EngineConfig {
@@ -144,6 +149,8 @@ impl Default for EngineConfig {
             dht: None,
             pex_enabled: true,
             pex_interval: Duration::from_secs(60),
+            file_priorities: Vec::new(),
+            sequential: false,
         }
     }
 }
@@ -154,15 +161,22 @@ pub struct Progress {
     pieces_total: AtomicU32,
     pieces_done: AtomicU32,
     downloaded_bytes: AtomicU64,
+    /// 需要下载（needed）piece 覆盖的总字节数（M13）：进度分母；全部 Normal 时等于 torrent 总长度。
+    target_bytes: AtomicU64,
     received_bytes: AtomicU64,
     uploaded_bytes: AtomicU64,
     peers_connected: AtomicUsize,
 }
 
 impl Progress {
-    /// piece 总数。
+    /// piece 总数（M13 起为需要下载的 piece 数）。
     pub fn pieces_total(&self) -> u32 {
         self.pieces_total.load(Ordering::Relaxed)
+    }
+
+    /// 需要下载的 piece 覆盖的总字节数（M13；进度分母；全部 Normal 时等于 torrent 总长度）。
+    pub fn target_bytes(&self) -> u64 {
+        self.target_bytes.load(Ordering::Relaxed)
     }
 
     /// 已通过校验并落盘的 piece 数（含续传时重校验已拥有的）。
@@ -256,6 +270,14 @@ pub enum EngineError {
     /// 内部任务异常（通道关闭、存储任务 panic 等）。
     #[error("内部错误：{0}")]
     Internal(String),
+    /// 文件优先级数量与 torrent 文件数不符（M13）。
+    #[error("文件优先级数量 {actual} 与文件数 {expected} 不符")]
+    InvalidSelection {
+        /// torrent 的文件数。
+        expected: usize,
+        /// 传入的优先级数量。
+        actual: usize,
+    },
 }
 
 /// engine 内部：peer 任务 → PieceManager actor 的命令。
@@ -434,6 +456,10 @@ pub struct TorrentEngine {
     initial_owned: Bitfield,
     /// 启动重校验即已拥有的 piece 数。
     resumed_pieces: u32,
+    /// 需要下载的 piece 位图（M13；由文件优先级推导）。
+    needed: Bitfield,
+    /// 每个 piece 的优先级（M13；用于 PieceManager 候选排序）。
+    piece_priorities: Vec<FilePriority>,
     /// 外部注入的入站连接流及其通告端口（M12，`btd serve` 共享监听）；
     /// `None` 时按 [`EngineConfig::listen_port`] 自行监听。
     inbound_streams: Mutex<Option<(InboundStreams, u16)>>,
@@ -534,8 +560,11 @@ impl TorrentEngine {
     /// 创建引擎：准备输出文件并**重校验已有数据**重建已拥有位图（续传）。
     ///
     /// 重校验在阻塞线程池（`spawn_blocking`）中进行，不阻塞异步运行时。
+    /// M13：文件优先级决定需要下载（needed）的 piece；重校验只覆盖 needed piece，
+    /// `Skip` 文件不预先创建（`Storage::prepare_with_priorities`）。
     ///
     /// # 错误
+    /// - 文件优先级数量与文件数不符：[`EngineError::InvalidSelection`]；
     /// - 准备输出目录/文件失败：[`EngineError::Storage`]；
     /// - 读取或校验已有数据失败：[`EngineError::Storage`]；
     /// - 阻塞任务异常终止：[`EngineError::Internal`]。
@@ -544,22 +573,45 @@ impl TorrentEngine {
         out_dir: &Path,
         config: EngineConfig,
     ) -> Result<Self, EngineError> {
-        let storage = Arc::new(Storage::prepare(out_dir, &metainfo)?);
+        let priorities = if config.file_priorities.is_empty() {
+            vec![FilePriority::Normal; metainfo.files.len()]
+        } else if config.file_priorities.len() != metainfo.files.len() {
+            return Err(EngineError::InvalidSelection {
+                expected: metainfo.files.len(),
+                actual: config.file_priorities.len(),
+            });
+        } else {
+            config.file_priorities.clone()
+        };
+        let piece_priorities = metainfo.piece_priorities(&priorities);
+        let needed = metainfo.needed_pieces(&priorities);
+        let storage = Arc::new(Storage::prepare_with_priorities(
+            out_dir,
+            &metainfo,
+            &priorities,
+        )?);
         let metainfo = Arc::new(metainfo);
         let storage_for_verify = Arc::clone(&storage);
         let metainfo_for_verify = Arc::clone(&metainfo);
+        let needed_for_verify = needed.clone();
         let initial_owned = tokio::task::spawn_blocking(move || {
-            verify_existing(&metainfo_for_verify, &storage_for_verify)
+            verify_existing(
+                &metainfo_for_verify,
+                &storage_for_verify,
+                &needed_for_verify,
+            )
         })
         .await
         .map_err(|err| EngineError::Internal(format!("重校验任务异常终止：{err}")))??;
 
         let resumed_pieces = initial_owned.count();
         let initial_owned_bytes = owned_bytes(&metainfo, &initial_owned);
+        let target_bytes = needed_bytes(&metainfo, &needed);
         let progress = Arc::new(Progress {
-            pieces_total: AtomicU32::new(metainfo.piece_count),
+            pieces_total: AtomicU32::new(needed.count()),
             pieces_done: AtomicU32::new(resumed_pieces),
             downloaded_bytes: AtomicU64::new(initial_owned_bytes),
+            target_bytes: AtomicU64::new(target_bytes),
             received_bytes: AtomicU64::new(0),
             uploaded_bytes: AtomicU64::new(0),
             peers_connected: AtomicUsize::new(0),
@@ -571,6 +623,8 @@ impl TorrentEngine {
             progress,
             initial_owned,
             resumed_pieces,
+            needed,
+            piece_priorities,
             inbound_streams: Mutex::new(None),
         })
     }
@@ -594,8 +648,9 @@ impl TorrentEngine {
 
     /// 运行下载直到完成、出错或被 `cancel` 取消。
     ///
-    /// - 启动时如果全部 piece 已拥有：未开启 `seed_after_complete` 时直接返回成功；
-    ///   开启时跳过下载直接进入做种。
+    /// - 启动时如果全部 needed piece 已拥有：未开启 `seed_after_complete` 时直接返回成功；
+    ///   开启时跳过下载直接进入做种。M13：只下载需要的 piece（文件优先级为 `Skip` 的纯跳过
+    ///   piece 不请求、不校验、不写盘；`sequential` 时按 piece index 升序挑选）。
     /// - `listen_port` 为 `Some` 时绑定 `0.0.0.0:port` 接受入站连接：下载期间即可向入站 peer
     ///   提供已拥有的 piece；`seed_after_complete` 时下载完成后保持做种（继续监听、继续响应
     ///   request、tracker 继续周期 announce）直到被取消，取消时返回 `Ok(stats)`。
@@ -611,11 +666,12 @@ impl TorrentEngine {
     /// - 非做种状态下被取消（或出错）时向所有 peer 发送断开指令并尽力 announce `stopped`，
     ///   已落盘的 piece 保留，下一次 `new` 会重校验并跳过它们（续传）。
     pub async fn run(&self, cancel: CancellationToken) -> Result<DownloadStats, EngineError> {
-        let all_owned = self.initial_owned.count() == self.metainfo.piece_count;
+        let needed_pieces = self.needed.count();
+        let all_owned = self.initial_owned.count() == needed_pieces;
         if all_owned && !self.config.seed_after_complete {
             return Ok(DownloadStats {
                 total_bytes: self.metainfo.total_length,
-                pieces: self.metainfo.piece_count,
+                pieces: needed_pieces,
                 resumed_pieces: self.resumed_pieces,
                 downloaded_pieces: 0,
                 peers_used: 0,
@@ -629,7 +685,7 @@ impl TorrentEngine {
         } else {
             tracing::info!(
                 info_hash = %info_hash_hex,
-                pieces = self.metainfo.piece_count,
+                pieces = self.needed.count(),
                 resumed = self.resumed_pieces,
                 "开始下载"
             );
@@ -736,6 +792,11 @@ impl TorrentEngine {
             &self.metainfo,
             self.initial_owned.clone(),
             self.config.lease_timeout,
+        )
+        .with_plan(
+            self.needed.clone(),
+            self.piece_priorities.clone(),
+            self.config.sequential,
         );
         let actor_handle = tokio::spawn(piece_actor(
             piece_manager,
@@ -873,7 +934,7 @@ impl TorrentEngine {
                     actor_handle.abort();
                     if seeding {
                         // 做种被取消：正常结束。
-                        let pieces = self.metainfo.piece_count;
+                        let pieces = self.needed.count();
                         let resumed = self.resumed_pieces;
                         return Ok(DownloadStats {
                             total_bytes: self.metainfo.total_length,
@@ -997,7 +1058,7 @@ impl TorrentEngine {
                             stop_all_connections(&peers, &inbound_peers, &mut accept_task);
                             stop_dht(&dht_cancel);
                             stop_tracker(&mut tracker_cmd_tx, &mut tracker_handle, true).await;
-                            let pieces = self.metainfo.piece_count;
+                            let pieces = self.needed.count();
                             let resumed = self.resumed_pieces;
                             return Ok(DownloadStats {
                                 total_bytes: self.metainfo.total_length,
@@ -1106,10 +1167,20 @@ impl TorrentEngine {
     }
 }
 
-/// 启动重校验：逐 piece 读取已有数据并比对 SHA-1，重建已拥有位图。
-fn verify_existing(metainfo: &Metainfo, storage: &Storage) -> Result<Bitfield, EngineError> {
+/// 启动重校验：逐 needed piece 读取已有数据并比对 SHA-1，重建已拥有位图。
+///
+/// M13：只校验 `needed` 位图中的 piece；纯 `Skip` piece 不读盘、不校验、不标记拥有
+/// （跨文件边界 piece 属于 needed，其 `Skip` 文件部分缺失时由存储层以 0 填充，校验失败）。
+fn verify_existing(
+    metainfo: &Metainfo,
+    storage: &Storage,
+    needed: &Bitfield,
+) -> Result<Bitfield, EngineError> {
     let mut owned = Bitfield::empty(metainfo.piece_count);
     for index in 0..metainfo.piece_count {
+        if !needed.has(index) {
+            continue;
+        }
         let data = storage.read_piece(index)?;
         let digest: [u8; 20] = Sha1::digest(&data).into();
         if metainfo.piece_hashes.get(index as usize) == Some(&digest) {
@@ -1117,6 +1188,21 @@ fn verify_existing(metainfo: &Metainfo, storage: &Storage) -> Result<Bitfield, E
         }
     }
     Ok(owned)
+}
+
+/// needed piece 覆盖的总字节数（M13 进度分母）。
+fn needed_bytes(metainfo: &Metainfo, needed: &Bitfield) -> u64 {
+    let mut total = 0u64;
+    for index in 0..metainfo.piece_count {
+        if needed.has(index) {
+            total += u64::from(crate::piece::piece_len_at(
+                metainfo.total_length,
+                metainfo.piece_length,
+                index,
+            ));
+        }
+    }
+    total
 }
 
 /// 已拥有 piece 的字节总数（用于初始化进度计数）。
@@ -2990,5 +3076,275 @@ mod tests {
             .expect("做种退出超时")
             .expect("任务不应 panic");
         assert!(result_a.is_ok(), "做种取消应返回 Ok：{result_a:?}");
+    }
+
+    // ---------- M13 文件选择、优先级与顺序下载 ----------
+
+    /// 三个等长（各 16384，恰 1 个 piece）文件的多文件元数据：`f0.bin/f1.bin/f2.bin`。
+    fn make_three_file_metainfo(data: &[u8]) -> Metainfo {
+        assert_eq!(data.len(), 3 * 16384);
+        let piece_hashes: Vec<[u8; 20]> = data
+            .chunks(16384)
+            .map(|chunk| Sha1::digest(chunk).into())
+            .collect();
+        Metainfo {
+            info_hash: [0x7Cu8; 20],
+            name: "three".to_string(),
+            piece_length: 16384,
+            piece_count: 3,
+            piece_hashes,
+            total_length: data.len() as u64,
+            is_single_file: false,
+            files: vec![
+                FileEntry {
+                    path: vec!["f0.bin".to_string()],
+                    length: 16384,
+                    offset: 0,
+                },
+                FileEntry {
+                    path: vec!["f1.bin".to_string()],
+                    length: 16384,
+                    offset: 16384,
+                },
+                FileEntry {
+                    path: vec!["f2.bin".to_string()],
+                    length: 16384,
+                    offset: 32768,
+                },
+            ],
+            trackers: Vec::new(),
+            private: false,
+        }
+    }
+
+    /// 跨文件边界几何：`a.bin`(20000) + `b.bin`(20000)，piece 16384：
+    /// piece0 仅 a；piece1 跨 a(3616)+b(12768)；piece2 仅 b(7232)。
+    fn make_boundary_metainfo(data: &[u8]) -> Metainfo {
+        assert_eq!(data.len(), 40000);
+        let piece_hashes: Vec<[u8; 20]> = data
+            .chunks(16384)
+            .map(|chunk| Sha1::digest(chunk).into())
+            .collect();
+        Metainfo {
+            info_hash: [0x7Du8; 20],
+            name: "boundary".to_string(),
+            piece_length: 16384,
+            piece_count: 3,
+            piece_hashes,
+            total_length: data.len() as u64,
+            is_single_file: false,
+            files: vec![
+                FileEntry {
+                    path: vec!["a.bin".to_string()],
+                    length: 20000,
+                    offset: 0,
+                },
+                FileEntry {
+                    path: vec!["b.bin".to_string()],
+                    length: 20000,
+                    offset: 20000,
+                },
+            ],
+            trackers: Vec::new(),
+            private: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn file_selection_only_requests_and_writes_needed_pieces() {
+        let data = sample_data(40000);
+        let meta = make_boundary_metainfo(&data);
+        let (addr, mock_stats) = spawn_mock_seeder(
+            meta.clone(),
+            Arc::new(data.clone()),
+            MockBehavior::default(),
+        )
+        .await;
+        let dir = tempfile::tempdir().expect("创建临时目录失败");
+        let mut config = test_config(vec![addr]);
+        config.file_priorities = vec![FilePriority::Normal, FilePriority::Skip];
+        let engine = TorrentEngine::new(meta.clone(), dir.path(), config)
+            .await
+            .expect("创建引擎失败");
+        let progress = engine.progress();
+        assert_eq!(
+            progress.pieces_total(),
+            2,
+            "needed piece = piece0 + 边界 piece1"
+        );
+        assert_eq!(progress.target_bytes(), 32768);
+        let stats = tokio::time::timeout(
+            Duration::from_secs(15),
+            engine.run(CancellationToken::new()),
+        )
+        .await
+        .expect("测试超时")
+        .expect("下载应成功");
+        assert_eq!(stats.pieces, 2);
+        assert_eq!(stats.downloaded_pieces, 2);
+        assert_eq!(progress.pieces_done(), 2);
+        assert_eq!(progress.downloaded_bytes(), 32768);
+
+        // 只请求 needed piece（0 与 1），纯 Skip 的 piece2 从不请求。
+        let requested: Vec<u32> = mock_stats
+            .lock()
+            .expect("锁")
+            .requests
+            .iter()
+            .map(|(index, _, _)| *index)
+            .collect();
+        assert!(
+            requested.iter().all(|index| *index != 2),
+            "纯 Skip piece2 不应被请求：{requested:?}"
+        );
+        assert!(
+            requested.contains(&0) && requested.contains(&1),
+            "{requested:?}"
+        );
+
+        // a.bin（选中）完整；b.bin（Skip，仅被边界 piece 覆盖）只含边界字节。
+        let root = dir.path().join("boundary");
+        assert_eq!(
+            std::fs::read(root.join("a.bin")).expect("读回 a.bin 失败"),
+            &data[..20000]
+        );
+        assert_eq!(
+            std::fs::read(root.join("b.bin")).expect("读回边界 b.bin 失败"),
+            &data[20000..32768]
+        );
+
+        // 重启重校验：只校验 needed piece；边界 piece 可读回并通过 → 全部已拥有。
+        let mut verify_config = test_config(Vec::new());
+        verify_config.file_priorities = vec![FilePriority::Normal, FilePriority::Skip];
+        let resumed = run_engine(meta, dir.path(), verify_config)
+            .await
+            .expect("重校验应成功且无需下载");
+        assert_eq!(resumed.resumed_pieces, 2);
+        assert_eq!(resumed.downloaded_pieces, 0);
+    }
+
+    #[tokio::test]
+    async fn selection_skips_pure_skipped_file_creation_without_boundary() {
+        let data = sample_data(3 * 16384);
+        let meta = make_three_file_metainfo(&data);
+        let (addr, mock_stats) = spawn_mock_seeder(
+            meta.clone(),
+            Arc::new(data.clone()),
+            MockBehavior::default(),
+        )
+        .await;
+        let dir = tempfile::tempdir().expect("创建临时目录失败");
+        let mut config = test_config(vec![addr]);
+        config.file_priorities = vec![
+            FilePriority::Normal,
+            FilePriority::Skip,
+            FilePriority::Normal,
+        ];
+        let stats = run_engine(meta, dir.path(), config)
+            .await
+            .expect("下载应成功");
+        assert_eq!(stats.pieces, 2);
+        let requested: Vec<u32> = mock_stats
+            .lock()
+            .expect("锁")
+            .requests
+            .iter()
+            .map(|(index, _, _)| *index)
+            .collect();
+        assert!(requested.iter().all(|index| *index != 1), "{requested:?}");
+        let root = dir.path().join("three");
+        assert_eq!(
+            std::fs::read(root.join("f0.bin")).expect("读回 f0.bin 失败"),
+            &data[..16384]
+        );
+        assert_eq!(
+            std::fs::read(root.join("f2.bin")).expect("读回 f2.bin 失败"),
+            &data[32768..]
+        );
+        assert!(
+            !root.join("f1.bin").exists(),
+            "纯 Skip 文件（不与选中文件共享 piece）不应被创建"
+        );
+    }
+
+    #[tokio::test]
+    async fn priority_and_sequential_control_request_order() {
+        let data = sample_data(3 * 16384);
+        let meta = make_three_file_metainfo(&data);
+
+        // 优先级：f2 为 High → 先请求 piece2，再请求 Normal 的 piece0、piece1。
+        let (addr, mock_stats) = spawn_mock_seeder(
+            meta.clone(),
+            Arc::new(data.clone()),
+            MockBehavior::default(),
+        )
+        .await;
+        let dir = tempfile::tempdir().expect("创建临时目录失败");
+        let mut config = test_config(vec![addr]);
+        config.file_priorities = vec![
+            FilePriority::Normal,
+            FilePriority::Normal,
+            FilePriority::High,
+        ];
+        run_engine(meta.clone(), dir.path(), config)
+            .await
+            .expect("下载应成功");
+        let order: Vec<u32> = mock_stats
+            .lock()
+            .expect("锁")
+            .requests
+            .iter()
+            .map(|(index, _, _)| *index)
+            .collect();
+        assert_eq!(
+            order.first().copied(),
+            Some(2),
+            "High 档 piece 应最优先：{order:?}"
+        );
+        assert_eq!(order.len(), 3);
+        assert!(order.contains(&0) && order.contains(&1) && order.contains(&2));
+
+        // 顺序下载：同样的优先级下按 index 升序请求 0、1、2。
+        let (addr, mock_stats) = spawn_mock_seeder(
+            meta.clone(),
+            Arc::new(data.clone()),
+            MockBehavior::default(),
+        )
+        .await;
+        let dir = tempfile::tempdir().expect("创建临时目录失败");
+        let mut config = test_config(vec![addr]);
+        config.file_priorities = vec![
+            FilePriority::Normal,
+            FilePriority::Normal,
+            FilePriority::High,
+        ];
+        config.sequential = true;
+        run_engine(meta, dir.path(), config)
+            .await
+            .expect("顺序下载应成功");
+        let order: Vec<u32> = mock_stats
+            .lock()
+            .expect("锁")
+            .requests
+            .iter()
+            .map(|(index, _, _)| *index)
+            .collect();
+        assert_eq!(order, vec![0, 1, 2], "顺序下载应按 piece index 升序请求");
+    }
+
+    #[tokio::test]
+    async fn invalid_file_priority_count_is_rejected() {
+        let data = sample_data(40000);
+        let meta = make_boundary_metainfo(&data);
+        let dir = tempfile::tempdir().expect("创建临时目录失败");
+        let mut config = test_config(Vec::new());
+        config.file_priorities = vec![FilePriority::Normal];
+        match TorrentEngine::new(meta, dir.path(), config).await {
+            Err(EngineError::InvalidSelection { expected, actual }) => {
+                assert_eq!((expected, actual), (2, 1));
+            }
+            Ok(_) => panic!("数量不符的优先级应被拒绝"),
+            Err(other) => panic!("期望 InvalidSelection，实际：{other}"),
+        }
     }
 }

@@ -13,6 +13,7 @@ use std::collections::HashSet;
 use sha1::{Digest, Sha1};
 
 use crate::bencode::{self, Node};
+use crate::peer::bitfield::Bitfield;
 use crate::{MAX_PIECE_LENGTH, MAX_TORRENT_SIZE};
 
 /// 单个文件条目。`offset` 为它在整个 torrent 数据流中的全局起始偏移。
@@ -24,6 +25,21 @@ pub struct FileEntry {
     pub length: u64,
     /// 文件在整个数据流中的起始偏移（按文件顺序累计）。
     pub offset: u64,
+}
+
+/// 文件优先级（M13，见 `docs/plan.md` §6 M13）。
+///
+/// 数值顺序即优先级（`Skip < Normal < High`）：一个 piece 覆盖多个文件时，
+/// 其优先级取覆盖它的文件中最高者；只有优先级非 `Skip` 的 piece 才需要下载。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub enum FilePriority {
+    /// 跳过：不请求、不校验、不写盘（跨文件边界 piece 的边界字节除外）。
+    Skip,
+    /// 正常优先级。
+    #[default]
+    Normal,
+    /// 高优先级：优先于 `Normal` piece 被挑选。
+    High,
 }
 
 /// 一个 piece 在某一个文件中的分段。
@@ -95,6 +111,36 @@ impl Metainfo {
             }
         }
         segments
+    }
+
+    /// 第 `index` 个 piece 在给定文件优先级下的优先级（覆盖它的文件中最高者）。
+    ///
+    /// 越界 piece、空文件或 `priorities` 缺少对应条目时按 `Skip` 处理；调用方负责校验
+    /// `priorities` 长度与 [`Metainfo::files`] 一致。
+    pub fn piece_priority(&self, priorities: &[FilePriority], index: u32) -> FilePriority {
+        self.segments_for_piece(index)
+            .iter()
+            .filter_map(|segment| priorities.get(segment.file_index).copied())
+            .max()
+            .unwrap_or(FilePriority::Skip)
+    }
+
+    /// 每个 piece 在给定文件优先级下的优先级（长度 = `piece_count`）。
+    pub fn piece_priorities(&self, priorities: &[FilePriority]) -> Vec<FilePriority> {
+        (0..self.piece_count)
+            .map(|index| self.piece_priority(priorities, index))
+            .collect()
+    }
+
+    /// 计算需要下载的 piece 位图：piece 优先级非 `Skip` 即需要（覆盖至少一个非 `Skip` 文件）。
+    pub fn needed_pieces(&self, priorities: &[FilePriority]) -> Bitfield {
+        let mut needed = Bitfield::empty(self.piece_count);
+        for index in 0..self.piece_count {
+            if self.piece_priority(priorities, index) != FilePriority::Skip {
+                needed.set(index);
+            }
+        }
+        needed
     }
 }
 
@@ -1563,5 +1609,43 @@ mod tests {
         mutate_and_parse(SINGLE_ONE_PIECE_BYTES, 0x1111, 500);
         mutate_and_parse(SINGLE_EXACT_BYTES, 0x2222, 500);
         mutate_and_parse(MULTI_MIXED_BYTES, 0x3333, 500);
+    }
+
+    #[test]
+    fn piece_priority_and_needed_ignore_skipped_files() {
+        // 夹具：a.txt(20000) + sub/b.bin(5000) + empty.txt(0)，piece 16384：
+        // piece0 仅覆盖 a；piece1 覆盖 a 尾段 + b（跨文件边界 piece）。
+        let m = from_bytes(MULTI_MIXED_BYTES).expect("夹具应可解析");
+        assert_eq!(m.piece_count, 2);
+
+        let all_normal = vec![FilePriority::Normal; m.files.len()];
+        assert_eq!(
+            m.piece_priorities(&all_normal),
+            vec![FilePriority::Normal, FilePriority::Normal]
+        );
+        assert_eq!(m.needed_pieces(&all_normal).count(), 2);
+
+        // 只选 a：piece0 与跨 a+b 的边界 piece1 都需要。
+        let only_a = vec![FilePriority::Normal, FilePriority::Skip, FilePriority::Skip];
+        assert_eq!(m.piece_priority(&only_a, 0), FilePriority::Normal);
+        assert_eq!(m.piece_priority(&only_a, 1), FilePriority::Normal);
+        let needed_a = m.needed_pieces(&only_a);
+        assert!(needed_a.has(0) && needed_a.has(1));
+
+        // 只选 b：piece0 只覆盖 Skip 的 a → 不需要；piece1 是边界 piece → 需要。
+        let only_b = vec![FilePriority::Skip, FilePriority::Normal, FilePriority::Skip];
+        assert_eq!(m.piece_priority(&only_b, 0), FilePriority::Skip);
+        assert_eq!(m.piece_priority(&only_b, 1), FilePriority::Normal);
+        let needed_b = m.needed_pieces(&only_b);
+        assert!(!needed_b.has(0));
+        assert!(needed_b.has(1));
+
+        // 优先级取覆盖文件中的最高者；空文件不影响任何 piece。
+        let high_b = vec![FilePriority::Skip, FilePriority::High, FilePriority::Skip];
+        assert_eq!(m.piece_priority(&high_b, 1), FilePriority::High);
+
+        // 全部 Skip：没有需要的 piece。
+        let all_skip = vec![FilePriority::Skip; m.files.len()];
+        assert_eq!(m.needed_pieces(&all_skip).count(), 0);
     }
 }

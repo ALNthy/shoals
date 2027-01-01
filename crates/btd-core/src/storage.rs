@@ -20,7 +20,7 @@ use std::os::unix::fs::FileExt as _;
 #[cfg(windows)]
 use std::os::windows::fs::FileExt as _;
 
-use crate::metainfo::Metainfo;
+use crate::metainfo::{FilePriority, Metainfo};
 
 /// 存储层错误。
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -86,6 +86,9 @@ struct StoredFile {
     offset: u64,
     /// 文件字节数。
     length: u64,
+    /// 是否为 `Skip` 文件（M13）：不预先创建，仅在写跨文件边界 piece 时惰性创建；
+    /// 读盘时缺失/截短的部分以 0 填充（校验自然失败 → 视为未拥有）。
+    lazy: bool,
 }
 
 /// 输出文件集合：把整块 piece 数据按全局偏移写入对应文件。
@@ -109,10 +112,30 @@ impl Storage {
     /// 已存在的文件不会被清空内容，只调整长度到声明值（`set_len`）——
     /// 这样 M5 的续传逻辑可以在已有数据上重校验，而 M4 的覆盖写也照常工作。
     ///
+    /// 等价于所有文件均为 [`FilePriority::Normal`] 的
+    /// [`Storage::prepare_with_priorities`]。
+    ///
     /// # 错误
     /// - 目录创建失败：[`StorageError::CreateDir`]；
     /// - 文件打开或设置长度失败：[`StorageError::PrepareFile`]。
     pub fn prepare(out_dir: &Path, metainfo: &Metainfo) -> Result<Self, StorageError> {
+        let priorities = vec![FilePriority::Normal; metainfo.files.len()];
+        Self::prepare_with_priorities(out_dir, metainfo, &priorities)
+    }
+
+    /// 按文件优先级准备输出（M13）：选中的文件（`Normal`/`High`）照常创建并 `set_len`；
+    /// `Skip` 文件不预先创建（仅当写入跨文件边界 piece 时由 [`Storage::write_piece`] 惰性创建）。
+    ///
+    /// `priorities` 长度应与 `metainfo.files` 一致；缺失项按 `Normal` 处理。
+    ///
+    /// # 错误
+    /// - 目录创建失败：[`StorageError::CreateDir`]；
+    /// - 选中文件打开或设置长度失败：[`StorageError::PrepareFile`]。
+    pub fn prepare_with_priorities(
+        out_dir: &Path,
+        metainfo: &Metainfo,
+        priorities: &[FilePriority],
+    ) -> Result<Self, StorageError> {
         fs::create_dir_all(out_dir).map_err(|err| StorageError::CreateDir {
             path: out_dir.display().to_string(),
             detail: err.to_string(),
@@ -127,37 +150,45 @@ impl Storage {
         };
 
         let mut files = Vec::with_capacity(metainfo.files.len());
-        for entry in &metainfo.files {
+        for (index, entry) in metainfo.files.iter().enumerate() {
             // 路径组件已由 metainfo 校验（非空、无分隔符、无 .. 等），这里只做拼接。
             let mut path = root.clone();
             for component in &entry.path {
                 path.push(component);
             }
-            if let Some(parent) = path.parent() {
-                fs::create_dir_all(parent).map_err(|err| StorageError::CreateDir {
-                    path: parent.display().to_string(),
-                    detail: err.to_string(),
-                })?;
+            let lazy = priorities
+                .get(index)
+                .copied()
+                .unwrap_or(FilePriority::Normal)
+                == FilePriority::Skip;
+            if !lazy {
+                if let Some(parent) = path.parent() {
+                    fs::create_dir_all(parent).map_err(|err| StorageError::CreateDir {
+                        path: parent.display().to_string(),
+                        detail: err.to_string(),
+                    })?;
+                }
+                let file = OpenOptions::new()
+                    .write(true)
+                    .create(true)
+                    // 不清空已有内容：长度由后面的 set_len 统一调整（为 M5 续传保留已有数据）。
+                    .truncate(false)
+                    .open(&path)
+                    .map_err(|err| StorageError::PrepareFile {
+                        path: path.display().to_string(),
+                        detail: err.to_string(),
+                    })?;
+                file.set_len(entry.length)
+                    .map_err(|err| StorageError::PrepareFile {
+                        path: path.display().to_string(),
+                        detail: err.to_string(),
+                    })?;
             }
-            let file = OpenOptions::new()
-                .write(true)
-                .create(true)
-                // 不清空已有内容：长度由后面的 set_len 统一调整（为 M5 续传保留已有数据）。
-                .truncate(false)
-                .open(&path)
-                .map_err(|err| StorageError::PrepareFile {
-                    path: path.display().to_string(),
-                    detail: err.to_string(),
-                })?;
-            file.set_len(entry.length)
-                .map_err(|err| StorageError::PrepareFile {
-                    path: path.display().to_string(),
-                    detail: err.to_string(),
-                })?;
             files.push(StoredFile {
                 path,
                 offset: entry.offset,
                 length: entry.length,
+                lazy,
             });
         }
 
@@ -208,13 +239,27 @@ impl Storage {
             let data_start = (overlap_start - start) as usize;
             let data_end = (overlap_end - start) as usize;
 
-            let handle = OpenOptions::new()
-                .write(true)
-                .open(&file.path)
-                .map_err(|err| StorageError::WriteFile {
-                    path: file.path.display().to_string(),
-                    detail: err.to_string(),
-                })?;
+            // `Skip` 文件（跨文件边界 piece 的边界字节，M13）：按需创建父目录与文件；
+            // 选中文件仍要求已由 `prepare_with_priorities` 创建，缺失时报 WriteFile。
+            let handle = if file.lazy {
+                if let Some(parent) = file.path.parent() {
+                    fs::create_dir_all(parent).map_err(|err| StorageError::CreateDir {
+                        path: parent.display().to_string(),
+                        detail: err.to_string(),
+                    })?;
+                }
+                OpenOptions::new()
+                    .write(true)
+                    .create(true)
+                    .truncate(false)
+                    .open(&file.path)
+            } else {
+                OpenOptions::new().write(true).open(&file.path)
+            }
+            .map_err(|err| StorageError::WriteFile {
+                path: file.path.display().to_string(),
+                detail: err.to_string(),
+            })?;
             write_all_at(&handle, file_offset, &data[data_start..data_end]).map_err(|err| {
                 StorageError::WriteFile {
                     path: file.path.display().to_string(),
@@ -255,19 +300,28 @@ impl Storage {
             let file_offset = overlap_start - file.offset;
             let data_start = (overlap_start - start) as usize;
             let data_end = (overlap_end - start) as usize;
-            let handle = OpenOptions::new()
-                .read(true)
-                .open(&file.path)
-                .map_err(|err| StorageError::ReadFile {
+            let handle = match OpenOptions::new().read(true).open(&file.path) {
+                Ok(handle) => handle,
+                // `Skip` 文件尚未创建（没有写过边界 piece）：该段保持 0（校验自然失败）。
+                Err(err) if file.lazy && err.kind() == io::ErrorKind::NotFound => continue,
+                Err(err) => {
+                    return Err(StorageError::ReadFile {
+                        path: file.path.display().to_string(),
+                        detail: err.to_string(),
+                    });
+                }
+            };
+            if let Err(err) = read_exact_at(&handle, file_offset, &mut data[data_start..data_end]) {
+                // `Skip` 文件被截短：整段填 0，保持结果确定（校验不通过 → 视为未拥有）。
+                if file.lazy && err.kind() == io::ErrorKind::UnexpectedEof {
+                    data[data_start..data_end].fill(0);
+                    continue;
+                }
+                return Err(StorageError::ReadFile {
                     path: file.path.display().to_string(),
                     detail: err.to_string(),
-                })?;
-            read_exact_at(&handle, file_offset, &mut data[data_start..data_end]).map_err(
-                |err| StorageError::ReadFile {
-                    path: file.path.display().to_string(),
-                    detail: err.to_string(),
-                },
-            )?;
+                });
+            }
         }
         Ok(data)
     }
@@ -543,5 +597,59 @@ mod tests {
             storage.read_piece(1),
             Err(StorageError::ReadFile { .. })
         ));
+    }
+
+    #[test]
+    fn prepare_with_priorities_skips_unselected_and_writes_boundary_lazily() {
+        let dir = tempfile::tempdir().expect("创建临时目录失败");
+        // 夹具：a.txt(20000) + sub/b.bin(5000) + empty.txt(0)，piece 16384；
+        // piece0 仅 a，piece1 跨 a(尾 3616) + b(5000)。
+        let metainfo = fixture_metainfo(MULTI_MIXED);
+        let priorities = [FilePriority::Normal, FilePriority::Skip, FilePriority::Skip];
+        let storage =
+            Storage::prepare_with_priorities(dir.path(), &metainfo, &priorities).expect("准备失败");
+        let root = dir.path().join("multi-mixed");
+        assert!(root.join("a.txt").is_file(), "选中文件应创建");
+        assert!(
+            !root.join("sub").join("b.bin").exists(),
+            "Skip 文件不应预先创建"
+        );
+        assert!(!root.join("empty.txt").exists(), "Skip 的空文件不应创建");
+
+        let piece0 = pattern(16384, 0x01);
+        let piece1 = pattern(3616 + 5000, 0x02);
+        storage.write_piece(0, &piece0).expect("写 piece0 失败");
+        storage.write_piece(1, &piece1).expect("写边界 piece1 失败");
+
+        let mut expected_a = piece0.clone();
+        expected_a.extend_from_slice(&piece1[..3616]);
+        assert_eq!(
+            fs::read(root.join("a.txt")).expect("读回 a.txt 失败"),
+            expected_a
+        );
+        // 边界 Skip 文件被惰性创建，只包含跨文件 piece 的边界字节。
+        assert_eq!(
+            fs::read(root.join("sub").join("b.bin")).expect("读回边界 b.bin 失败"),
+            &piece1[3616..]
+        );
+        // 边界 piece 可被完整读回（用于重启重校验）。
+        assert_eq!(storage.read_piece(0).expect("读 piece0"), piece0);
+        assert_eq!(storage.read_piece(1).expect("读 piece1"), piece1);
+    }
+
+    #[test]
+    fn missing_skipped_file_reads_as_zeros() {
+        let dir = tempfile::tempdir().expect("创建临时目录失败");
+        let metainfo = fixture_metainfo(MULTI_MIXED);
+        let priorities = [FilePriority::Normal, FilePriority::Skip, FilePriority::Skip];
+        let storage =
+            Storage::prepare_with_priorities(dir.path(), &metainfo, &priorities).expect("准备失败");
+        storage
+            .write_piece(0, &pattern(16384, 0x01))
+            .expect("写 piece0 失败");
+        // b 尚未创建：边界 piece1 中 b 段以 0 填充（a 段也尚未写入，同为 0）。
+        let piece1 = storage.read_piece(1).expect("缺失 Skip 文件应以 0 填充");
+        assert_eq!(piece1.len(), 3616 + 5000);
+        assert!(piece1.iter().all(|byte| *byte == 0));
     }
 }

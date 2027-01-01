@@ -15,6 +15,10 @@
 //! - 请求块满足 `index < piece_count`、`begin < piece_len`、`begin + len ≤ piece_len`、`len ≤ BLOCK_SIZE`；
 //! - 一个未完成 piece 同时只租给一个 peer（endgame 例外）；
 //! - 每个 piece 的 SHA-1 失败次数达到 [`MAX_PIECE_ATTEMPTS`] 后不再重试。
+//!
+//! M13 下载计划：只有 `needed` 位图中的 piece 进入候选与完成判定；非顺序模式下候选按
+//! `(优先级档 High 先于 Normal, availability, index)` 排序（优先级优先于 rarest-first，同档
+//! rarest-first）；`sequential` 时改为选该 peer 拥有的最小 index（忽略优先级与 rarest-first）。
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
@@ -22,7 +26,7 @@ use std::time::{Duration, Instant};
 use sha1::{Digest, Sha1};
 
 use crate::BLOCK_SIZE;
-use crate::metainfo::Metainfo;
+use crate::metainfo::{FilePriority, Metainfo};
 use crate::peer::bitfield::Bitfield;
 
 /// peer 在引擎内部的数字标识（每条连接唯一）。
@@ -129,6 +133,15 @@ fn piece_len(total_length: u64, piece_length: u32, index: u32) -> u32 {
     remaining.min(u64::from(piece_length)) as u32
 }
 
+/// 默认下载计划：所有 piece 都需要下载（M13 之前的等价行为）。
+fn all_pieces(piece_count: u32) -> Bitfield {
+    let mut needed = Bitfield::empty(piece_count);
+    for index in 0..piece_count {
+        needed.set(index);
+    }
+    needed
+}
+
 /// 第 `index` 个 piece 的期望长度（最后一个 piece 可能不足 `piece_length`）。
 ///
 /// 供做种端校验入站请求（`docs/plan.md` §3.4）与引擎内部使用。
@@ -195,8 +208,15 @@ pub struct PieceManager {
     peers: BTreeMap<PeerId, Bitfield>,
     /// 每个 piece 的拥有者数量（由 `peers` 维护，供 rarest-first 快速比较）。
     availability: Vec<u32>,
-    /// 未拥有、未在组装、且 availability > 0 的 piece 候选集合，按 `(availability, index)` 升序。
-    candidates: BTreeSet<(u32, u32)>,
+    /// 未拥有、未在组装、needed 且 availability > 0 的 piece 候选集合，
+    /// 按 `(优先级档, availability, index)` 升序（M13：High 档 = 0 先选，其余 = 1）。
+    candidates: BTreeSet<(u8, u32, u32)>,
+    /// 需要下载的 piece 位图（M13）；候选、完成判定与 endgame 统计均以它为准。
+    needed: Bitfield,
+    /// 每个 piece 的优先级（M13，长度 = `piece_count`）：只用于候选排序。
+    piece_priorities: Vec<FilePriority>,
+    /// 顺序下载（M13）：按 piece index 升序挑选，忽略优先级与 rarest-first。
+    sequential: bool,
     /// 正在组装的 piece（最多 [`MAX_ACTIVE_PIECES`] 个）。
     active: BTreeMap<u32, ActivePiece>,
     /// 每个 piece 的失败次数。
@@ -210,6 +230,7 @@ impl PieceManager {
     ///
     /// `initial_owned` 是启动重校验得到的已拥有位图（续传）；全新下载时传全 0 位图
     /// （可用 [`Bitfield::empty`]）。`lease_timeout` 为租约空闲超时。
+    /// 默认计划为下载全部 piece、全部 `Normal` 优先级、非顺序下载（可用 [`with_plan`](Self::with_plan) 覆盖）。
     pub fn new(metainfo: &Metainfo, initial_owned: Bitfield, lease_timeout: Duration) -> Self {
         Self {
             piece_count: metainfo.piece_count,
@@ -220,10 +241,33 @@ impl PieceManager {
             peers: BTreeMap::new(),
             availability: vec![0u32; metainfo.piece_count as usize],
             candidates: BTreeSet::new(),
+            needed: all_pieces(metainfo.piece_count),
+            piece_priorities: vec![FilePriority::Normal; metainfo.piece_count as usize],
+            sequential: false,
             active: BTreeMap::new(),
             attempts: vec![0u8; metainfo.piece_count as usize],
             lease_timeout,
         }
+    }
+
+    /// 设置下载计划（M13）：需要的 piece 位图、每个 piece 的优先级、是否顺序下载。
+    ///
+    /// `needed` 的 piece 数须与当前 torrent 一致（否则忽略）；`piece_priorities` 长度不足时
+    /// 按 `Normal` 补齐。应在注册 peer 之前调用（构造后立即设置）。
+    pub fn with_plan(
+        mut self,
+        needed: Bitfield,
+        piece_priorities: Vec<FilePriority>,
+        sequential: bool,
+    ) -> Self {
+        if needed.piece_count() == self.piece_count {
+            self.needed = needed;
+        }
+        let mut priorities = piece_priorities;
+        priorities.resize(self.piece_count as usize, FilePriority::Normal);
+        self.piece_priorities = priorities;
+        self.sequential = sequential;
+        self
     }
 
     /// 已拥有的 piece 位图。
@@ -236,9 +280,9 @@ impl PieceManager {
         self.active.len()
     }
 
-    /// 全部 piece 是否都已拥有（`mark_owned` 之后才计入）。
+    /// 全部 needed piece 是否都已拥有（`mark_owned` 之后才计入；M13 起忽略不需要的 piece）。
     pub fn is_complete(&self) -> bool {
-        self.owned.count() == self.piece_count
+        self.owned.count() == self.needed.count()
     }
 
     /// 注册一个 peer（初始可用位图为空，等待其 bitfield / have 更新）。
@@ -299,11 +343,12 @@ impl PieceManager {
         let old = self.availability[index as usize];
         let new = old.saturating_add(1);
         self.availability[index as usize] = new;
-        if !self.owned.has(index) && !self.active.contains_key(&index) {
+        if self.needed.has(index) && !self.owned.has(index) && !self.active.contains_key(&index) {
+            let rank = self.priority_rank(index);
             if old > 0 {
-                self.candidates.remove(&(old, index));
+                self.candidates.remove(&(rank, old, index));
             }
-            self.candidates.insert((new, index));
+            self.candidates.insert((rank, new, index));
         }
     }
 
@@ -587,9 +632,9 @@ impl PieceManager {
         }
     }
 
-    /// 全部未拥有的 piece 是否都已租出且没有 `Pending` 块（endgame 条件）。
+    /// 全部未拥有的 needed piece 是否都已租出且没有 `Pending` 块（endgame 条件）。
     fn endgame_active(&self) -> bool {
-        let remaining = self.piece_count - self.owned.count();
+        let remaining = self.needed.count().saturating_sub(self.owned.count());
         if remaining == 0 || self.active.len() as u32 != remaining {
             return false;
         }
@@ -601,20 +646,37 @@ impl PieceManager {
         })
     }
 
-    /// rarest-first：从候选集合中选该 peer 拥有的 `(availability 最小, index 最小)` 的 piece，
-    /// 并从候选集合移除。
+    /// 候选排序用的优先级档：`High` = 0（先选），其余 = 1（`Skip` 不会进入候选）。
+    fn priority_rank(&self, index: u32) -> u8 {
+        match self.piece_priorities.get(index as usize) {
+            Some(FilePriority::High) => 0,
+            _ => 1,
+        }
+    }
+
+    /// 从候选集合中选该 peer 拥有的 piece 并从候选集合移除。
+    ///
+    /// - 非顺序模式：取候选集合中第一个该 peer 拥有的（High 档优先，同档 rarest-first、
+    ///   再按 index 最小）；
+    /// - 顺序下载（M13）：取该 peer 拥有的候选里 index 最小的（忽略优先级与 rarest-first）。
     fn pick_new_piece(&mut self, peer: PeerId) -> Option<u32> {
         let chosen = {
             let bitfield = self.peers.get(&peer)?;
-            self.candidates
-                .iter()
-                .copied()
-                .find(|(_, index)| bitfield.has(*index))
-                .map(|(_, index)| index)
+            if self.sequential {
+                self.candidates
+                    .iter()
+                    .filter(|(_, _, index)| bitfield.has(*index))
+                    .min_by_key(|(_, _, index)| *index)
+                    .copied()
+            } else {
+                self.candidates
+                    .iter()
+                    .find(|(_, _, index)| bitfield.has(*index))
+                    .copied()
+            }
         }?;
-        let rarity = self.availability[chosen as usize];
-        self.candidates.remove(&(rarity, chosen));
-        Some(chosen)
+        self.candidates.remove(&chosen);
+        Some(chosen.2)
     }
 
     /// 记录一次失败并返回累计次数。
@@ -624,14 +686,15 @@ impl PieceManager {
         *slot
     }
 
-    /// 把重新可用的 piece 放回候选集合（若它仍未被拥有/组装且有 peer 拥有）。
+    /// 把重新可用的 piece 放回候选集合（若它仍为 needed 且未被拥有/组装且有 peer 拥有）。
     fn reinsert_candidate(&mut self, index: u32) {
-        if self.owned.has(index) || self.active.contains_key(&index) {
+        if !self.needed.has(index) || self.owned.has(index) || self.active.contains_key(&index) {
             return;
         }
         let availability = self.availability[index as usize];
         if availability > 0 {
-            self.candidates.insert((availability, index));
+            let rank = self.priority_rank(index);
+            self.candidates.insert((rank, availability, index));
         }
     }
 
@@ -682,15 +745,20 @@ impl PieceManager {
         }
     }
 
-    /// 根据当前状态重建 rarest-first 候选集合。
+    /// 根据当前状态重建候选集合（仅 needed piece；按优先级档 + rarest-first 排序）。
     fn rebuild_candidates(&mut self) {
         self.candidates.clear();
         for index in 0..self.piece_count {
             let availability = self.availability[index as usize];
-            if availability == 0 || self.owned.has(index) || self.active.contains_key(&index) {
+            if !self.needed.has(index)
+                || availability == 0
+                || self.owned.has(index)
+                || self.active.contains_key(&index)
+            {
                 continue;
             }
-            self.candidates.insert((availability, index));
+            let rank = self.priority_rank(index);
+            self.candidates.insert((rank, availability, index));
         }
     }
 }
@@ -1505,5 +1573,118 @@ mod tests {
         ready_pieces.sort_unstable();
         assert_eq!(ready_pieces, vec![0, 1]);
         assert!(pm.is_complete());
+    }
+
+    // ---------- M13 选择、优先级与顺序调度 ----------
+
+    #[test]
+    fn high_priority_pieces_are_picked_before_normal() {
+        let data = sample_data(3 * 16384);
+        let meta = make_metainfo(16384, &data);
+        let mut pm = PieceManager::new(
+            &meta,
+            Bitfield::empty(meta.piece_count),
+            DEFAULT_LEASE_TIMEOUT,
+        )
+        .with_plan(
+            full_bitfield(3),
+            vec![
+                FilePriority::Normal,
+                FilePriority::Normal,
+                FilePriority::High,
+            ],
+            false,
+        );
+        pm.register_peer(1);
+        pm.set_peer_bitfield(1, &full_bitfield(3));
+        assert_eq!(
+            pm.pick_new_piece(1),
+            Some(2),
+            "High 档 piece 应先于 Normal 被选"
+        );
+        assert_eq!(pm.pick_new_piece(1), Some(0), "同档按 index 升序");
+        assert_eq!(pm.pick_new_piece(1), Some(1));
+        assert_eq!(pm.pick_new_piece(1), None);
+    }
+
+    #[test]
+    fn rarest_first_within_same_priority() {
+        let data = sample_data(2 * 16384);
+        let meta = make_metainfo(16384, &data);
+        let mut pm = PieceManager::new(
+            &meta,
+            Bitfield::empty(meta.piece_count),
+            DEFAULT_LEASE_TIMEOUT,
+        )
+        .with_plan(
+            full_bitfield(2),
+            vec![FilePriority::High, FilePriority::High],
+            false,
+        );
+        pm.register_peer(1);
+        pm.register_peer(2);
+        // peer1 拥有全部；peer2 只拥有 piece0 → piece0 availability 2，piece1 availability 1。
+        pm.set_peer_bitfield(1, &full_bitfield(2));
+        pm.set_peer_bitfield(2, &bitfield_with(2, &[0]));
+        assert_eq!(pm.pick_new_piece(1), Some(1), "同优先级档内 rarest-first");
+        assert_eq!(pm.pick_new_piece(1), Some(0));
+    }
+
+    #[test]
+    fn skipped_pieces_never_picked_and_do_not_block_completion() {
+        let data = sample_data(3 * 16384);
+        let meta = make_metainfo(16384, &data);
+        let mut pm = PieceManager::new(
+            &meta,
+            Bitfield::empty(meta.piece_count),
+            DEFAULT_LEASE_TIMEOUT,
+        )
+        .with_plan(
+            bitfield_with(3, &[0, 2]),
+            vec![
+                FilePriority::Normal,
+                FilePriority::Skip,
+                FilePriority::Normal,
+            ],
+            false,
+        );
+        pm.register_peer(1);
+        pm.set_peer_bitfield(1, &full_bitfield(3));
+        assert_eq!(pm.pick_new_piece(1), Some(0));
+        assert_eq!(pm.pick_new_piece(1), Some(2), "Skip piece 1 不应被挑选");
+        assert_eq!(pm.pick_new_piece(1), None);
+        assert!(!pm.is_complete());
+        pm.mark_owned(0);
+        assert!(!pm.is_complete());
+        pm.mark_owned(2);
+        assert!(
+            pm.is_complete(),
+            "needed piece 全部拥有即完成（忽略 Skip piece）"
+        );
+    }
+
+    #[test]
+    fn sequential_picks_lowest_index_ignoring_priority() {
+        let data = sample_data(3 * 16384);
+        let meta = make_metainfo(16384, &data);
+        let mut pm = PieceManager::new(
+            &meta,
+            Bitfield::empty(meta.piece_count),
+            DEFAULT_LEASE_TIMEOUT,
+        )
+        .with_plan(
+            full_bitfield(3),
+            vec![
+                FilePriority::Normal,
+                FilePriority::Normal,
+                FilePriority::High,
+            ],
+            true,
+        );
+        pm.register_peer(1);
+        pm.set_peer_bitfield(1, &full_bitfield(3));
+        assert_eq!(pm.pick_new_piece(1), Some(0));
+        assert_eq!(pm.pick_new_piece(1), Some(1));
+        assert_eq!(pm.pick_new_piece(1), Some(2));
     }
 }

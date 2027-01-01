@@ -429,6 +429,13 @@ code {
   border-top: 1px solid var(--panel-border);
 }
 
+.file-check {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
 .file-path {
   font-family: ui-monospace, 'Cascadia Code', Consolas, monospace;
   word-break: break-all;

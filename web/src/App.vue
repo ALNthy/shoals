@@ -245,6 +245,7 @@ onBeforeUnmount(() => {
         :summary="selected"
         @pause="handlePause"
         @resume="handleResume"
+        @updated="upsert"
       />
       <TorrentList
         v-else

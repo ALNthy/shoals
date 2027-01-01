@@ -114,6 +114,9 @@ struct DownloadArgs {
     /// 下载完成后继续做种（端口保持监听，Ctrl-C 退出）
     #[arg(long)]
     seed: bool,
+    /// 顺序下载：按 piece index 从小到大请求（忽略优先级与 rarest-first）
+    #[arg(long)]
+    sequential: bool,
     /// 启用 DHT（BEP 5）的 UDP 监听端口（0 表示由系统分配随机端口）
     #[arg(long)]
     dht_port: Option<u16>,
@@ -355,6 +358,7 @@ fn cmd_download(args: &DownloadArgs) -> Result<()> {
         extra_peers: args.peers.clone(),
         listen_port: Some(args.port),
         seed_after_complete: args.seed,
+        sequential: args.sequential,
         dht,
         ..EngineConfig::default()
     };

@@ -12,6 +12,8 @@
 //!   - `GET  /torrents/{id}`：详情（摘要 + 文件列表）；`DELETE /torrents/{id}?delete_files=false`：移除；
 //!   - `POST /torrents/{id}/pause|resume`：暂停/恢复（M11）——暂停取消任务（断开 peer、尽力
 //!     announce `stopped`）并保留已落盘数据；恢复重新启动引擎并重校验；成功后返回详情 DTO；
+//!   - `PATCH /torrents/{id}/files`：更新文件选择/优先级（M13）——`paused` 只保存待恢复生效，
+//!     其他活动状态取消当前任务后以新选择重启并重校验 needed piece；
 //!   - `GET  /events`：SSE（1 Hz `snapshot` + 即时 `added`/`completed`/`error`/`removed`/`paused`/`resumed`）。
 //! - 并发模型：`Session` 是一个 actor 任务，独占 `BTreeMap<u64, Entry>`（每个 entry 持有
 //!   `Arc<TorrentHandle>`、元数据、当前取消令牌与运行 `TorrentEngine` 的后台任务）；API 处理器
@@ -31,14 +33,14 @@ use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use axum::extract::multipart::MultipartRejection;
-use axum::extract::rejection::{PathRejection, QueryRejection};
+use axum::extract::rejection::{JsonRejection, PathRejection, QueryRejection};
 use axum::extract::{DefaultBodyLimit, Multipart, Path as AxumPath, Query, Request, State};
 use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE};
 use axum::http::{HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{get, patch, post};
 use axum::{Json, Router};
 use clap::Args;
 use serde::{Deserialize, Serialize};
@@ -51,7 +53,7 @@ use tokio_util::sync::CancellationToken;
 use tower_http::services::{ServeDir, ServeFile};
 
 use btd_core::engine::{EngineConfig, EngineError, Progress, TorrentEngine};
-use btd_core::metainfo::{self, FileEntry, Metainfo};
+use btd_core::metainfo::{self, FileEntry, FilePriority, Metainfo};
 use btd_core::peer::handshake;
 use btd_core::{HANDSHAKE_TIMEOUT, MAX_TORRENT_SIZE};
 
@@ -223,6 +225,27 @@ struct TorrentDetail {
 struct FileDto {
     path: String,
     length: u64,
+    /// 文件优先级（M13）：`skip` / `normal` / `high`。
+    priority: &'static str,
+}
+
+/// 文件优先级与 API 字符串的互转（M13）。
+fn priority_to_str(priority: FilePriority) -> &'static str {
+    match priority {
+        FilePriority::Skip => "skip",
+        FilePriority::Normal => "normal",
+        FilePriority::High => "high",
+    }
+}
+
+/// 解析 API 中的文件优先级字符串（M13）。
+fn parse_priority(text: &str) -> Option<FilePriority> {
+    match text {
+        "skip" => Some(FilePriority::Skip),
+        "normal" => Some(FilePriority::Normal),
+        "high" => Some(FilePriority::High),
+        _ => None,
+    }
 }
 
 /// `GET /api/v1/session` 的响应。
@@ -241,6 +264,8 @@ struct TorrentHandle {
     info_hash: String,
     total_bytes: u64,
     files: Vec<FileEntry>,
+    /// 当前文件优先级（M13；默认全部 `Normal`）。
+    file_priorities: Mutex<Vec<FilePriority>>,
     out_dir: PathBuf,
     state: AtomicU8,
     error: Mutex<Option<String>>,
@@ -259,6 +284,7 @@ impl TorrentHandle {
             info_hash,
             total_bytes: metainfo.total_length,
             files: metainfo.files.clone(),
+            file_priorities: Mutex::new(vec![FilePriority::Normal; metainfo.files.len()]),
             out_dir,
             state: AtomicU8::new(TorrentState::Queued as u8),
             error: Mutex::new(None),
@@ -383,17 +409,20 @@ impl TorrentHandle {
     fn summary(&self) -> TorrentSummary {
         let downloaded_bytes = self.downloaded_bytes();
         let total_bytes = self.total_bytes;
-        let progress = if total_bytes == 0 {
-            0.0
-        } else {
-            (downloaded_bytes as f64 / total_bytes as f64).clamp(0.0, 1.0)
-        };
+        let engine_progress = self.current_progress();
         let state = self.state();
+        // M13：有引擎进度时以选定（needed）piece 覆盖字节数为分母（全部 Normal 时等于总长度）；
+        // 引擎尚未创建时退回 torrent 总长度。
+        let progress = match engine_progress.as_ref().map(|p| p.target_bytes()) {
+            Some(target) if target > 0 => (downloaded_bytes as f64 / target as f64).clamp(0.0, 1.0),
+            _ if total_bytes == 0 => 0.0,
+            _ => (downloaded_bytes as f64 / total_bytes as f64).clamp(0.0, 1.0),
+        };
         // 暂停时旧引擎任务已被取消，peer 计数不会再递减；对外统一显示 0。
         let peers = if state == TorrentState::Paused {
             0
         } else {
-            self.current_progress().map_or(0, |p| p.peers_connected())
+            engine_progress.as_ref().map_or(0, |p| p.peers_connected())
         };
         TorrentSummary {
             id: self.id,
@@ -410,15 +439,39 @@ impl TorrentHandle {
         }
     }
 
+    /// 当前文件优先级快照（M13）。
+    fn file_priorities(&self) -> Vec<FilePriority> {
+        self.file_priorities
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// 替换文件优先级（M13；由 Session actor 在校验后调用）。
+    fn set_file_priorities(&self, priorities: Vec<FilePriority>) {
+        *self
+            .file_priorities
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = priorities;
+    }
+
     fn detail(&self) -> TorrentDetail {
+        let priorities = self.file_priorities();
         TorrentDetail {
             summary: self.summary(),
             files: self
                 .files
                 .iter()
-                .map(|file| FileDto {
+                .enumerate()
+                .map(|(index, file)| FileDto {
                     path: file.path.join("/"),
                     length: file.length,
+                    priority: priority_to_str(
+                        priorities
+                            .get(index)
+                            .copied()
+                            .unwrap_or(FilePriority::Normal),
+                    ),
                 })
                 .collect(),
         }
@@ -469,6 +522,19 @@ enum ControlError {
     Closed,
 }
 
+/// 更新文件选择/优先级的错误（M13）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SelectionError {
+    /// 指定 id 不存在。
+    NotFound,
+    /// 当前状态不允许更新选择（`error`）。
+    InvalidState(TorrentState),
+    /// 请求内容不合法（长度不符或全部 `Skip`）。
+    Invalid(String),
+    /// Session 已关闭。
+    Closed,
+}
+
 /// Session actor 的命令（API 处理器经 mpsc 发送）。
 enum SessionCommand {
     Add {
@@ -487,6 +553,11 @@ enum SessionCommand {
     Resume {
         id: u64,
         reply: oneshot::Sender<Result<TorrentDetail, ControlError>>,
+    },
+    SetFilePriorities {
+        id: u64,
+        priorities: Vec<FilePriority>,
+        reply: oneshot::Sender<Result<TorrentDetail, SelectionError>>,
     },
     List {
         reply: oneshot::Sender<Vec<TorrentSummary>>,
@@ -743,6 +814,28 @@ impl Session {
         rx.await.unwrap_or(Err(ControlError::Closed))
     }
 
+    /// 更新文件选择/优先级（M13）：`paused` 只保存，其余活动状态重启任务以应用新选择。
+    async fn set_file_priorities(
+        &self,
+        id: u64,
+        priorities: Vec<FilePriority>,
+    ) -> Result<TorrentDetail, SelectionError> {
+        let (reply, rx) = oneshot::channel();
+        if self
+            .cmd_tx
+            .send(SessionCommand::SetFilePriorities {
+                id,
+                priorities,
+                reply,
+            })
+            .await
+            .is_err()
+        {
+            return Err(SelectionError::Closed);
+        }
+        rx.await.unwrap_or(Err(SelectionError::Closed))
+    }
+
     /// 全部 torrent 摘要（按 id 升序）。
     async fn list(&self) -> Vec<TorrentSummary> {
         let (reply, rx) = oneshot::channel();
@@ -952,6 +1045,70 @@ async fn session_actor(
                         tracing::info!(id, info_hash = %entry.handle.info_hash, "torrent 已恢复");
                         let summary = entry.handle.summary();
                         let _ = events.send(SessionEvent::json("resumed", &summary));
+                        let _ = reply.send(Ok(entry.handle.detail()));
+                    }
+                    SessionCommand::SetFilePriorities { id, priorities, reply } => {
+                        let Some(entry) = entries.get_mut(&id) else {
+                            let _ = reply.send(Err(SelectionError::NotFound));
+                            continue;
+                        };
+                        let expected = entry.metainfo.files.len();
+                        if priorities.len() != expected {
+                            let _ = reply.send(Err(SelectionError::Invalid(format!(
+                                "priorities 长度 {} 与文件数 {expected} 不符",
+                                priorities.len()
+                            ))));
+                            continue;
+                        }
+                        if priorities.iter().all(|p| *p == FilePriority::Skip) {
+                            let _ = reply.send(Err(SelectionError::Invalid(
+                                "至少保留一个非跳过文件".to_string(),
+                            )));
+                            continue;
+                        }
+                        let state = entry.handle.state();
+                        if state == TorrentState::Error {
+                            let _ = reply.send(Err(SelectionError::InvalidState(state)));
+                            continue;
+                        }
+                        // 保存新选择：更新引擎配置（恢复/重启使用）与句柄（详情 DTO 展示）。
+                        entry.config.file_priorities = priorities.clone();
+                        entry.handle.set_file_priorities(priorities);
+                        if state == TorrentState::Paused {
+                            // 暂停中只保存，恢复时生效。
+                            let _ = reply.send(Ok(entry.handle.detail()));
+                            continue;
+                        }
+                        // 取消当前任务后以新选择重新启动（重校验 needed piece）。
+                        router.unregister(&entry.metainfo.info_hash);
+                        entry.cancel.cancel();
+                        if let Some(join) = entry.join.take() {
+                            let _ = tokio::time::timeout(TASK_STOP_TIMEOUT, join).await;
+                        }
+                        entry.cancel = CancellationToken::new();
+                        entry.handle.set_state(TorrentState::Verifying);
+                        let (inbound_tx, inbound_rx) =
+                            mpsc::unbounded_channel::<(TcpStream, SocketAddr)>();
+                        router.register(entry.metainfo.info_hash, inbound_tx);
+                        entry.join = Some(spawn_torrent(
+                            &entry.handle,
+                            &entry.metainfo,
+                            &entry.config,
+                            &entry.cancel,
+                            &events,
+                            inbound_rx,
+                            bt_port,
+                        ));
+                        entry.handle.down_bps.store(0, Ordering::Relaxed);
+                        entry.handle.up_bps.store(0, Ordering::Relaxed);
+                        entry.last_bytes = entry.handle.downloaded_bytes();
+                        entry.last_uploaded = entry.handle.uploaded_bytes();
+                        entry.last_instant = Instant::now();
+                        tracing::info!(
+                            id,
+                            info_hash = %entry.handle.info_hash,
+                            "已更新文件选择并重启任务"
+                        );
                         let _ = reply.send(Ok(entry.handle.detail()));
                     }
                     SessionCommand::List { reply } => {
@@ -1347,6 +1504,50 @@ async fn resume_torrent(
         .map_err(|err| control_error(id, "恢复", err))
 }
 
+/// `PATCH /api/v1/torrents/{id}/files` 的请求体（M13）。
+#[derive(Debug, Deserialize)]
+struct SetFilesRequest {
+    /// 每个文件的优先级（与详情 `files` 顺序一致）：`skip` / `normal` / `high`。
+    priorities: Vec<String>,
+}
+
+/// `PATCH /api/v1/torrents/{id}/files`：更新文件选择/优先级（M13）。
+///
+/// 请求体 `{"priorities": ["normal","skip",...]}`，长度必须等于文件数且至少一个非 `skip`。
+/// 成功返回 200 + 详情 DTO；`paused` 只保存待恢复生效，其余活动状态重启任务并重校验 needed piece。
+async fn set_torrent_files(
+    State(state): State<AppState>,
+    id: Result<AxumPath<u64>, PathRejection>,
+    payload: Result<Json<SetFilesRequest>, JsonRejection>,
+) -> Result<Json<TorrentDetail>, ApiError> {
+    let AxumPath(id) = id.map_err(|_| ApiError::bad_request("torrent id 必须是正整数"))?;
+    let Json(request) =
+        payload.map_err(|err| ApiError::bad_request(format!("请求体无效：{}", err.body_text())))?;
+    let mut priorities = Vec::with_capacity(request.priorities.len());
+    for text in &request.priorities {
+        let Some(priority) = parse_priority(text) else {
+            return Err(ApiError::bad_request(format!(
+                "无效的文件优先级：{text}（可选 skip/normal/high）"
+            )));
+        };
+        priorities.push(priority);
+    }
+    state
+        .session
+        .set_file_priorities(id, priorities)
+        .await
+        .map(Json)
+        .map_err(|err| match err {
+            SelectionError::NotFound => ApiError::not_found(format!("torrent {id} 不存在")),
+            SelectionError::InvalidState(state) => ApiError::invalid_state(format!(
+                "torrent {id} 当前状态为 {}，无法更新文件选择",
+                state.as_str()
+            )),
+            SelectionError::Invalid(message) => ApiError::bad_request(message),
+            SelectionError::Closed => ApiError::internal("会话已关闭"),
+        })
+}
+
 /// 把暂停/恢复命令的错误映射为统一 JSON 错误。
 fn control_error(id: u64, action: &str, err: ControlError) -> ApiError {
     match err {
@@ -1479,6 +1680,7 @@ fn build_router(session: Session, web_dir: PathBuf) -> Router {
         .route("/torrents/{id}", get(get_torrent).delete(delete_torrent))
         .route("/torrents/{id}/pause", post(pause_torrent))
         .route("/torrents/{id}/resume", post(resume_torrent))
+        .route("/torrents/{id}/files", patch(set_torrent_files))
         .route("/events", get(events_handler))
         .fallback(api_not_found)
         .with_state(AppState { session });
@@ -1917,7 +2119,7 @@ mod tests {
         assert_eq!(detail["error"], serde_json::Value::Null);
         assert_eq!(
             detail["files"],
-            serde_json::json!([{ "path": "movie.bin", "length": 1000 }])
+            serde_json::json!([{ "path": "movie.bin", "length": 1000, "priority": "normal" }])
         );
         // 摘要字段齐全（plan §3.5）。
         for key in [
@@ -2682,6 +2884,146 @@ mod tests {
                 .expect("请求失败");
             assert_error_json(response, 409, "invalid_state").await;
         }
+        server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn patch_files_updates_priorities_and_restarts_task() {
+        let server = start_test_server().await;
+        let client = reqwest::Client::new();
+
+        // 两个文件预置完整数据（同一 piece 覆盖两文件），添加后进入 seeding。
+        let a = sample_data(1000, 21);
+        let b = sample_data(700, 22);
+        let torrent = build_multifile_torrent("bundle", &a, &b, 16384);
+        let root = server.out_dir.path().join("bundle");
+        std::fs::create_dir_all(root.join("sub")).expect("创建目录失败");
+        std::fs::write(root.join("a.txt"), &a).expect("写入 a 失败");
+        std::fs::write(root.join("sub").join("b.bin"), &b).expect("写入 b 失败");
+        let created: serde_json::Value = upload(&client, &server.base, &torrent)
+            .await
+            .json()
+            .await
+            .expect("JSON");
+        let id = created["id"].as_u64().expect("id");
+        let detail = wait_for_state(&client, &server.base, id, "seeding").await;
+        assert_eq!(
+            detail["files"][0]["priority"], "normal",
+            "默认文件优先级为 normal：{detail}"
+        );
+
+        // 更新选择：跳过第二个文件 → 200 + 详情（state 回到 verifying 并重启任务）。
+        let response = client
+            .patch(format!("{}/api/v1/torrents/{id}/files", server.base))
+            .json(&serde_json::json!({ "priorities": ["normal", "skip"] }))
+            .send()
+            .await
+            .expect("请求失败");
+        assert_eq!(response.status(), 200);
+        let updated: serde_json::Value = response.json().await.expect("JSON");
+        assert_eq!(updated["state"], "verifying");
+        assert_eq!(updated["files"][0]["priority"], "normal");
+        assert_eq!(updated["files"][1]["priority"], "skip");
+        // 数据已完整：重启后重新校验 needed piece 并回到 seeding。
+        let detail = wait_for_state(&client, &server.base, id, "seeding").await;
+        assert_eq!(
+            detail["state"], "seeding",
+            "更新选择后应回到 seeding：{detail}"
+        );
+        assert_eq!(detail["files"][1]["priority"], "skip");
+
+        // 暂停中只保存选择；恢复时应用。
+        let response = client
+            .post(format!("{}/api/v1/torrents/{id}/pause", server.base))
+            .send()
+            .await
+            .expect("请求失败");
+        assert_eq!(response.status(), 200);
+        let response = client
+            .patch(format!("{}/api/v1/torrents/{id}/files", server.base))
+            .json(&serde_json::json!({ "priorities": ["high", "normal"] }))
+            .send()
+            .await
+            .expect("请求失败");
+        assert_eq!(response.status(), 200);
+        let paused: serde_json::Value = response.json().await.expect("JSON");
+        assert_eq!(paused["state"], "paused");
+        assert_eq!(paused["files"][0]["priority"], "high");
+        assert_eq!(paused["files"][1]["priority"], "normal");
+        let response = client
+            .post(format!("{}/api/v1/torrents/{id}/resume", server.base))
+            .send()
+            .await
+            .expect("请求失败");
+        assert_eq!(response.status(), 200);
+        assert_eq!(
+            wait_for_state(&client, &server.base, id, "seeding").await["state"],
+            "seeding"
+        );
+
+        // 校验错误：长度不符、全部 skip、非法取值、非法 JSON、不存在。
+        let response = client
+            .patch(format!("{}/api/v1/torrents/{id}/files", server.base))
+            .json(&serde_json::json!({ "priorities": ["normal"] }))
+            .send()
+            .await
+            .expect("请求失败");
+        assert_error_json(response, 400, "invalid_request").await;
+
+        let response = client
+            .patch(format!("{}/api/v1/torrents/{id}/files", server.base))
+            .json(&serde_json::json!({ "priorities": ["skip", "skip"] }))
+            .send()
+            .await
+            .expect("请求失败");
+        assert_error_json(response, 400, "invalid_request").await;
+
+        let response = client
+            .patch(format!("{}/api/v1/torrents/{id}/files", server.base))
+            .json(&serde_json::json!({ "priorities": ["normal", "turbo"] }))
+            .send()
+            .await
+            .expect("请求失败");
+        assert_error_json(response, 400, "invalid_request").await;
+
+        let response = client
+            .patch(format!("{}/api/v1/torrents/{id}/files", server.base))
+            .header("content-type", "application/json")
+            .body("{not json")
+            .send()
+            .await
+            .expect("请求失败");
+        assert_error_json(response, 400, "invalid_request").await;
+
+        let response = client
+            .patch(format!("{}/api/v1/torrents/999/files", server.base))
+            .json(&serde_json::json!({ "priorities": ["normal"] }))
+            .send()
+            .await
+            .expect("请求失败");
+        assert_error_json(response, 404, "not_found").await;
+
+        // error 状态：409。
+        let missing = sample_data(500, 23);
+        let missing_torrent = build_torrent("missing.bin", &missing, 16384);
+        let created: serde_json::Value = upload(&client, &server.base, &missing_torrent)
+            .await
+            .json()
+            .await
+            .expect("JSON");
+        let missing_id = created["id"].as_u64().expect("id");
+        let detail = wait_for_state(&client, &server.base, missing_id, "error").await;
+        assert_eq!(detail["state"], "error");
+        let response = client
+            .patch(format!(
+                "{}/api/v1/torrents/{missing_id}/files",
+                server.base
+            ))
+            .json(&serde_json::json!({ "priorities": ["normal"] }))
+            .send()
+            .await
+            .expect("请求失败");
+        assert_error_json(response, 409, "invalid_state").await;
         server.stop().await;
     }
 

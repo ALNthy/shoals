@@ -27,10 +27,14 @@ export interface TorrentSummary {
   error: string | null
 }
 
+/** 文件优先级（M13）：`skip` 不下载；`normal` 正常；`high` 优先。 */
+export type FilePriority = 'skip' | 'normal' | 'high'
+
 /** 详情中的文件条目。 */
 export interface TorrentFile {
   path: string
   length: number
+  priority: FilePriority
 }
 
 /** 详情 DTO：摘要 + 文件列表。 */
@@ -123,6 +127,18 @@ export function pauseTorrent(id: number): Promise<TorrentDetail> {
 /** 恢复已暂停的 torrent；返回更新后的详情（重新启动并重校验）。 */
 export function resumeTorrent(id: number): Promise<TorrentDetail> {
   return request<TorrentDetail>(`/api/v1/torrents/${id}/resume`, { method: 'POST' })
+}
+
+/** 更新文件选择/优先级（M13）；返回更新后的详情。 */
+export function updateFilePriorities(
+  id: number,
+  priorities: FilePriority[],
+): Promise<TorrentDetail> {
+  return request<TorrentDetail>(`/api/v1/torrents/${id}/files`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ priorities }),
+  })
 }
 
 /** SSE 连接状态。 */

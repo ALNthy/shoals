@@ -1,6 +1,13 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
-import { ApiError, getTorrent, type TorrentDetail, type TorrentSummary } from '../api'
+import {
+  ApiError,
+  getTorrent,
+  updateFilePriorities,
+  type FilePriority,
+  type TorrentDetail,
+  type TorrentSummary,
+} from '../api'
 import { formatBytes, formatPercent, formatSpeed, stateLabel } from '../format'
 
 const props = defineProps<{
@@ -11,6 +18,7 @@ const props = defineProps<{
 const emit = defineEmits<{
   (e: 'pause', id: number): void
   (e: 'resume', id: number): void
+  (e: 'updated', detail: TorrentDetail): void
 }>()
 
 /** 详情接口返回的文件列表等静态信息（进入页面时拉取一次）。 */
@@ -18,6 +26,9 @@ const detail = ref<TorrentDetail | null>(null)
 const loading = ref(true)
 const notFound = ref(false)
 const loadError = ref<string | null>(null)
+/** 文件选择更新中（M13）。 */
+const savingFiles = ref(false)
+const fileError = ref<string | null>(null)
 
 // 实时的摘要优先来自 SSE 快照（props.summary）；快照尚未到达时退回详情接口返回的摘要。
 const live = computed<TorrentSummary | null>(() => props.summary ?? detail.value)
@@ -54,6 +65,29 @@ function onPauseClick(): void {
 
 function onResumeClick(): void {
   if (live.value) emit('resume', live.value.id)
+}
+
+/** 勾选/取消文件（M13）：勾选 = normal，取消 = skip；发送完整优先级列表。 */
+async function toggleFile(index: number): Promise<void> {
+  if (!detail.value || savingFiles.value) return
+  const files = detail.value.files
+  const target = files[index]
+  if (!target) return
+  const nextPriority: FilePriority = target.priority === 'skip' ? 'normal' : 'skip'
+  const priorities: FilePriority[] = files.map((file, i) =>
+    i === index ? nextPriority : file.priority,
+  )
+  savingFiles.value = true
+  fileError.value = null
+  try {
+    const updated = await updateFilePriorities(props.torrentId, priorities)
+    detail.value = updated
+    emit('updated', updated)
+  } catch (err) {
+    fileError.value = err instanceof ApiError ? err.message : '更新文件选择失败'
+  } finally {
+    savingFiles.value = false
+  }
 }
 </script>
 
@@ -135,10 +169,19 @@ function onResumeClick(): void {
       <p v-if="live.error" class="row-error">错误：{{ live.error }}</p>
 
       <h3 class="files-title">文件{{ detail ? `（${detail.files.length}）` : '' }}</h3>
+      <p v-if="fileError" class="row-error">{{ fileError }}</p>
       <div v-if="loading && !detail" class="muted">正在加载文件列表…</div>
       <ul v-else-if="detail" class="files">
-        <li v-for="file in detail.files" :key="file.path">
-          <span class="file-path">{{ file.path }}</span>
+        <li v-for="(file, index) in detail.files" :key="file.path">
+          <label class="file-check">
+            <input
+              type="checkbox"
+              :checked="file.priority !== 'skip'"
+              :disabled="savingFiles"
+              @change="toggleFile(index)"
+            />
+            <span class="file-path">{{ file.path }}</span>
+          </label>
           <span class="file-size">{{ formatBytes(file.length) }}</span>
         </li>
       </ul>
