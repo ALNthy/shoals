@@ -1,7 +1,8 @@
 //! peer 连接逻辑：
 //! - [`probe`] 单连接探测（M3）：连接 → 握手 → 收集 bitfield/have；
 //! - `run_peer_task` 下载用的每连接任务（M4/M5）：握手 → interested → unchoke → 流水线请求 →
-//!   收块交给 PieceManager → 广播 have；处理 keepalive、请求超时与空闲超时。
+//!   收块交给 PieceManager → 广播 have；处理 keepalive、请求超时与空闲超时；
+//!   自 M10 起还支持 BEP 10 扩展握手与 BEP 11 PEX（`ut_pex`）收发。
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -241,7 +242,11 @@ async fn run_peer_session(
     };
     let (mut reader, mut writer) = stream.into_split();
     let handshake_result = timeout(config.handshake_timeout, async {
-        let own = Handshake::new(metainfo.info_hash, own_peer_id);
+        let mut own = Handshake::new(metainfo.info_hash, own_peer_id);
+        if config.pex_enabled {
+            // BEP 10：置扩展协议位（reserved[5] |= 0x10），随后发送扩展握手声明 ut_pex。
+            own.reserved[5] |= 0x10;
+        }
         writer.write_all(&own.encode()).await?;
         writer.flush().await?;
         handshake::read_handshake(&mut reader, &metainfo.info_hash, &own_peer_id).await
@@ -289,7 +294,26 @@ async fn run_peer_session(
             .await;
         return PeerCloseKind::Disconnected;
     }
-
+    // 扩展握手（BEP 10，id 0）：声明本端接收 ut_pex 的扩展 id。
+    if config.pex_enabled
+        && send_peer_message(
+            &mut writer,
+            &Message::Extended {
+                id: 0,
+                payload: crate::pex::build_extension_handshake(),
+            },
+            write_timeout,
+        )
+        .await
+        .is_err()
+    {
+        let _ = piece_cmd_tx
+            .send(PieceCommand::UnregisterPeer { peer })
+            .await;
+        return PeerCloseKind::Disconnected;
+    }
+    // 对端声明接收 ut_pex 时使用的扩展消息 id（来自对端扩展握手）。
+    let mut remote_ut_pex_id: Option<u8> = None;
     let mut peer_choking = true;
     let mut in_flight: HashMap<BlockRequest, Instant> = HashMap::new();
     let mut last_received = Instant::now();
@@ -358,6 +382,18 @@ async fn run_peer_session(
                                 index: request.index,
                                 begin: request.begin,
                                 length: request.length,
+                            };
+                            if send_peer_message(&mut writer, &message, write_timeout).await.is_err() {
+                                break 'outer PeerCloseKind::Disconnected;
+                            }
+                        }
+                    }
+                    Some(PeerDirective::SendPex { added }) => {
+                        // 仅当对端声明了 ut_pex 时才发送；发送给对端声明的扩展 id。
+                        if let Some(remote_id) = remote_ut_pex_id {
+                            let message = Message::Extended {
+                                id: remote_id,
+                                payload: crate::pex::encode_pex(&added),
                             };
                             if send_peer_message(&mut writer, &message, write_timeout).await.is_err() {
                                 break 'outer PeerCloseKind::Disconnected;
@@ -453,10 +489,29 @@ async fn run_peer_session(
                             }
                         }
                     }
+                    Message::Extended { id: 0, payload } => {
+                        // 对端扩展握手（BEP 10）：记录对端接收 ut_pex 的扩展 id。
+                        if let Ok(parsed) = crate::magnet::parse_extension_handshake(&payload) {
+                            remote_ut_pex_id = parsed.ut_pex_id;
+                        }
+                    }
+                    Message::Extended { id, payload }
+                        if config.pex_enabled && id == crate::pex::OUR_UT_PEX_ID =>
+                    {
+                        // 对端发来的 PEX（BEP 11）：解析新增 peer，上报引擎加入候选并拨号。
+                        if let Ok(parsed) = crate::pex::parse_pex(&payload) {
+                            if !parsed.added.is_empty() {
+                                let _ = event_tx.send(PeerEvent::PeersDiscovered {
+                                    peer,
+                                    peers: parsed.added,
+                                });
+                            }
+                        }
+                    }
+                    Message::Extended { .. } => {}
                     Message::Request { .. }
                     | Message::Cancel { .. }
                     | Message::Port { .. }
-                    | Message::Extended { .. }
                     | Message::KeepAlive
                     | Message::Unknown { .. } => {}
                 }

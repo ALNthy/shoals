@@ -114,6 +114,12 @@ struct DownloadArgs {
     /// 下载完成后继续做种（端口保持监听，Ctrl-C 退出）
     #[arg(long)]
     seed: bool,
+    /// 启用 DHT（BEP 5）的 UDP 监听端口（0 表示由系统分配随机端口）
+    #[arg(long)]
+    dht_port: Option<u16>,
+    /// DHT bootstrap 节点地址（可重复指定；给出即启用 DHT，未给 --dht-port 时用随机端口）
+    #[arg(long = "dht-bootstrap", value_name = "ADDR")]
+    dht_bootstrap: Vec<SocketAddr>,
 }
 
 fn main() -> ExitCode {
@@ -290,12 +296,15 @@ fn render_probe_human(result: &ProbeResult) -> String {
     out
 }
 
-/// `btd download`：下载 `.torrent` 或 `magnet:` 链接到输出目录（M5：多 peer/多文件/续传；M8：入站+做种；M9：magnet）。
+/// `btd download`：下载 `.torrent` 或 `magnet:` 链接到输出目录（M5：多 peer/多文件/续传；M8：入站+做种；M9：magnet；M10：DHT/UDP tracker/PEX）。
 ///
 /// `<torrent>` 位置参数既可以是 `.torrent` 文件路径，也可以是以 `magnet:` 开头的磁力链接：
 /// 磁力链接先用 BEP 9/10（ut_metadata）从 `--peer` / tracker 的 peer 拉取并校验 info 字节，
 /// 重建的 `.torrent` 保存到 `<out>/<name>.torrent`，随后走相同的下载流程。
-/// 候选 peer 来自 `--peer` 与 tracker announce；由 [`TorrentEngine`] 完成下载。
+/// 候选 peer 来自 `--peer`、tracker announce（HTTP(S) 与 UDP）以及启用时的 DHT；
+/// 由 [`TorrentEngine`] 完成下载，出站连接默认启用 PEX（BEP 11）收发。
+/// `--dht-port` 或 `--dht-bootstrap` 任一给出即启用 DHT（未给端口时随机端口，监听端口记录在
+/// 日志字段 `dht_port` 中）；tracker 支持 `udp://` 地址（BEP 15）。
 /// 始终在 `--port`（默认 6881，0 为随机）监听入站连接；`--seed` 时下载完成后保持做种直到
 /// Ctrl-C（Ctrl-C 退出时 announce stopped，退出码 0）。
 /// 已有输出文件时先重校验（续传）；非做种模式下 Ctrl-C 取消下载（已落盘的 piece 保留）。
@@ -333,11 +342,20 @@ fn cmd_download(args: &DownloadArgs) -> Result<()> {
         metainfo::from_bytes(&bytes)?
     };
     let seeding = args.seed;
+    // 给出 --dht-port 或 --dht-bootstrap 任一即启用 DHT（BEP 5，M10）。
+    let dht = if args.dht_port.is_some() || !args.dht_bootstrap.is_empty() {
+        let mut dht = btd_core::dht::DhtConfig::new(args.dht_port.unwrap_or(0));
+        dht.bootstrap = args.dht_bootstrap.clone();
+        Some(dht)
+    } else {
+        None
+    };
     let config = EngineConfig {
         peer_id: tracker::generate_peer_id(),
         extra_peers: args.peers.clone(),
         listen_port: Some(args.port),
         seed_after_complete: args.seed,
+        dht,
         ..EngineConfig::default()
     };
     let stats: DownloadStats = runtime.block_on(async {

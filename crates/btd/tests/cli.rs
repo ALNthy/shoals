@@ -1359,3 +1359,103 @@ fn download_invalid_magnet_exits_1_with_error() {
         "stderr 应包含 error: 行：\n{stderr}"
     );
 }
+
+// ---------- M10：DHT（BEP 5）/ UDP tracker（BEP 15）/ PEX（BEP 11） ----------
+
+#[test]
+fn download_two_processes_interoperate_via_dht_only() {
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    let data = sample_data(40000); // 3 个 piece
+    let torrent_bytes = build_real_torrent("dht.bin", &data, 16384);
+    let dir = tempfile::tempdir().expect("创建临时目录失败");
+    let seed_dir = dir.path().join("seed");
+    let leech_dir = dir.path().join("leech");
+    std::fs::create_dir_all(&seed_dir).expect("创建种子目录失败");
+    // 预置完整数据：A 启动后直接进入做种。
+    std::fs::write(seed_dir.join("dht.bin"), &data).expect("写入预置文件失败");
+    let torrent_path = write_torrent(&dir, "dht.torrent", &torrent_bytes);
+
+    // A：做种 + DHT（随机 BT 端口与随机 DHT 端口）。
+    let mut child_a = Command::new(env!("CARGO_BIN_EXE_btd"))
+        .args([
+            "download",
+            &torrent_path,
+            "--out",
+            seed_dir.to_str().expect("路径应为 UTF-8"),
+            "--port",
+            "0",
+            "--seed",
+            "--dht-port",
+            "0",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("启动做种进程失败");
+
+    // 从 stderr 日志中解析 DHT 实际监听端口（--dht-port 0 由系统分配）。
+    let stderr = child_a.stderr.take().expect("应捕获 stderr");
+    let (line_tx, line_rx) = mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        let reader = BufReader::new(stderr);
+        for line in reader.lines().map_while(Result::ok) {
+            if line_tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut dht_port: Option<u16> = None;
+    while Instant::now() < deadline && dht_port.is_none() {
+        match line_rx.recv_timeout(Duration::from_millis(200)) {
+            Ok(line) => {
+                if let Some(pos) = line.find("dht_port=") {
+                    let digits: String = line[pos + 9..]
+                        .chars()
+                        .take_while(|c| c.is_ascii_digit())
+                        .collect();
+                    if let Ok(value) = digits.parse::<u16>() {
+                        dht_port = Some(value);
+                    }
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    let dht_port = dht_port.expect("未在 10 秒内从日志中看到 DHT 端口（dht_port=<n>）");
+    // 等 A 完成首次 DHT 本地登记（否则 B 的首轮 get_peers 可能查不到）。
+    std::thread::sleep(Duration::from_millis(200));
+
+    // B：空目录、无 --peer、无 tracker，仅 --dht-bootstrap 指向 A 的 DHT 端口。
+    let output_b = Command::new(env!("CARGO_BIN_EXE_btd"))
+        .args([
+            "download",
+            &torrent_path,
+            "--out",
+            leech_dir.to_str().expect("路径应为 UTF-8"),
+            "--port",
+            "0",
+            "--dht-bootstrap",
+            &format!("127.0.0.1:{dht_port}"),
+        ])
+        .output()
+        .expect("运行下载进程失败");
+    let _ = child_a.kill();
+    let _ = child_a.wait();
+    assert!(
+        output_b.status.success(),
+        "B 应仅靠 DHT 完成下载：status={:?}\nstdout={}\nstderr={}",
+        output_b.status,
+        String::from_utf8_lossy(&output_b.stdout),
+        String::from_utf8_lossy(&output_b.stderr)
+    );
+    assert_eq!(
+        std::fs::read(leech_dir.join("dht.bin")).expect("读回下载文件失败"),
+        data
+    );
+}

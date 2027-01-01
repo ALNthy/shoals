@@ -176,6 +176,30 @@ pub enum TrackerError {
         /// 具体原因。
         reason: &'static str,
     },
+    /// 无效的 UDP tracker URL（scheme 或 host:port 解析失败）。
+    #[error("无效的 UDP tracker URL：{url}")]
+    InvalidUdpUrl {
+        /// 原始 URL。
+        url: String,
+    },
+    /// 网络请求 IO 错误（UDP 路径使用）。
+    #[error("网络请求失败：{0}")]
+    Io(#[from] std::io::Error),
+    /// UDP tracker 请求超时（重试后仍无响应）。
+    #[error("UDP tracker 请求超时")]
+    UdpTimeout,
+    /// UDP tracker 返回 `action=3` 错误包。
+    #[error("UDP tracker 返回错误：{message}")]
+    UdpTrackerError {
+        /// tracker 给出的错误文本。
+        message: String,
+    },
+    /// UDP tracker 响应格式无效。
+    #[error("UDP tracker 响应无效：{reason}")]
+    UdpResponse {
+        /// 具体原因。
+        reason: &'static str,
+    },
 }
 
 impl TrackerError {

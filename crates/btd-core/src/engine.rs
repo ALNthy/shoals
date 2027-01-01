@@ -2,7 +2,7 @@
 //!
 //! 结构（`docs/plan.md` §3.3）：
 //! - **主循环**（[`TorrentEngine::run`]）：驱动拨号（[`PeerManager`]）、处理 piece/peer/tracker 事件、
-//!   响应取消令牌；
+//!   响应取消令牌；M10 起还接收 DHT（BEP 5）发现的 peer 并周期通过 PEX（BEP 11）分享已知候选；
 //! - **tracker 任务**：本轮 announce（`event=started`）→ 按 interval 周期 announce → 完成时
 //!   `completed` → 结束时 `stopped`；全部 tracker 失败则报告并退出；
 //! - **每连接一个 peer 任务**（`peer::conn::run_peer_task`）：握手、interested/unchoke、
@@ -105,6 +105,12 @@ pub struct EngineConfig {
     pub announce_timeout: Duration,
     /// 覆盖 tracker 返回的 announce 间隔（仅用于测试缩短周期）。
     pub announce_interval_override: Option<Duration>,
+    /// DHT（BEP 5，M10）配置；`None` 表示不启用 DHT。
+    pub dht: Option<crate::dht::DhtConfig>,
+    /// 是否启用 PEX（BEP 11 `ut_pex`，M10）：出站连接声明并收发 PEX，主循环周期分享已知 peer。
+    pub pex_enabled: bool,
+    /// PEX 发送周期。
+    pub pex_interval: Duration,
 }
 
 impl Default for EngineConfig {
@@ -135,6 +141,9 @@ impl Default for EngineConfig {
             max_backoff: MAX_BACKOFF,
             announce_timeout: tracker::DEFAULT_ANNOUNCE_TIMEOUT,
             announce_interval_override: None,
+            dht: None,
+            pex_enabled: true,
+            pex_interval: Duration::from_secs(60),
         }
     }
 }
@@ -233,6 +242,9 @@ pub enum EngineError {
         #[source]
         source: std::io::Error,
     },
+    /// 启动 DHT 失败（UDP 端口绑定失败等）。
+    #[error("DHT 错误：{0}")]
+    Dht(String),
     /// 某个 piece 的校验失败次数达到上限。
     #[error("piece {index} 校验失败次数过多（已重试 {attempts} 次）")]
     PieceFailed {
@@ -332,6 +344,11 @@ pub(crate) enum PieceEvent {
 pub(crate) enum PeerDirective {
     /// 取消某个在途请求（endgame 去重或租约到期）。
     Cancel(BlockRequest),
+    /// 向对端发送 PEX（BEP 11）新增 peer 列表（对端未声明 `ut_pex` 时忽略）。
+    SendPex {
+        /// 新增 peer 地址。
+        added: Vec<SocketAddr>,
+    },
     /// 断开连接并退出任务。
     Shutdown,
 }
@@ -364,6 +381,13 @@ pub(crate) enum PeerEvent {
         addr: SocketAddr,
         /// 结束原因。
         kind: PeerCloseKind,
+    },
+    /// 对端通过 PEX（BEP 11）通告了新的 peer 地址。
+    PeersDiscovered {
+        /// 提供列表的 peer 标识。
+        peer: PeerId,
+        /// 新增 peer 地址。
+        peers: Vec<SocketAddr>,
     },
 }
 
@@ -558,7 +582,11 @@ impl TorrentEngine {
     ///   request、tracker 继续周期 announce）直到被取消，取消时返回 `Ok(stats)`。
     /// - tracker（若有）在开始时 announce `event=started`，按 interval 周期 announce，
     ///   完成时 announce `completed`，结束时 announce `stopped`。
-    /// - 全部 tracker 失败且没有可用候选时返回 [`EngineError::NoPeers`]，不会挂起。
+    /// - 全部 tracker 失败且没有可用候选时返回 [`EngineError::NoPeers`]，不会挂起
+    ///   （启用 DHT 时继续等待 DHT 发现的 peer，不触发该错误）。
+    /// - `config.dht` 为 `Some` 时启动 DHT 节点（UDP 服务 + 周期 lookup/announce），发现的 peer
+    ///   作为候选加入拨号；`config.pex_enabled` 时出站连接声明 `ut_pex` 并在 `pex_interval`
+    ///   周期把已知候选分享给对端，对端发来的 PEX 列表也会加入候选。
     /// - 非做种状态下被取消（或出错）时向所有 peer 发送断开指令并尽力 announce `stopped`，
     ///   已落盘的 piece 保留，下一次 `new` 会重校验并跳过它们（续传）。
     pub async fn run(&self, cancel: CancellationToken) -> Result<DownloadStats, EngineError> {
@@ -625,6 +653,41 @@ impl TorrentEngine {
         };
         let accept_enabled = accept_task.is_some();
         let mut accept_task = accept_task;
+
+        // ---- DHT（可选，BEP 5，M10）：UDP 服务 + 周期 lookup / announce ----
+        // 通告给 DHT 的 peer 地址使用本机 BT 监听端口（127.0.0.1 仅适用于本机验证）。
+        let mut dht_peers_rx: Option<mpsc::UnboundedReceiver<Vec<SocketAddr>>> = None;
+        let mut dht_cancel: Option<CancellationToken> = None;
+        // 保活：持有通道发送端与任务句柄，DHT 任务在被取消前不会因通道关闭而退出。
+        let mut _dht_keepalive: Option<(
+            mpsc::UnboundedSender<Vec<SocketAddr>>,
+            crate::dht::DhtHandle,
+        )> = None;
+        if let Some(dht_config) = self.config.dht.clone() {
+            let (peers_tx, peers_rx) = mpsc::unbounded_channel::<Vec<SocketAddr>>();
+            let token = CancellationToken::new();
+            let announce_peer = SocketAddr::from(([127, 0, 0, 1], claimed_port));
+            let handle = match crate::dht::spawn_dht(
+                dht_config,
+                self.metainfo.info_hash,
+                announce_peer,
+                peers_tx.clone(),
+                token.clone(),
+            )
+            .await
+            {
+                Ok(handle) => handle,
+                Err(err) => {
+                    if let Some(accept) = &accept_task {
+                        accept.abort();
+                    }
+                    return Err(EngineError::Dht(err.to_string()));
+                }
+            };
+            dht_peers_rx = Some(peers_rx);
+            dht_cancel = Some(token);
+            _dht_keepalive = Some((peers_tx, handle));
+        }
 
         // ---- 通道与任务 ----
         let (piece_cmd_tx, piece_cmd_rx) = mpsc::channel::<PieceCommand>(256);
@@ -707,6 +770,9 @@ impl TorrentEngine {
         let mut ticker = tokio::time::interval(self.config.scheduler_tick);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         ticker.tick().await; // 第一次 tick 立即触发，先消费掉
+        let mut pex_ticker = tokio::time::interval(self.config.pex_interval);
+        pex_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        pex_ticker.tick().await; // 第一次立即触发，跳过
 
         loop {
             // 做种后不再发起新的出站拨号。
@@ -748,14 +814,16 @@ impl TorrentEngine {
                 }
             }
 
-            // 没有任何连接、没有可再拨的候选、tracker 也不会再提供候选 → 失败返回，不挂起
-            // （做种阶段已有完整数据，不适用此检查）。
+            // 没有任何连接、没有可再拨的候选、tracker 不会再提供候选且未启用 DHT → 失败返回，
+            // 不挂起（做种阶段已有完整数据，不适用此检查；启用 DHT 时继续等待 DHT 发现 peer）。
             if !seeding
                 && manager.active_count() == 0
                 && !manager.has_future_candidates()
                 && !tracker_alive
+                && dht_cancel.is_none()
             {
                 stop_all_connections(&peers, &inbound_peers, &mut accept_task);
+                stop_dht(&dht_cancel);
                 stop_tracker(&mut tracker_cmd_tx, &mut tracker_handle, false).await;
                 actor_handle.abort();
                 return Err(EngineError::NoPeers);
@@ -765,6 +833,7 @@ impl TorrentEngine {
                 biased;
                 _ = cancel.cancelled() => {
                     stop_all_connections(&peers, &inbound_peers, &mut accept_task);
+                    stop_dht(&dht_cancel);
                     stop_tracker(&mut tracker_cmd_tx, &mut tracker_handle, false).await;
                     actor_handle.abort();
                     if seeding {
@@ -847,6 +916,7 @@ impl TorrentEngine {
                 event = piece_event_rx.recv() => {
                     let Some(event) = event else {
                         stop_all_connections(&peers, &inbound_peers, &mut accept_task);
+                        stop_dht(&dht_cancel);
                         stop_tracker(&mut tracker_cmd_tx, &mut tracker_handle, false).await;
                         return Err(EngineError::Internal("PieceManager 意外退出".to_string()));
                     };
@@ -866,6 +936,7 @@ impl TorrentEngine {
                             }
                             if exhausted {
                                 stop_all_connections(&peers, &inbound_peers, &mut accept_task);
+                                stop_dht(&dht_cancel);
                                 stop_tracker(&mut tracker_cmd_tx, &mut tracker_handle, false).await;
                                 return Err(EngineError::PieceFailed { index, attempts });
                             }
@@ -885,6 +956,7 @@ impl TorrentEngine {
                                 continue;
                             }
                             stop_all_connections(&peers, &inbound_peers, &mut accept_task);
+                            stop_dht(&dht_cancel);
                             stop_tracker(&mut tracker_cmd_tx, &mut tracker_handle, true).await;
                             let pieces = self.metainfo.piece_count;
                             let resumed = self.resumed_pieces;
@@ -898,6 +970,7 @@ impl TorrentEngine {
                         }
                         PieceEvent::Fatal(message) => {
                             stop_all_connections(&peers, &inbound_peers, &mut accept_task);
+                            stop_dht(&dht_cancel);
                             stop_tracker(&mut tracker_cmd_tx, &mut tracker_handle, false).await;
                             return Err(EngineError::Internal(message));
                         }
@@ -939,6 +1012,38 @@ impl TorrentEngine {
                                 }
                             }
                             tracing::debug!(info_hash = %info_hash_hex, peer = %addr, ?kind, "peer 连接结束");
+                        }
+                        PeerEvent::PeersDiscovered { peer, peers: found } => {
+                            tracing::info!(info_hash = %info_hash_hex, peer, count = found.len(), "收到 PEX peer 列表");
+                            if !seeding && !found.is_empty() {
+                                manager.add_peers(found);
+                            }
+                        }
+                    }
+                }
+                found = recv_dht_peers(&mut dht_peers_rx) => {
+                    match found {
+                        Some(found) => {
+                            if !seeding && !found.is_empty() {
+                                tracing::debug!(info_hash = %info_hash_hex, count = found.len(), "DHT 发现 peer");
+                                manager.add_peers(found);
+                            }
+                        }
+                        // 通道关闭（DHT 任务已退出）：之后该分支永远挂起。
+                        None => dht_peers_rx = None,
+                    }
+                }
+                _ = pex_ticker.tick(), if self.config.pex_enabled && !seeding && !peers.is_empty() => {
+                    // 周期把已知候选（排除对端自身）通过 PEX 分享给每个出站 peer。
+                    let known = manager.known_addresses();
+                    for runtime in peers.values() {
+                        let added: Vec<SocketAddr> = known
+                            .iter()
+                            .copied()
+                            .filter(|addr| *addr != runtime.addr)
+                            .collect();
+                        if !added.is_empty() {
+                            let _ = runtime.directive_tx.send(PeerDirective::SendPex { added });
                         }
                     }
                 }
@@ -1007,6 +1112,23 @@ fn stop_all_connections(
     }
     if let Some(handle) = accept_task.take() {
         handle.abort();
+    }
+}
+
+/// 取消 DHT 任务（若启用）。
+fn stop_dht(cancel: &Option<CancellationToken>) {
+    if let Some(token) = cancel {
+        token.cancel();
+    }
+}
+
+/// 等待 DHT 发现的 peer 列表；未启用 DHT（`rx` 为 `None`）时永远挂起。
+async fn recv_dht_peers(
+    rx: &mut Option<mpsc::UnboundedReceiver<Vec<SocketAddr>>>,
+) -> Option<Vec<SocketAddr>> {
+    match rx.as_mut() {
+        Some(rx) => rx.recv().await,
+        None => std::future::pending().await,
     }
 }
 
@@ -1157,10 +1279,15 @@ async fn announce_round(
 ) -> (Vec<SocketAddr>, bool, Option<u64>) {
     let mut set = tokio::task::JoinSet::new();
     for url in trackers {
-        let client = client.clone();
         let url = url.clone();
         let params = params.clone();
-        set.spawn(async move { tracker::announce(&client, &url, &params, timeout).await });
+        if crate::udp_tracker::is_udp_scheme(&url) {
+            // BEP 15：UDP tracker 走 connect + announce。
+            set.spawn(async move { crate::udp_tracker::announce(&url, &params, timeout).await });
+        } else {
+            let client = client.clone();
+            set.spawn(async move { tracker::announce(&client, &url, &params, timeout).await });
+        }
     }
     let mut peers: Vec<SocketAddr> = Vec::new();
     let mut seen: HashSet<SocketAddr> = HashSet::new();
@@ -1364,6 +1491,10 @@ mod tests {
         response_delay: Duration,
         /// 只宣告/提供这些 piece（None 表示全部）。
         available_pieces: Option<Vec<u32>>,
+        /// 发送扩展握手（BEP 10，声明 ut_pex id = 1）。
+        send_ext_handshake: bool,
+        /// 发送 PEX 消息（BEP 11，使用客户端声明的接收 id）通告这些 peer。
+        send_pex_added: Option<Vec<SocketAddr>>,
     }
 
     /// mock 做种端的统计。
@@ -1375,6 +1506,8 @@ mod tests {
         haves: Vec<u32>,
         /// 接受的连接数。
         connections: usize,
+        /// 收到的扩展消息 (id, payload)。
+        ext_received: Vec<(u8, Vec<u8>)>,
     }
 
     /// 启动 mock 做种端（127.0.0.1:0；接受多次连接），返回地址与统计。
@@ -1447,6 +1580,31 @@ mod tests {
         {
             return;
         }
+        if behavior.send_ext_handshake {
+            let payload =
+                Node::dict(vec![("m", Node::dict(vec![("ut_pex", Node::integer(1))]))]).encode();
+            if message::write_message(&mut stream, &Message::Extended { id: 0, payload })
+                .await
+                .is_err()
+            {
+                return;
+            }
+        }
+        if let Some(added) = &behavior.send_pex_added {
+            let payload = crate::pex::encode_pex(added);
+            if message::write_message(
+                &mut stream,
+                &Message::Extended {
+                    id: crate::pex::OUR_UT_PEX_ID,
+                    payload,
+                },
+            )
+            .await
+            .is_err()
+            {
+                return;
+            }
+        }
         if behavior.send_unsolicited {
             // 越界与未请求的块：客户端应忽略且不 panic。
             let _ = message::write_message(
@@ -1482,6 +1640,9 @@ mod tests {
                 }
                 Message::Have { index } => {
                     stats.lock().expect("锁").haves.push(index);
+                }
+                Message::Extended { id, payload } => {
+                    stats.lock().expect("锁").ext_received.push((id, payload));
                 }
                 Message::Request {
                     index,
@@ -2013,6 +2174,78 @@ mod tests {
         );
         assert!(!stats_slow.lock().expect("锁").requests.is_empty());
         assert!(!stats_fast.lock().expect("锁").requests.is_empty());
+    }
+
+    // ---------- M10：PEX（BEP 11） ----------
+
+    #[tokio::test]
+    async fn pex_discovered_peer_is_dialed_and_used() {
+        let data = sample_data(40000); // 3 个 piece，各 1 块
+        let meta = make_metainfo(16384, &data);
+        // P2：正常做种，只能通过 PEX 地址被发现；P1：无数据，只发送扩展握手与 PEX 通告 P2。
+        let (addr_good, stats_good) = spawn_mock_seeder(
+            meta.clone(),
+            Arc::new(data.clone()),
+            MockBehavior::default(),
+        )
+        .await;
+        let behavior_relay = MockBehavior {
+            available_pieces: Some(Vec::new()),
+            send_ext_handshake: true,
+            send_pex_added: Some(vec![addr_good]),
+            ..MockBehavior::default()
+        };
+        let (addr_relay, _stats_relay) =
+            spawn_mock_seeder(meta.clone(), Arc::new(data.clone()), behavior_relay).await;
+        let dir = tempfile::tempdir().expect("创建临时目录失败");
+        let stats = run_engine(meta, dir.path(), test_config(vec![addr_relay]))
+            .await
+            .expect("应通过 PEX 发现 peer 并完成下载");
+        assert_eq!(stats.downloaded_pieces, 3);
+        assert_eq!(
+            std::fs::read(dir.path().join("file.bin")).expect("读回文件失败"),
+            data
+        );
+        assert!(
+            !stats_good.lock().expect("锁").requests.is_empty(),
+            "P2 应被拨号并请求数据"
+        );
+    }
+
+    #[tokio::test]
+    async fn pex_sends_known_peers_to_supporting_peer() {
+        let data = sample_data(40000); // 3 个 piece，各 1 块
+        let meta = make_metainfo(16384, &data);
+        // P2：慢速做种提供全部数据（让连接存活超过 PEX 周期）；
+        // P1：无数据但声明 ut_pex（id = 1），应收到引擎发来的已知 peer（含 P2）。
+        let behavior_slow = MockBehavior {
+            response_delay: Duration::from_millis(60),
+            ..MockBehavior::default()
+        };
+        let (addr_good, _stats_good) =
+            spawn_mock_seeder(meta.clone(), Arc::new(data.clone()), behavior_slow).await;
+        let behavior_support = MockBehavior {
+            available_pieces: Some(Vec::new()),
+            send_ext_handshake: true,
+            ..MockBehavior::default()
+        };
+        let (addr_support, stats_support) =
+            spawn_mock_seeder(meta.clone(), Arc::new(data.clone()), behavior_support).await;
+        let dir = tempfile::tempdir().expect("创建临时目录失败");
+        let mut config = test_config(vec![addr_support, addr_good]);
+        config.pex_interval = Duration::from_millis(20);
+        let stats = run_engine(meta, dir.path(), config)
+            .await
+            .expect("下载应成功");
+        assert_eq!(stats.downloaded_pieces, 3);
+        let guard = stats_support.lock().expect("锁");
+        let saw_good = guard.ext_received.iter().any(|(id, payload)| {
+            *id == 1
+                && crate::pex::parse_pex(payload)
+                    .map(|pex| pex.added.contains(&addr_good))
+                    .unwrap_or(false)
+        });
+        assert!(saw_good, "引擎应向声明 ut_pex 的对端发送含 P2 的 PEX 列表");
     }
 
     // ---------- tracker ----------
@@ -2654,5 +2887,67 @@ mod tests {
             .await
             .expect("做种退出超时")
             .expect("任务不应 panic");
+    }
+
+    // ---------- M10：DHT（BEP 5） ----------
+
+    /// 预选一个空闲的本地 UDP 端口（绑定后立即释放）。
+    fn pick_free_udp_port() -> u16 {
+        let socket = std::net::UdpSocket::bind(("127.0.0.1", 0)).expect("绑定失败");
+        socket.local_addr().expect("获取地址失败").port()
+    }
+
+    #[tokio::test]
+    async fn two_engines_download_via_dht_only() {
+        let data = sample_data(40000); // 3 个 piece，各 1 块
+        let meta = make_metainfo(16384, &data);
+
+        // A：预置完整数据并做种（监听入站端口 + DHT 监听）；没有任何 tracker / extra peer。
+        let seed_dir = tempfile::tempdir().expect("创建临时目录失败");
+        std::fs::write(seed_dir.path().join("file.bin"), &data).expect("写入预置文件失败");
+        let seed_port = pick_free_port();
+        let dht_port_a = pick_free_udp_port();
+        let mut config_a = test_config(Vec::new());
+        config_a.peer_id = [0x71u8; 20]; // 与下载端 peer_id 不同（否则判为连接到自己）
+        config_a.listen_port = Some(seed_port);
+        config_a.seed_after_complete = true;
+        let mut dht_a = crate::dht::DhtConfig::new(dht_port_a);
+        dht_a.lookup_interval = Duration::from_millis(100);
+        dht_a.request_timeout = Duration::from_millis(500);
+        config_a.dht = Some(dht_a);
+        let engine_a = TorrentEngine::new(meta.clone(), seed_dir.path(), config_a)
+            .await
+            .expect("创建做种引擎失败");
+        let cancel_a = CancellationToken::new();
+        let cancel_a_run = cancel_a.clone();
+        let seed_task = tokio::spawn(async move { engine_a.run(cancel_a_run).await });
+        let seed_addr: SocketAddr = ([127, 0, 0, 1], seed_port).into();
+        wait_port_ready(seed_addr).await;
+        // 等 A 的 DHT 客户端完成首次本地登记（announce_peer 到自身 peer store）。
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        // B：空目录、无 tracker、无 extra peer，仅通过 DHT bootstrap 发现 A。
+        let leech_dir = tempfile::tempdir().expect("创建临时目录失败");
+        let mut config_b = test_config(Vec::new());
+        let mut dht_b = crate::dht::DhtConfig::new(0);
+        dht_b.bootstrap = vec![SocketAddr::from(([127, 0, 0, 1], dht_port_a))];
+        dht_b.lookup_interval = Duration::from_millis(100);
+        dht_b.request_timeout = Duration::from_millis(500);
+        config_b.dht = Some(dht_b);
+        let stats_b = run_engine(meta, leech_dir.path(), config_b)
+            .await
+            .expect("应仅靠 DHT 发现种子并完成下载");
+        assert_eq!(stats_b.downloaded_pieces, 3);
+        assert_eq!(
+            std::fs::read(leech_dir.path().join("file.bin")).expect("读回文件失败"),
+            data
+        );
+
+        cancel_a.cancel();
+        let result_a = tokio::time::timeout(Duration::from_secs(5), seed_task)
+            .await
+            .expect("做种退出超时")
+            .expect("任务不应 panic");
+        assert!(result_a.is_ok(), "做种取消应返回 Ok：{result_a:?}");
     }
 }

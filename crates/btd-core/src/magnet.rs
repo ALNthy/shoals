@@ -272,6 +272,9 @@ pub struct ExtensionHandshake {
     /// 对端在 `m` 中为 `ut_metadata` 分配的扩展消息 id（我们发给对端时使用）；
     /// 对端未声明 `ut_metadata` 时为 `None`。
     pub ut_metadata_id: Option<u8>,
+    /// 对端在 `m` 中为 `ut_pex` 分配的扩展消息 id（M10 PEX，我们发给对端时使用）；
+    /// 对端未声明 `ut_pex` 时为 `None`。
+    pub ut_pex_id: Option<u8>,
     /// 对端拥有的 metadata（info 字典）总字节数。
     pub metadata_size: Option<usize>,
 }
@@ -302,14 +305,16 @@ pub fn build_extension_handshake(metadata_size: Option<usize>) -> Vec<u8> {
 
 /// 解析对端扩展握手负载。
 ///
-/// 必须是 bencode 字典；`m.ut_metadata` 若存在则必须是 1..=255 的整数；
-/// `metadata_size` 若存在则必须在 `1..=MAX_TORRENT_SIZE` 内；未知字段忽略。
+/// 必须是 bencode 字典；`m.ut_metadata` 与 `m.ut_pex` 若存在则必须是 1..=255 的整数
+/// （0 保留给扩展握手本身）；`metadata_size` 若存在则必须在 `1..=MAX_TORRENT_SIZE` 内；
+/// 未知字段忽略。
 pub fn parse_extension_handshake(payload: &[u8]) -> Result<ExtensionHandshake, String> {
     let root = bencode::parse(payload).map_err(|err| format!("扩展握手不是合法 bencode：{err}"))?;
     if root.as_dict().is_none() {
         return Err("扩展握手必须是字典".to_string());
     }
     let mut ut_metadata_id = None;
+    let mut ut_pex_id = None;
     if let Some(m) = root.get(b"m") {
         if m.as_dict().is_none() {
             return Err("扩展握手的 m 必须是字典".to_string());
@@ -322,6 +327,15 @@ pub fn parse_extension_handshake(payload: &[u8]) -> Result<ExtensionHandshake, S
                 return Err("m.ut_metadata 的 id 应为 1..=255".to_string());
             }
             ut_metadata_id = Some(id as u8);
+        }
+        if let Some(node) = m.get(b"ut_pex") {
+            let id = node
+                .as_integer()
+                .ok_or_else(|| "m.ut_pex 必须是整数".to_string())?;
+            if !(1..=255).contains(&id) {
+                return Err("m.ut_pex 的 id 应为 1..=255".to_string());
+            }
+            ut_pex_id = Some(id as u8);
         }
     }
     let metadata_size = match root.get(b"metadata_size") {
@@ -338,6 +352,7 @@ pub fn parse_extension_handshake(payload: &[u8]) -> Result<ExtensionHandshake, S
     };
     Ok(ExtensionHandshake {
         ut_metadata_id,
+        ut_pex_id,
         metadata_size,
     })
 }

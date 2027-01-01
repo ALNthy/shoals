@@ -140,6 +140,15 @@ impl PeerManager {
             .is_some_and(|candidate| candidate.banned)
     }
 
+    /// 已知的候选地址（未拉黑；供 PEX 分享给对端）。
+    pub fn known_addresses(&self) -> Vec<SocketAddr> {
+        self.candidates
+            .iter()
+            .filter(|(_, candidate)| !candidate.banned)
+            .map(|(addr, _)| *addr)
+            .collect()
+    }
+
     /// 选出下一个可以拨号的候选：未拉黑、未活跃、退避到期且有空余名额。
     ///
     /// 选中后立即标记为活跃并占用一个并发名额；若之后连接失败需调用

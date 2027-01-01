@@ -6,14 +6,17 @@
 #![forbid(unsafe_code)]
 
 pub mod bencode;
+pub mod dht;
 pub mod engine;
 pub mod error;
 pub mod magnet;
 pub mod metainfo;
 pub mod peer;
+pub mod pex;
 pub mod piece;
 pub mod storage;
 pub mod tracker;
+pub mod udp_tracker;
 
 pub use error::{Error, Result};
 
