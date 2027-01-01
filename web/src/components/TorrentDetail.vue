@@ -1,0 +1,118 @@
+<script setup lang="ts">
+import { computed, ref, watch } from 'vue'
+import { ApiError, getTorrent, type TorrentDetail, type TorrentSummary } from '../api'
+import { formatBytes, formatPercent, formatSpeed, stateLabel } from '../format'
+
+const props = defineProps<{
+  torrentId: number
+  summary: TorrentSummary | null
+}>()
+
+/** 详情接口返回的文件列表等静态信息（进入页面时拉取一次）。 */
+const detail = ref<TorrentDetail | null>(null)
+const loading = ref(true)
+const notFound = ref(false)
+const loadError = ref<string | null>(null)
+
+// 实时的摘要优先来自 SSE 快照（props.summary）；快照尚未到达时退回详情接口返回的摘要。
+const live = computed<TorrentSummary | null>(() => props.summary ?? detail.value)
+
+async function load(id: number): Promise<void> {
+  loading.value = true
+  notFound.value = false
+  loadError.value = null
+  try {
+    detail.value = await getTorrent(id)
+  } catch (err) {
+    detail.value = null
+    if (err instanceof ApiError && err.code === 'not_found') {
+      notFound.value = true
+    } else {
+      loadError.value = err instanceof ApiError ? err.message : '加载失败'
+    }
+  } finally {
+    loading.value = false
+  }
+}
+
+watch(
+  () => props.torrentId,
+  (id) => {
+    void load(id)
+  },
+  { immediate: true },
+)
+</script>
+
+<template>
+  <section class="panel detail">
+    <a class="back" href="#/">← 返回列表</a>
+
+    <div v-if="notFound" class="empty">该 torrent 不存在或已被移除。</div>
+    <div v-else-if="loading && !live" class="empty">正在加载…</div>
+    <div v-else-if="loadError && !live" class="empty error-text">{{ loadError }}</div>
+
+    <template v-else-if="live">
+      <h2 class="detail-title">
+        {{ live.name }}
+        <span class="badge" :class="`state-${live.state}`">{{ stateLabel(live.state) }}</span>
+      </h2>
+      <p class="hash" :title="live.info_hash">{{ live.info_hash }}</p>
+
+      <div
+        class="progress big"
+        role="progressbar"
+        :aria-valuenow="Math.round(live.progress * 100)"
+        aria-valuemin="0"
+        aria-valuemax="100"
+      >
+        <div
+          class="progress-fill"
+          :class="{ done: live.state === 'done', failed: live.state === 'error' }"
+          :style="{ width: formatPercent(live.progress) }"
+        ></div>
+      </div>
+
+      <dl class="stats">
+        <div>
+          <dt>进度</dt>
+          <dd>{{ formatPercent(live.progress) }}</dd>
+        </div>
+        <div>
+          <dt>已下载 / 总量</dt>
+          <dd>{{ formatBytes(live.downloaded_bytes) }} / {{ formatBytes(live.total_bytes) }}</dd>
+        </div>
+        <div>
+          <dt>下载速率</dt>
+          <dd>{{ formatSpeed(live.down_bps) }}</dd>
+        </div>
+        <div>
+          <dt>上传速率</dt>
+          <dd>{{ formatSpeed(live.up_bps) }}</dd>
+        </div>
+        <div>
+          <dt>peer 数</dt>
+          <dd>{{ live.peers }}</dd>
+        </div>
+        <div>
+          <dt>状态</dt>
+          <dd>{{ stateLabel(live.state) }}</dd>
+        </div>
+      </dl>
+
+      <p v-if="live.error" class="row-error">错误：{{ live.error }}</p>
+
+      <h3 class="files-title">文件{{ detail ? `（${detail.files.length}）` : '' }}</h3>
+      <div v-if="loading && !detail" class="muted">正在加载文件列表…</div>
+      <ul v-else-if="detail" class="files">
+        <li v-for="file in detail.files" :key="file.path">
+          <span class="file-path">{{ file.path }}</span>
+          <span class="file-size">{{ formatBytes(file.length) }}</span>
+        </li>
+      </ul>
+    </template>
+
+    <div v-else-if="loading" class="empty">正在加载…</div>
+    <div v-else class="empty">torrent 不存在或已被移除。</div>
+  </section>
+</template>

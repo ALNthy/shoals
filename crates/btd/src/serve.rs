@@ -26,7 +26,8 @@ use anyhow::Context;
 use axum::extract::multipart::MultipartRejection;
 use axum::extract::rejection::{PathRejection, QueryRejection};
 use axum::extract::{DefaultBodyLimit, Multipart, Path as AxumPath, Query, Request, State};
-use axum::http::StatusCode;
+use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE};
+use axum::http::{HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
@@ -892,6 +893,32 @@ async fn host_origin_guard(request: Request, next: Next) -> Response {
     next.run(request).await
 }
 
+/// 静态资源缓存策略（`docs/plan.md` §3.6）：
+/// - `/assets/` 下的 hash 资源（Vite 构建产物）长缓存 `public, max-age=31536000, immutable`；
+/// - HTML（index.html 与 SPA 回退）`no-cache`，保证发版后能拿到新的资源引用。
+async fn cache_headers_guard(request: Request, next: Next) -> Response {
+    let path = request.uri().path().to_string();
+    let mut response = next.run(request).await;
+    if response.status() == StatusCode::OK {
+        let is_html = response
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|content_type| content_type.starts_with("text/html"));
+        if path.starts_with("/assets/") {
+            response.headers_mut().insert(
+                CACHE_CONTROL,
+                HeaderValue::from_static("public, max-age=31536000, immutable"),
+            );
+        } else if is_html {
+            response
+                .headers_mut()
+                .insert(CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+        }
+    }
+    response
+}
+
 /// `Host` 头是否指向本机（`localhost`、`127.0.0.1`、`[::1]`，可带数字端口）。
 fn host_allowed(value: &str) -> bool {
     let host = if let Some(rest) = value.strip_prefix('[') {
@@ -957,6 +984,7 @@ fn build_router(session: Session, web_dir: PathBuf) -> Router {
         .nest("/api/v1", api)
         .fallback_service(static_service)
         .layer(middleware::from_fn(host_origin_guard))
+        .layer(middleware::from_fn(cache_headers_guard))
 }
 
 #[cfg(test)]
@@ -1482,10 +1510,22 @@ mod tests {
         // 根路径 → index.html。
         let response = client.get(&server.base).send().await.expect("请求失败");
         assert_eq!(response.status(), 200);
+        let root_cache_control = response
+            .headers()
+            .get("cache-control")
+            .and_then(|value| value.to_str().ok())
+            .map(ToString::to_string);
         let body = response.text().await.expect("读取响应失败");
         assert!(body.contains("<html>index</html>"), "body：{body}");
 
-        // 静态资源。
+        // 根路径的 HTML 不缓存。
+        assert_eq!(
+            root_cache_control.as_deref(),
+            Some("no-cache"),
+            "index.html 应 no-cache"
+        );
+
+        // 静态资源（hash 资源长缓存）。
         let response = client
             .get(format!("{}/assets/app.js", server.base))
             .send()
@@ -1493,17 +1533,33 @@ mod tests {
             .expect("请求失败");
         assert_eq!(response.status(), 200);
         assert_eq!(
+            response
+                .headers()
+                .get("cache-control")
+                .and_then(|value| value.to_str().ok()),
+            Some("public, max-age=31536000, immutable"),
+            "hash 资源应长缓存"
+        );
+        assert_eq!(
             response.text().await.expect("读取响应失败"),
             "console.log('shoals');"
         );
 
-        // SPA 未知路径 → 回退 index.html。
+        // SPA 未知路径 → 回退 index.html（HTML 不缓存）。
         let response = client
             .get(format!("{}/torrents/42", server.base))
             .send()
             .await
             .expect("请求失败");
         assert_eq!(response.status(), 200);
+        assert_eq!(
+            response
+                .headers()
+                .get("cache-control")
+                .and_then(|value| value.to_str().ok()),
+            Some("no-cache"),
+            "SPA 回退的 index.html 应 no-cache"
+        );
         assert!(
             response
                 .text()

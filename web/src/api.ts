@@ -1,0 +1,220 @@
+// 与 `btd serve` 的 HTTP API 交互（`docs/plan.md` §3.5）：
+// - 类型定义与 `fetch` 封装（统一解析 `{code, message}` 错误）；
+// - SSE 订阅（`/api/v1/events`）：断线后按指数退避重连，并把连接状态回调给 UI。
+
+/** torrent 状态（与后端 `state` 字段一致）。 */
+export type TorrentState = 'queued' | 'verifying' | 'downloading' | 'done' | 'error'
+
+/** 摘要 DTO。 */
+export interface TorrentSummary {
+  id: number
+  name: string
+  info_hash: string
+  state: TorrentState
+  total_bytes: number
+  downloaded_bytes: number
+  progress: number
+  down_bps: number
+  up_bps: number
+  peers: number
+  error: string | null
+}
+
+/** 详情中的文件条目。 */
+export interface TorrentFile {
+  path: string
+  length: number
+}
+
+/** 详情 DTO：摘要 + 文件列表。 */
+export interface TorrentDetail extends TorrentSummary {
+  files: TorrentFile[]
+}
+
+/** `GET /api/v1/session` 响应。 */
+export interface SessionInfo {
+  version: string
+  default_out_dir: string
+}
+
+/** API 错误（后端统一 `{code, message}` JSON，或网络错误）。 */
+export class ApiError extends Error {
+  readonly code: string | null
+
+  constructor(message: string, code: string | null = null) {
+    super(message)
+    this.name = 'ApiError'
+    this.code = code
+  }
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null
+}
+
+async function toApiError(response: Response): Promise<ApiError> {
+  try {
+    const body: unknown = await response.json()
+    if (isRecord(body) && typeof body.message === 'string') {
+      return new ApiError(body.message, typeof body.code === 'string' ? body.code : null)
+    }
+  } catch {
+    // 响应体不是 JSON：回退到状态码提示
+  }
+  return new ApiError(`请求失败（HTTP ${response.status}）`)
+}
+
+async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  let response: Response
+  try {
+    response = await fetch(path, init)
+  } catch (err) {
+    throw new ApiError(err instanceof Error ? `网络错误：${err.message}` : '网络错误')
+  }
+  if (!response.ok) {
+    throw await toApiError(response)
+  }
+  if (response.status === 204) {
+    return undefined as T
+  }
+  return (await response.json()) as T
+}
+
+/** 查询会话信息（版本、默认下载目录）。 */
+export function getSession(): Promise<SessionInfo> {
+  return request<SessionInfo>('/api/v1/session')
+}
+
+/** 获取全部 torrent 摘要（也用于 SSE 断线期间的轮询回退）。 */
+export function listTorrents(): Promise<TorrentSummary[]> {
+  return request<TorrentSummary[]>('/api/v1/torrents')
+}
+
+/** 获取单个 torrent 详情（含文件列表）。 */
+export function getTorrent(id: number): Promise<TorrentDetail> {
+  return request<TorrentDetail>(`/api/v1/torrents/${id}`)
+}
+
+/** 上传一个 `.torrent` 文件（multipart 字段名 `file`）。 */
+export function addTorrent(file: File): Promise<TorrentSummary> {
+  const form = new FormData()
+  form.append('file', file, file.name)
+  return request<TorrentSummary>('/api/v1/torrents', { method: 'POST', body: form })
+}
+
+/** 删除 torrent；`deleteFiles` 为 true 时同时删除已下载文件。 */
+export async function deleteTorrent(id: number, deleteFiles: boolean): Promise<void> {
+  const query = deleteFiles ? 'true' : 'false'
+  await request<void>(`/api/v1/torrents/${id}?delete_files=${query}`, { method: 'DELETE' })
+}
+
+/** SSE 连接状态。 */
+export type ConnectionState = 'connecting' | 'connected' | 'disconnected'
+
+/** SSE 事件回调。 */
+export interface EventHandlers {
+  /** 1 Hz 全部摘要快照。 */
+  onSnapshot(torrents: TorrentSummary[]): void
+  /** 新添加的 torrent。 */
+  onAdded(torrent: TorrentSummary): void
+  /** 下载完成。 */
+  onCompleted(torrent: TorrentSummary): void
+  /** 下载失败或出错。 */
+  onError(torrent: TorrentSummary): void
+  /** torrent 被移除。 */
+  onRemoved(id: number): void
+  /** 连接状态变化（用于断线提示与轮询回退）。 */
+  onConnection(state: ConnectionState): void
+}
+
+function parseJson(data: unknown): unknown {
+  if (typeof data !== 'string') return null
+  try {
+    return JSON.parse(data) as unknown
+  } catch {
+    return null
+  }
+}
+
+function asSummary(value: unknown): TorrentSummary | null {
+  if (!isRecord(value)) return null
+  if (typeof value.id !== 'number' || typeof value.name !== 'string') return null
+  return value as unknown as TorrentSummary
+}
+
+/**
+ * 订阅 `/api/v1/events`。
+ *
+ * EventSource 的自动重连被关闭；连接出错后按指数退避重连（1s、2s、4s… 上限 15s），
+ * 重连成功后退避计数清零。返回取消函数。
+ */
+export function subscribeEvents(handlers: EventHandlers): () => void {
+  let source: EventSource | null = null
+  let retryTimer: number | null = null
+  let attempt = 0
+  let closed = false
+
+  const scheduleReconnect = () => {
+    if (closed) return
+    handlers.onConnection('disconnected')
+    const delay = Math.min(1000 * 2 ** attempt, 15000)
+    attempt += 1
+    if (retryTimer !== null) window.clearTimeout(retryTimer)
+    retryTimer = window.setTimeout(connect, delay)
+  }
+
+  const connect = () => {
+    if (closed) return
+    source?.close()
+    const es = new EventSource('/api/v1/events')
+    source = es
+    es.onopen = () => {
+      attempt = 0
+      handlers.onConnection('connected')
+    }
+    es.onerror = () => {
+      es.close()
+      if (source === es) source = null
+      scheduleReconnect()
+    }
+    // 注意：服务端的命名事件 `error` 会与 EventSource 的原生连接错误共用 'error' 事件名，
+    // 非 MessageEvent（没有字符串 data）会被 parseJson 忽略，不会误当成 torrent 错误。
+    es.addEventListener('snapshot', (event) => {
+      const data = parseJson((event as MessageEvent).data)
+      if (Array.isArray(data)) {
+        const list = data
+          .map(asSummary)
+          .filter((item): item is TorrentSummary => item !== null)
+        handlers.onSnapshot(list)
+      }
+    })
+    es.addEventListener('added', (event) => {
+      const torrent = asSummary(parseJson((event as MessageEvent).data))
+      if (torrent) handlers.onAdded(torrent)
+    })
+    es.addEventListener('completed', (event) => {
+      const torrent = asSummary(parseJson((event as MessageEvent).data))
+      if (torrent) handlers.onCompleted(torrent)
+    })
+    es.addEventListener('error', (event) => {
+      const torrent = asSummary(parseJson((event as MessageEvent).data))
+      if (torrent) handlers.onError(torrent)
+    })
+    es.addEventListener('removed', (event) => {
+      const data = parseJson((event as MessageEvent).data)
+      if (isRecord(data) && typeof data.id === 'number') {
+        handlers.onRemoved(data.id)
+      }
+    })
+  }
+
+  handlers.onConnection('connecting')
+  connect()
+
+  return () => {
+    closed = true
+    if (retryTimer !== null) window.clearTimeout(retryTimer)
+    source?.close()
+    source = null
+  }
+}
