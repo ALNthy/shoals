@@ -1142,3 +1142,220 @@ fn download_seed_mode_listens_on_ephemeral_port() {
     let _ = child.kill();
     let _ = child.wait();
 }
+
+// ---------- M9：magnet（BEP 9/10） ----------
+
+/// 处理 mock magnet peer 的一次连接：标准握手（声明扩展）→ 扩展握手 → 响应 ut_metadata 请求；
+/// 之后按普通做种响应 interested / request。
+async fn handle_magnet_connection(
+    mut stream: tokio::net::TcpStream,
+    info_hash: [u8; 20],
+    info_bytes: Vec<u8>,
+    data: Vec<u8>,
+    piece_length: u32,
+    piece_count: u32,
+) {
+    use btd_core::magnet::{
+        OUR_UT_METADATA_ID, UtMetadataMessage, build_extension_handshake, encode_ut_metadata_data,
+        parse_extension_handshake, parse_ut_metadata,
+    };
+    use btd_core::peer::bitfield::Bitfield;
+    use btd_core::peer::message::{self, Message};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let mut client_handshake = [0u8; 68];
+    if stream.read_exact(&mut client_handshake).await.is_err() {
+        return;
+    }
+    let mut own = Handshake::new(info_hash, [0x55; 20]);
+    own.reserved[5] |= 0x10;
+    if stream.write_all(&own.encode()).await.is_err() {
+        return;
+    }
+    let ext_payload = build_extension_handshake(Some(info_bytes.len()));
+    if message::write_message(
+        &mut stream,
+        &Message::Extended {
+            id: 0,
+            payload: ext_payload,
+        },
+    )
+    .await
+    .is_err()
+    {
+        return;
+    }
+    let byte_len = Bitfield::byte_len(piece_count);
+    let mut bits = vec![0xFFu8; byte_len];
+    if piece_count % 8 != 0 {
+        bits[byte_len - 1] = 0xFFu8 << (8 - piece_count % 8);
+    }
+    if message::write_message(&mut stream, &Message::Bitfield(bits))
+        .await
+        .is_err()
+    {
+        return;
+    }
+    // 客户端在扩展握手中声明接收 ut_metadata 的 id（默认 1）。
+    let mut client_ut_metadata_id = OUR_UT_METADATA_ID;
+    loop {
+        let Ok(msg) = message::read_message(&mut stream).await else {
+            break;
+        };
+        match msg {
+            Message::Extended { id: 0, payload } => {
+                if let Ok(parsed) = parse_extension_handshake(&payload) {
+                    if let Some(their_id) = parsed.ut_metadata_id {
+                        client_ut_metadata_id = their_id;
+                    }
+                }
+            }
+            Message::Extended { id, payload } if id == OUR_UT_METADATA_ID => {
+                if let Ok(UtMetadataMessage::Request { piece }) = parse_ut_metadata(&payload) {
+                    let start = piece as usize * 16384;
+                    if start >= info_bytes.len() {
+                        continue;
+                    }
+                    let end = (start + 16384).min(info_bytes.len());
+                    let response =
+                        encode_ut_metadata_data(piece, info_bytes.len(), &info_bytes[start..end]);
+                    let msg = Message::Extended {
+                        id: client_ut_metadata_id,
+                        payload: response,
+                    };
+                    if message::write_message(&mut stream, &msg).await.is_err() {
+                        return;
+                    }
+                }
+            }
+            Message::Interested => {
+                if message::write_message(&mut stream, &Message::Unchoke)
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+            }
+            Message::Request {
+                index,
+                begin,
+                length,
+            } => {
+                let start = index as usize * piece_length as usize + begin as usize;
+                let end = (start + length as usize).min(data.len());
+                let block = data
+                    .get(start..end)
+                    .map(|slice| slice.to_vec())
+                    .unwrap_or_default();
+                let piece = Message::Piece {
+                    index,
+                    begin,
+                    block,
+                };
+                if message::write_message(&mut stream, &piece).await.is_err() {
+                    return;
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// 在后台线程启动 mock magnet peer：可接受多次连接（元数据连接 + 下载连接）。
+fn spawn_magnet_seeder(
+    info_hash: [u8; 20],
+    info_bytes: Vec<u8>,
+    data: Vec<u8>,
+    piece_length: u32,
+    piece_count: u32,
+) -> std::net::SocketAddr {
+    let std_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("绑定失败");
+    std_listener.set_nonblocking(true).expect("设置非阻塞失败");
+    let addr = std_listener.local_addr().expect("获取地址失败");
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("创建运行时失败");
+        runtime.block_on(async move {
+            let listener =
+                tokio::net::TcpListener::from_std(std_listener).expect("转换 listener 失败");
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                handle_magnet_connection(
+                    stream,
+                    info_hash,
+                    info_bytes.clone(),
+                    data.clone(),
+                    piece_length,
+                    piece_count,
+                )
+                .await;
+            }
+        });
+    });
+    addr
+}
+
+#[test]
+fn download_magnet_fetches_metadata_downloads_and_saves_torrent() {
+    let data = sample_data(40000); // 3 个 piece（16384、16384、7232）
+    let info_bytes = {
+        let pieces: Vec<u8> = data
+            .chunks(16384)
+            .flat_map(|chunk| <[u8; 20]>::from(Sha1::digest(chunk)))
+            .collect();
+        Node::dict(vec![
+            ("length", Node::integer(data.len() as i64)),
+            ("name", Node::bytes("mag.bin")),
+            ("piece length", Node::integer(16384)),
+            ("pieces", Node::bytes(pieces)),
+        ])
+        .encode()
+    };
+    let info_hash: [u8; 20] = Sha1::digest(&info_bytes).into();
+    let mut hex_hash = String::new();
+    for byte in info_hash {
+        hex_hash.push_str(&format!("{byte:02x}"));
+    }
+    let addr = spawn_magnet_seeder(info_hash, info_bytes, data.clone(), 16384, 3);
+    let magnet = format!("magnet:?xt=urn:btih:{hex_hash}&dn=mag.bin");
+
+    let dir = tempfile::tempdir().expect("创建临时目录失败");
+    let out_dir = dir.path().join("out");
+    let out_text = out_dir.to_str().expect("路径应为 UTF-8");
+    let peer_text = addr.to_string();
+    let (code, stdout, stderr) = run(&[
+        "download", &magnet, "--out", out_text, "--peer", &peer_text, "--port", "0",
+    ]);
+    assert_eq!(code, Some(0), "magnet 下载应成功，stderr：\n{stderr}");
+    assert_eq!(
+        std::fs::read(out_dir.join("mag.bin")).expect("应生成 mag.bin"),
+        data
+    );
+    let expected = format!("Downloaded mag.bin (40000 bytes, 3 pieces) to {out_text}\n");
+    assert_eq!(stdout, expected);
+
+    // 从 magnet 重建并保存的 .torrent 可被解析，且 info_hash 一致。
+    let saved = std::fs::read(out_dir.join("mag.bin.torrent")).expect("应保存 .torrent");
+    let meta = btd_core::metainfo::from_bytes(&saved).expect("保存的 torrent 应合法");
+    assert_eq!(meta.info_hash, info_hash);
+    assert_eq!(meta.name, "mag.bin");
+    assert_eq!(meta.total_length, 40000);
+    assert_eq!(meta.piece_count, 3);
+}
+
+#[test]
+fn download_invalid_magnet_exits_1_with_error() {
+    let dir = tempfile::tempdir().expect("创建临时目录失败");
+    let out_text = dir.path().to_str().expect("路径应为 UTF-8");
+    let (code, stdout, stderr) = run(&["download", "magnet:?dn=no-hash", "--out", out_text]);
+    assert_eq!(code, Some(1), "非法 magnet 应退出 1");
+    assert!(stdout.is_empty(), "失败时 stdout 应为空：\n{stdout}");
+    assert!(
+        stderr.lines().any(|line| line.starts_with("error: ")),
+        "stderr 应包含 error: 行：\n{stderr}"
+    );
+}

@@ -8,6 +8,7 @@
 pub mod bencode;
 pub mod engine;
 pub mod error;
+pub mod magnet;
 pub mod metainfo;
 pub mod peer;
 pub mod piece;

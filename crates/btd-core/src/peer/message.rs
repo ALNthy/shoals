@@ -31,6 +31,8 @@ const ID_PIECE: u8 = 7;
 const ID_CANCEL: u8 = 8;
 /// port（DHT）的消息 id。
 const ID_PORT: u8 = 9;
+/// 扩展协议消息的 id（BEP 10）。
+const ID_EXTENDED: u8 = 20;
 
 /// 丢弃未知消息负载时使用的栈缓冲大小（字节）。
 const DISCARD_BUFFER_SIZE: usize = 1024;
@@ -86,6 +88,13 @@ pub enum Message {
     Port {
         /// 监听的 DHT 端口。
         port: u16,
+    },
+    /// 扩展协议消息（BEP 10，id 20）：1 字节扩展消息 id + 扩展负载。
+    Extended {
+        /// 扩展消息 id（0 为扩展握手，其余由扩展握手协商）。
+        id: u8,
+        /// 扩展消息负载（不含扩展消息 id 字节）。
+        payload: Vec<u8>,
     },
     /// 未知 id 的消息：负载已被丢弃。
     Unknown {
@@ -278,6 +287,23 @@ pub async fn read_message<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Messag
                 port: reader.read_u16().await?,
             })
         }
+        ID_EXTENDED => {
+            // 扩展消息负载 = 1 字节扩展 id + 数据；至少 1 字节。
+            if payload_len == 0 {
+                return Err(MessageError::InvalidLength {
+                    name: "extended",
+                    expected: ">= 1",
+                    actual: 0,
+                });
+            }
+            let ext_id = reader.read_u8().await?;
+            let mut payload = vec![0u8; payload_len - 1];
+            reader.read_exact(&mut payload).await?;
+            Ok(Message::Extended {
+                id: ext_id,
+                payload,
+            })
+        }
         other => {
             discard_payload(reader, payload_len).await?;
             Ok(Message::Unknown { id: other })
@@ -350,6 +376,13 @@ fn encode_message(message: &Message) -> Result<Vec<u8>, MessageError> {
         Message::Port { port } => {
             body.push(ID_PORT);
             body.extend_from_slice(&port.to_be_bytes());
+        }
+        Message::Extended { id, payload } => {
+            // 帧长度 L = 1（id 20）+ 1（扩展 id）+ payload。
+            check_length(payload.len() + 2)?;
+            body.push(ID_EXTENDED);
+            body.push(*id);
+            body.extend_from_slice(payload);
         }
         Message::Unknown { id } => body.push(*id),
     }
@@ -445,6 +478,14 @@ mod tests {
                 length: 3,
             },
             Message::Port { port: 6881 },
+            Message::Extended {
+                id: 0,
+                payload: b"de".to_vec(),
+            },
+            Message::Extended {
+                id: 3,
+                payload: vec![0u8; 32],
+            },
             Message::Unknown { id: 99 },
         ];
         for message in messages {
@@ -490,6 +531,16 @@ mod tests {
             let encoded = encode_message(&message).expect("编码应成功");
             assert_eq!(encoded, expected, "消息：{message:?}");
         }
+
+        // 扩展消息（BEP 10）：id 20，负载 = 扩展 id(0) + "de" → L = 4。
+        assert_eq!(
+            encode_message(&Message::Extended {
+                id: 0,
+                payload: b"de".to_vec()
+            })
+            .expect("编码应成功"),
+            vec![0, 0, 0, 4, 20, 0, b'd', b'e']
+        );
 
         // piece：L = 1 + 4 + 4 + 8 = 17。
         let piece = Message::Piece {
@@ -574,6 +625,16 @@ mod tests {
                 name: "port",
                 expected: "2",
                 actual: 1
+            })
+        ));
+
+        // 扩展消息至少要带 1 字节扩展 id：只有 id 20、无负载 → 错误。
+        assert!(matches!(
+            read_from_bytes(&[0, 0, 0, 1, 20]).await,
+            Err(MessageError::InvalidLength {
+                name: "extended",
+                expected: ">= 1",
+                actual: 0
             })
         ));
     }

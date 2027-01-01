@@ -272,6 +272,17 @@ pub fn parse(input: &[u8]) -> Result<Node, Error> {
     Ok(node)
 }
 
+/// 解析输入开头的第一个 bencode 值，返回节点与消耗的字节数（不要求消耗全部输入）。
+///
+/// 用于 BEP 9 `ut_metadata` 的 data 消息：bencoded 字典之后紧跟着原始 metadata 字节。
+/// 解析规则与 [`parse`] 相同（深度、宽度等校验一致）；尾随字节由调用方处理。
+pub fn parse_prefix(input: &[u8]) -> Result<(Node, usize), Error> {
+    let mut parser = Parser { input, pos: 0 };
+    let node = parser.value(0)?;
+    let consumed = parser.pos;
+    Ok((node, consumed))
+}
+
 /// 递归下降解析器：`pos` 始终不大于 `input.len()`。
 struct Parser<'a> {
     input: &'a [u8],
@@ -577,6 +588,30 @@ mod tests {
         assert_eq!(info.raw(input), Some(&expected[..]));
         // 区间覆盖 info 字典完整字节：从 'd' 到闭合的 'e'。
         assert_eq!(&input[info.span.start..info.span.end], expected);
+    }
+
+    #[test]
+    fn parse_prefix_stops_after_first_value() {
+        let (node, consumed) = parse_prefix(b"i42etailing").expect("应解析成功");
+        assert_eq!(node.as_integer(), Some(42));
+        assert_eq!(consumed, 4);
+
+        let input = b"d1:ai1e4:data5:rawxxetrailing";
+        let (node, consumed) = parse_prefix(input).expect("应解析成功");
+        assert_eq!(node.get(b"a").and_then(Node::as_integer), Some(1));
+        assert_eq!(
+            node.get(b"data").and_then(Node::as_bytes),
+            Some(&b"rawxx"[..])
+        );
+        assert_eq!(consumed, 21);
+        assert_eq!(&input[consumed..consumed + 3], b"tra");
+
+        // 错误规则与 parse 一致。
+        assert!(parse_prefix(b"").is_err());
+        assert!(matches!(
+            parse_prefix(b"i03e"),
+            Err(Error::InvalidInteger { .. })
+        ));
     }
 
     #[test]

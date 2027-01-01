@@ -456,6 +456,7 @@ async fn run_peer_session(
                     Message::Request { .. }
                     | Message::Cancel { .. }
                     | Message::Port { .. }
+                    | Message::Extended { .. }
                     | Message::KeepAlive
                     | Message::Unknown { .. } => {}
                 }
@@ -677,6 +678,7 @@ pub(crate) async fn run_inbound_task(
                         | Message::Cancel { .. }
                         | Message::Piece { .. }
                         | Message::Port { .. }
+                        | Message::Extended { .. }
                         | Message::KeepAlive
                         | Message::Unknown { .. } => {}
                     }

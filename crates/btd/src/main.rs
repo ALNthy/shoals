@@ -19,6 +19,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use btd_core::engine::{DownloadStats, EngineConfig, TorrentEngine};
+use btd_core::magnet::{self, MagnetOptions};
 use btd_core::metainfo::{self, Metainfo};
 use btd_core::peer::bitfield::format_ranges;
 use btd_core::peer::conn::{self, ProbeOptions, ProbeResult};
@@ -289,16 +290,48 @@ fn render_probe_human(result: &ProbeResult) -> String {
     out
 }
 
-/// `btd download`：下载 `.torrent` 到输出目录（M5：多 peer、多文件、续传；M8：入站 + 做种）。
+/// `btd download`：下载 `.torrent` 或 `magnet:` 链接到输出目录（M5：多 peer/多文件/续传；M8：入站+做种；M9：magnet）。
 ///
+/// `<torrent>` 位置参数既可以是 `.torrent` 文件路径，也可以是以 `magnet:` 开头的磁力链接：
+/// 磁力链接先用 BEP 9/10（ut_metadata）从 `--peer` / tracker 的 peer 拉取并校验 info 字节，
+/// 重建的 `.torrent` 保存到 `<out>/<name>.torrent`，随后走相同的下载流程。
 /// 候选 peer 来自 `--peer` 与 tracker announce；由 [`TorrentEngine`] 完成下载。
 /// 始终在 `--port`（默认 6881，0 为随机）监听入站连接；`--seed` 时下载完成后保持做种直到
 /// Ctrl-C（Ctrl-C 退出时 announce stopped，退出码 0）。
 /// 已有输出文件时先重校验（续传）；非做种模式下 Ctrl-C 取消下载（已落盘的 piece 保留）。
 /// 进度行与日志写 stderr，成功时在 stdout 输出一行结果并以退出码 0 结束。
 fn cmd_download(args: &DownloadArgs) -> Result<()> {
-    let bytes = read_torrent_file(&args.path)?;
-    let metainfo = metainfo::from_bytes(&bytes)?;
+    // core 的引擎是异步的；CLI 用单线程 runtime 驱动（magnet 元数据获取与下载共用）。
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .context("创建异步运行时失败")?;
+    let input = args.path.to_string_lossy();
+    let input = input.trim();
+    let metainfo: Metainfo = if input.to_ascii_lowercase().starts_with("magnet:") {
+        // M9：magnet 链接 —— 先获取并校验 metadata，再重建 .torrent 并保存。
+        let link = magnet::parse_magnet(input)?;
+        let mut options = MagnetOptions::new(tracker::generate_peer_id());
+        options.port = args.port;
+        options.extra_peers = args.peers.clone();
+        let resolved = runtime
+            .block_on(magnet::resolve_metadata(&link, &options))
+            .context("从 magnet 链接获取 metadata 失败")?;
+        fs::create_dir_all(&args.out)
+            .with_context(|| format!("创建输出目录 {} 失败", args.out.display()))?;
+        let torrent_path = args.out.join(format!("{}.torrent", resolved.metainfo.name));
+        fs::write(&torrent_path, &resolved.torrent_bytes)
+            .with_context(|| format!("写入 {} 失败", torrent_path.display()))?;
+        tracing::info!(
+            path = %torrent_path.display(),
+            name = %resolved.metainfo.name,
+            "已从 magnet 解析元数据并保存 .torrent"
+        );
+        resolved.metainfo
+    } else {
+        let bytes = read_torrent_file(&args.path)?;
+        metainfo::from_bytes(&bytes)?
+    };
     let seeding = args.seed;
     let config = EngineConfig {
         peer_id: tracker::generate_peer_id(),
@@ -307,11 +340,6 @@ fn cmd_download(args: &DownloadArgs) -> Result<()> {
         seed_after_complete: args.seed,
         ..EngineConfig::default()
     };
-    // core 的引擎是异步的；CLI 用单线程 runtime 驱动。
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .context("创建异步运行时失败")?;
     let stats: DownloadStats = runtime.block_on(async {
         let engine = TorrentEngine::new(metainfo.clone(), &args.out, config).await?;
         let progress = engine.progress();

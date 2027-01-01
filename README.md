@@ -29,13 +29,15 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo run -p btd -- --help
 ```
 
-子命令：`info`（M1）、`peers`（M2）、`probe`（M3）、`download`（M4/M5/M8：多 peer、多文件、续传、入站与做种）、`serve`（M6：本地守护进程 + HTTP API）——均已实现。
+子命令：`info`（M1）、`peers`（M2）、`probe`（M3）、`download`（M4/M5/M8/M9：多 peer、多文件、续传、入站与做种、magnet）、`serve`（M6：本地守护进程 + HTTP API）——均已实现。
 
-下载（M5：多 peer、多文件、续传；M8：入站监听与做种）：
+下载（M5：多 peer、多文件、续传；M8：入站监听与做种；M9：magnet）：
 
 ```bash
-cargo run -p btd -- download <torrent> --out <dir> [--peer 127.0.0.1:6881 ...] [--port 6881] [--seed]
+cargo run -p btd -- download <torrent|magnet> --out <dir> [--peer 127.0.0.1:6881 ...] [--port 6881] [--seed]
 ```
+
+- `<torrent>` 也可以是 `magnet:?xt=urn:btih:<40 位 hex 或 32 位 base32>[&tr=...][&dn=...]`（M9）：先通过 BEP 10 扩展握手 + BEP 9 `ut_metadata` 从 `--peer` 或 tracker 返回的 peer 拉取 info 原始字节（16 KiB 分块；拼接后 SHA-1 必须等于 `btih`，错误 metadata 被拒绝并尝试下一个 peer），成功后把重建的 `.torrent` 保存到 `<out>/<name>.torrent`，再走与普通 `.torrent` 相同的下载/做种流程；`dn` 仅作展示，v2（`btmh`）不支持；
 
 - `--peer` 可重复且可选，候选与 tracker 返回的 peers 合并；输出目录已有数据时会先重校验（续传），只下载缺失/损坏的 piece；
 - `--port`：入站监听端口（绑定 `0.0.0.0`，默认 6881，`0` 由系统分配随机端口）；下载期间即接受入站连接，只提供已通过校验的 piece；对端 request 严格按 plan §3.4 校验，非法/越界请求忽略；

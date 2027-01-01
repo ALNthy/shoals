@@ -236,6 +236,41 @@ pub fn from_bytes(input: &[u8]) -> crate::Result<Metainfo> {
     })
 }
 
+/// 从 `info` 字典的原始字节（例如 BEP 9 `ut_metadata` 获取并校验过的数据）构造 [`Metainfo`]。
+///
+/// 把原始 `info` 字节原样嵌入一个最小 `.torrent` 顶层字典（`trackers` 非空时写成
+/// `announce-list`，每个 tracker 单独一层），再复用 [`from_bytes`] 的全部校验——
+/// `info_hash` 仍按这些原始字节的 SHA-1 计算，与 magnet 的 `btih` 对应。
+///
+/// # 错误
+/// 与 [`from_bytes`] 相同。
+pub fn from_info_bytes(info_bytes: &[u8], trackers: &[String]) -> crate::Result<Metainfo> {
+    from_bytes(&wrap_torrent_bytes(info_bytes, trackers))
+}
+
+/// 把 `info` 字典原始字节与 tracker 列表包装成一个完整 `.torrent` 文件的字节。
+///
+/// `info` 字节原样嵌入（不重新编码，保证 `info_hash` 不变）；`trackers` 非空时写成
+/// `announce-list`（每个 tracker 单独一层）。也可用于 magnet 元数据解析后保存 `.torrent`。
+pub fn wrap_torrent_bytes(info_bytes: &[u8], trackers: &[String]) -> Vec<u8> {
+    let mut torrent = Vec::with_capacity(info_bytes.len() + 64);
+    torrent.push(b'd');
+    if !trackers.is_empty() {
+        // 每个 tracker 单独一层；键序 announce-list < info 符合规范编码。
+        let tiers: Vec<Node> = trackers
+            .iter()
+            .map(|url| Node::list(vec![Node::bytes(url.as_bytes())]))
+            .collect();
+        let list = Node::list(tiers).encode();
+        torrent.extend_from_slice(b"13:announce-list");
+        torrent.extend_from_slice(&list);
+    }
+    torrent.extend_from_slice(b"4:info");
+    torrent.extend_from_slice(info_bytes);
+    torrent.push(b'e');
+    torrent
+}
+
 /// 解析并校验 `info.name`：必须是合法 UTF-8、非空，且作为单个路径组件安全。
 fn parse_name(info: &Node) -> Result<String, Error> {
     let bytes = info
@@ -786,6 +821,38 @@ mod tests {
         let changed = from_bytes(&modified.encode()).expect("应解析成功");
         assert_ne!(changed.info_hash, baseline.info_hash);
         assert_eq!(changed.name, "other.bin");
+    }
+
+    #[test]
+    fn from_info_bytes_wraps_raw_info_and_keeps_info_hash() {
+        use crate::bencode::Node;
+        let info = Node::dict(vec![
+            ("length", Node::integer(1000)),
+            ("name", Node::bytes("magnet.bin")),
+            ("piece length", Node::integer(16384)),
+            ("pieces", Node::bytes(vec![0xAB; 20])),
+        ]);
+        let info_bytes = info.encode();
+        let expected_hash: [u8; 20] = Sha1::digest(&info_bytes).into();
+        let trackers = vec![
+            "http://a.invalid/announce".to_string(),
+            "udp://b.invalid:6969".to_string(),
+        ];
+        let meta = from_info_bytes(&info_bytes, &trackers).expect("应解析成功");
+        assert_eq!(meta.info_hash, expected_hash);
+        assert_eq!(meta.name, "magnet.bin");
+        assert_eq!(meta.total_length, 1000);
+        assert_eq!(meta.piece_count, 1);
+        assert!(meta.is_single_file);
+        assert_eq!(meta.trackers, trackers);
+
+        // 无 tracker 也可以。
+        let meta = from_info_bytes(&info_bytes, &[]).expect("应解析成功");
+        assert!(meta.trackers.is_empty());
+
+        // 非法 info 字节被拒绝（校验规则复用 from_bytes）。
+        assert!(from_info_bytes(b"i1e", &[]).is_err());
+        assert!(from_info_bytes(&info_bytes, &["".to_string()]).is_err());
     }
 
     // ---------- 顶层与 info ----------
