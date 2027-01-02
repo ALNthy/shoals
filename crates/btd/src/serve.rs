@@ -40,9 +40,10 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
-use axum::extract::multipart::MultipartRejection;
 use axum::extract::rejection::{JsonRejection, PathRejection, QueryRejection};
-use axum::extract::{DefaultBodyLimit, Multipart, Path as AxumPath, Query, Request, State};
+use axum::extract::{
+    DefaultBodyLimit, FromRequest, Multipart, Path as AxumPath, Query, Request, State,
+};
 use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE};
 use axum::http::{HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
@@ -86,6 +87,12 @@ const TASK_STOP_TIMEOUT: Duration = Duration::from_secs(5);
 const UPLOAD_BODY_LIMIT: usize = MAX_TORRENT_SIZE + 64 * 1024;
 /// 静态资源目录（相对当前工作目录；M7 的构建产物）。
 const WEB_DIST_DIR: &str = "web/dist";
+/// 通过链接添加 torrent 时，magnet 元数据获取的整体超时（M28 适配网页添加 BT 链接）。
+const METADATA_RESOLVE_TIMEOUT: Duration = Duration::from_secs(30);
+/// 通过链接添加 torrent 时，下载 `.torrent` URL 的整体超时（M28 适配）。
+const TORRENT_URL_FETCH_TIMEOUT: Duration = Duration::from_secs(20);
+/// 通过链接添加 torrent 时，链接输入的最大长度（字节）。
+const MAX_LINK_LENGTH: usize = 8192;
 
 /// `btd serve` 的参数。
 #[derive(Debug, Args)]
@@ -1407,6 +1414,12 @@ struct Session {
     /// 共享 BT 监听的关闭令牌与任务句柄（关闭时等待监听退出，释放端口）。
     bt_cancel: CancellationToken,
     bt_task: Arc<Mutex<Option<JoinHandle<()>>>>,
+    /// MSE 出站加密策略（M28 适配：magnet 元数据获取遵循 serve 的 `--encrypt`）。
+    encryption: btd_core::mse::EncryptionPolicy,
+    /// 共享 BT 监听实际端口（M28 适配：magnet announce 的 `port` 参数）。
+    bt_port: u16,
+    /// 出站 SOCKS5 代理（M28 适配：HTTP 下载 `.torrent` 链接经代理）。
+    socks5: Option<btd_core::socks5::Socks5Proxy>,
 }
 
 /// Session actor 中的一个条目。
@@ -1502,6 +1515,8 @@ impl Session {
             router.clone(),
             bt_cancel.clone(),
         ));
+        // M28 适配：链接添加（magnet 策略/端口、HTTP .torrent 下载代理）需要这些配置的副本。
+        let socks5_for_session = socks5.clone();
         tokio::spawn(session_actor(
             cmd_rx,
             events.clone(),
@@ -1529,6 +1544,9 @@ impl Session {
             queue_limits,
             bt_cancel,
             bt_task: Arc::new(Mutex::new(Some(bt_task))),
+            encryption,
+            bt_port,
+            socks5: socks5_for_session,
         })
     }
 
@@ -2909,12 +2927,43 @@ async fn list_torrents(State(state): State<AppState>) -> Json<Vec<TorrentSummary
     Json(state.session.list().await)
 }
 
-/// `POST /api/v1/torrents`：multipart 上传 `.torrent`（字段 `file`，≤ 10 MiB）。
+/// `POST /api/v1/torrents` 的 JSON 请求体（M28 适配网页「添加 BT 链接」）。
+#[derive(Debug, Deserialize)]
+struct AddLinkRequest {
+    /// `magnet:?xt=...` 磁力链接或 `http(s)://.../.torrent` 种子链接。
+    link: String,
+}
+
+/// `POST /api/v1/torrents`：添加 torrent（multipart 上传或 JSON 链接）。
+///
+/// 支持两种请求体（M28 适配网页添加 BT 链接）：
+/// - `multipart/form-data`：上传 `.torrent` 文件（字段 `file`，≤ 10 MiB），直接解析并添加；
+/// - `application/json`：`{"link": "<magnet:?… 或 http(s)://…/.torrent>"}`——magnet 链接经
+///   BEP 9/10 拉取元数据（整体超时 [`METADATA_RESOLVE_TIMEOUT`]；候选 peer 来自 magnet 的
+///   `tr` tracker；出站遵循 serve 的 `--encrypt`），HTTP(S) 链接直接下载 `.torrent`
+///   （整体超时 [`TORRENT_URL_FETCH_TIMEOUT`]、上限 10 MiB；配置 SOCKS5 时经代理）。
+///
+/// 成功返回 201 + 摘要；重复 409 `duplicate_info_hash`；链接无效 400 `invalid_request`；
+/// 链接获取失败 502 `metadata_failed` / `torrent_fetch_failed`（超时为 504）；会话关闭 500。
 async fn add_torrent(
     State(state): State<AppState>,
-    multipart: Result<Multipart, MultipartRejection>,
+    request: Request,
 ) -> Result<(StatusCode, Json<TorrentSummary>), ApiError> {
-    let mut multipart = multipart
+    let content_type = request
+        .headers()
+        .get(CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if content_type.starts_with("application/json") {
+        let Json(payload) = Json::<AddLinkRequest>::from_request(request, &state)
+            .await
+            .map_err(|err| ApiError::bad_request(format!("请求体无效：{}", err.body_text())))?;
+        return add_torrent_link(&state, &payload.link).await;
+    }
+    // 其余按 multipart 解析（保留原有上传行为）。
+    let mut multipart = Multipart::from_request(request, &state)
+        .await
         .map_err(|rejection| multipart_error(rejection.status(), rejection.body_text()))?;
     let mut torrent_bytes: Option<Vec<u8>> = None;
     loop {
@@ -2944,16 +2993,140 @@ async fn add_torrent(
     };
     let metainfo =
         metainfo::from_bytes(&bytes).map_err(|err| ApiError::invalid_torrent(err.to_string()))?;
+    add_metainfo(&state, metainfo, Some(bytes)).await
+}
+
+/// 把解析好的元数据加入会话（multipart 上传与链接添加共用）：重复 409、关闭 500；成功 201。
+async fn add_metainfo(
+    state: &AppState,
+    metainfo: Metainfo,
+    torrent_bytes: Option<Vec<u8>>,
+) -> Result<(StatusCode, Json<TorrentSummary>), ApiError> {
     let info_hash = crate::hex_lower(&metainfo.info_hash);
     let summary = state
         .session
-        .add(metainfo, Some(bytes))
+        .add(metainfo, torrent_bytes)
         .await
         .map_err(|err| match err {
             AddError::Duplicate => ApiError::duplicate(&info_hash),
             AddError::Closed => ApiError::internal("会话已关闭"),
         })?;
     Ok((StatusCode::CREATED, Json(summary)))
+}
+
+/// 通过链接添加 torrent（M28 适配网页添加 BT 链接）：自动识别 `magnet:` 与 `http(s)://`。
+///
+/// # 错误
+/// - 空链接/过长/格式不支持/magnet 语法无效：400 `invalid_request`；
+/// - magnet 元数据获取失败（含无候选 peer/tracker 失败）：502 `metadata_failed`，超时 504；
+/// - `.torrent` 链接下载失败：502 `torrent_fetch_failed`，超时 504；超过 10 MiB：413；
+/// - 下载内容不是合法 `.torrent`：400 `invalid_torrent`；重复 info_hash：409。
+async fn add_torrent_link(
+    state: &AppState,
+    link: &str,
+) -> Result<(StatusCode, Json<TorrentSummary>), ApiError> {
+    let link = link.trim();
+    if link.is_empty() {
+        return Err(ApiError::bad_request("链接不能为空"));
+    }
+    if link.len() > MAX_LINK_LENGTH {
+        return Err(ApiError::bad_request(format!(
+            "链接过长（上限 {MAX_LINK_LENGTH} 字节）"
+        )));
+    }
+    let lower = link.to_ascii_lowercase();
+    let (metainfo, torrent_bytes) = if lower.starts_with("magnet:") {
+        let parsed = btd_core::magnet::parse_magnet(link)
+            .map_err(|err| ApiError::bad_request(format!("magnet 链接无效：{err}")))?;
+        let mut options =
+            btd_core::magnet::MagnetOptions::new(btd_core::tracker::generate_peer_id());
+        options.port = state.session.bt_port;
+        options.encryption = state.session.encryption;
+        let resolved = tokio::time::timeout(
+            METADATA_RESOLVE_TIMEOUT,
+            btd_core::magnet::resolve_metadata(&parsed, &options),
+        )
+        .await
+        .map_err(|_| {
+            ApiError::new(
+                StatusCode::GATEWAY_TIMEOUT,
+                "metadata_failed",
+                "获取磁力元数据超时",
+            )
+        })?
+        .map_err(|err| {
+            ApiError::new(
+                StatusCode::BAD_GATEWAY,
+                "metadata_failed",
+                format!("获取磁力元数据失败：{err}"),
+            )
+        })?;
+        (resolved.metainfo, resolved.torrent_bytes)
+    } else if lower.starts_with("http://") || lower.starts_with("https://") {
+        let bytes = fetch_torrent_url(state, link).await?;
+        let metainfo = metainfo::from_bytes(&bytes)
+            .map_err(|err| ApiError::invalid_torrent(err.to_string()))?;
+        (metainfo, bytes)
+    } else {
+        return Err(ApiError::bad_request(
+            "链接格式不支持：请输入 magnet: 或 http(s):// 链接",
+        ));
+    };
+    add_metainfo(state, metainfo, Some(torrent_bytes)).await
+}
+
+/// 下载 `http(s)://` `.torrent` 链接（M28 适配）：整体超时 [`TORRENT_URL_FETCH_TIMEOUT`]、
+/// 响应体上限 [`MAX_TORRENT_SIZE`]、配置 SOCKS5 时经代理。
+///
+/// # 错误
+/// - 非 2xx 或网络错误：502 `torrent_fetch_failed`；整体超时：504 `torrent_fetch_failed`；
+/// - 响应体超过 10 MiB：413 `torrent_too_large`。
+async fn fetch_torrent_url(state: &AppState, url: &str) -> Result<Vec<u8>, ApiError> {
+    let client = btd_core::tracker::build_http_client_with_proxy(
+        btd_core::CONNECT_TIMEOUT,
+        state.session.socks5.as_ref(),
+    )
+    .map_err(|err| ApiError::internal(format!("创建 HTTP 客户端失败：{err}")))?;
+    let fetch_failed =
+        |message: String| ApiError::new(StatusCode::BAD_GATEWAY, "torrent_fetch_failed", message);
+    tokio::time::timeout(TORRENT_URL_FETCH_TIMEOUT, async {
+        let response = client
+            .get(url)
+            .send()
+            .await
+            .map_err(|err| fetch_failed(format!("下载 .torrent 链接失败：{err}")))?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(fetch_failed(format!(
+                "下载 .torrent 链接失败：HTTP {}",
+                status.as_u16()
+            )));
+        }
+        if let Some(length) = response.content_length() {
+            if length > MAX_TORRENT_SIZE as u64 {
+                return Err(ApiError::torrent_too_large());
+            }
+        }
+        let mut bytes = Vec::new();
+        let mut stream = response.bytes_stream();
+        while let Some(chunk) = stream.next().await {
+            let chunk =
+                chunk.map_err(|err| fetch_failed(format!("读取 .torrent 响应失败：{err}")))?;
+            if bytes.len() + chunk.len() > MAX_TORRENT_SIZE {
+                return Err(ApiError::torrent_too_large());
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        Ok::<Vec<u8>, ApiError>(bytes)
+    })
+    .await
+    .map_err(|_| {
+        ApiError::new(
+            StatusCode::GATEWAY_TIMEOUT,
+            "torrent_fetch_failed",
+            "下载 .torrent 链接超时",
+        )
+    })?
 }
 
 /// `GET /api/v1/torrents/{id}`
@@ -7332,6 +7505,272 @@ mod tests {
         assert_eq!(info["counts"]["all"], 2);
         assert_eq!(info["counts"]["paused"], 1);
         assert_eq!(info["counts"]["seeding"], 1);
+        server.stop().await;
+    }
+
+    // ---------- M28 适配：网页通过 BT 链接添加 torrent（magnet / .torrent URL） ----------
+
+    /// 极简 HTTP 服务器（固定状态行与响应体），用于测试 `.torrent` 链接下载。
+    async fn spawn_http_fixture(status_line: &'static str, body: Vec<u8>) -> SocketAddr {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("绑定 HTTP 测试服务器失败");
+        let addr = listener.local_addr().expect("获取地址失败");
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let body = body.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let mut request = Vec::new();
+                    loop {
+                        match stream.read(&mut buf).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => {
+                                request.extend_from_slice(&buf[..n]);
+                                if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    let header = format!(
+                        "HTTP/1.1 {status_line}\r\nContent-Type: application/x-bittorrent\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(header.as_bytes()).await;
+                    let _ = stream.write_all(&body).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+        addr
+    }
+
+    /// 构造原始 info 字典字节（真实 piece 哈希），用于 magnet 元数据获取测试。
+    fn build_info_bytes(name: &str, data: &[u8], piece_length: u32) -> Vec<u8> {
+        let pieces: Vec<u8> = data
+            .chunks(piece_length as usize)
+            .flat_map(|chunk| <[u8; 20]>::from(Sha1::digest(chunk)))
+            .collect();
+        Node::dict(vec![
+            ("length", Node::integer(data.len() as i64)),
+            ("name", Node::bytes(name)),
+            ("piece length", Node::integer(i64::from(piece_length))),
+            ("pieces", Node::bytes(pieces)),
+        ])
+        .encode()
+    }
+
+    /// 启动 mock 元数据对端：BEP 10 扩展握手 + BEP 9 `ut_metadata` 分片响应。
+    async fn spawn_metadata_peer(info_bytes: Vec<u8>, info_hash: [u8; 20]) -> SocketAddr {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("绑定元数据对端失败");
+        let addr = listener.local_addr().expect("获取地址失败");
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let info_bytes = info_bytes.clone();
+                tokio::spawn(async move {
+                    let mut handshake_bytes = [0u8; handshake::HANDSHAKE_LEN];
+                    if stream.read_exact(&mut handshake_bytes).await.is_err() {
+                        return;
+                    }
+                    let mut own = Handshake::new(info_hash, [0x99u8; 20]);
+                    own.reserved[5] |= 0x10;
+                    if stream.write_all(&own.encode()).await.is_err() {
+                        return;
+                    }
+                    let payload =
+                        btd_core::magnet::build_extension_handshake(Some(info_bytes.len()));
+                    if message::write_message(&mut stream, &Message::Extended { id: 0, payload })
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                    loop {
+                        let Ok(msg) = message::read_message(&mut stream).await else {
+                            break;
+                        };
+                        if let Message::Extended { id: 1, payload } = msg {
+                            if let Ok(btd_core::magnet::UtMetadataMessage::Request { piece }) =
+                                btd_core::magnet::parse_ut_metadata(&payload)
+                            {
+                                let total = info_bytes.len();
+                                let start = piece as usize * btd_core::magnet::METADATA_PIECE_SIZE;
+                                if start >= total {
+                                    continue;
+                                }
+                                let end =
+                                    (start + btd_core::magnet::METADATA_PIECE_SIZE).min(total);
+                                let response = btd_core::magnet::encode_ut_metadata_data(
+                                    piece,
+                                    total,
+                                    &info_bytes[start..end],
+                                );
+                                if message::write_message(
+                                    &mut stream,
+                                    &Message::Extended {
+                                        id: btd_core::magnet::OUR_UT_METADATA_ID,
+                                        payload: response,
+                                    },
+                                )
+                                .await
+                                .is_err()
+                                {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        addr
+    }
+
+    #[tokio::test]
+    async fn add_torrent_by_http_link_downloads_and_reports_errors() {
+        let server = start_test_server().await;
+        let client = reqwest::Client::new();
+        let data = sample_data(30_000, 51);
+        std::fs::write(server.out_dir.path().join("remote.bin"), &data).expect("写入失败");
+        let torrent = build_torrent("remote.bin", &data, 16384);
+        let remote = spawn_http_fixture("200 OK", torrent.clone()).await;
+        let link = format!("http://{remote}/remote.torrent");
+
+        // JSON 链接添加 → 201 + 摘要，预置数据完整 → 进入 seeding。
+        let response = client
+            .post(format!("{}/api/v1/torrents", server.base))
+            .json(&serde_json::json!({ "link": link }))
+            .send()
+            .await
+            .expect("请求失败");
+        assert_eq!(response.status(), 201);
+        let created: serde_json::Value = response.json().await.expect("JSON 解析失败");
+        assert_eq!(created["name"], "remote.bin");
+        let id = created["id"].as_u64().expect("应有 id");
+        assert_eq!(
+            wait_for_state(&client, &server.base, id, "seeding").await["state"],
+            "seeding"
+        );
+
+        // 重复添加同一链接 → 409 duplicate_info_hash。
+        let response = client
+            .post(format!("{}/api/v1/torrents", server.base))
+            .json(&serde_json::json!({ "link": link }))
+            .send()
+            .await
+            .expect("请求失败");
+        assert_eq!(response.status(), 409);
+        let body: serde_json::Value = response.json().await.expect("JSON 解析失败");
+        assert_eq!(body["code"], "duplicate_info_hash");
+
+        // 404：502 torrent_fetch_failed。
+        let missing = spawn_http_fixture("404 Not Found", b"not found".to_vec()).await;
+        let response = client
+            .post(format!("{}/api/v1/torrents", server.base))
+            .json(&serde_json::json!({ "link": format!("http://{missing}/missing.torrent") }))
+            .send()
+            .await
+            .expect("请求失败");
+        assert_eq!(response.status(), 502);
+        let body: serde_json::Value = response.json().await.expect("JSON 解析失败");
+        assert_eq!(body["code"], "torrent_fetch_failed");
+
+        // 响应体不是合法 torrent：400 invalid_torrent。
+        let garbage = spawn_http_fixture("200 OK", b"not a torrent".to_vec()).await;
+        let response = client
+            .post(format!("{}/api/v1/torrents", server.base))
+            .json(&serde_json::json!({ "link": format!("http://{garbage}/bad.torrent") }))
+            .send()
+            .await
+            .expect("请求失败");
+        assert_eq!(response.status(), 400);
+        let body: serde_json::Value = response.json().await.expect("JSON 解析失败");
+        assert_eq!(body["code"], "invalid_torrent");
+
+        // 不支持的链接格式与空链接：400 invalid_request。
+        for bad in ["ftp://example.com/a.torrent", "   ", "not-a-link"] {
+            let response = client
+                .post(format!("{}/api/v1/torrents", server.base))
+                .json(&serde_json::json!({ "link": bad }))
+                .send()
+                .await
+                .expect("请求失败");
+            assert_eq!(response.status(), 400, "链接 {bad:?} 应 400");
+            let body: serde_json::Value = response.json().await.expect("JSON 解析失败");
+            assert_eq!(body["code"], "invalid_request");
+        }
+        // 缺少 link 字段的 JSON：400 invalid_request。
+        let response = client
+            .post(format!("{}/api/v1/torrents", server.base))
+            .json(&serde_json::json!({}))
+            .send()
+            .await
+            .expect("请求失败");
+        assert_eq!(response.status(), 400);
+        server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn add_torrent_by_magnet_link_fetches_metadata_and_handles_errors() {
+        let server = start_test_server().await;
+        let client = reqwest::Client::new();
+        let data = sample_data(20_000, 61);
+        std::fs::write(server.out_dir.path().join("magnet.bin"), &data).expect("写入失败");
+        let info_bytes = build_info_bytes("magnet.bin", &data, 16384);
+        let info_hash: [u8; 20] = Sha1::digest(&info_bytes).into();
+        let hash_hex = crate::hex_lower(&info_hash);
+        let peer_addr = spawn_metadata_peer(info_bytes.clone(), info_hash).await;
+        let (tracker_url, _announce_rx) = start_mock_tracker(peer_addr).await;
+        let magnet = format!("magnet:?xt=urn:btih:{hash_hex}&tr={tracker_url}");
+
+        // 通过 magnet 链接添加：经 tracker 发现 mock 元数据对端 → 拉取并校验 info → 添加并做种。
+        let response = client
+            .post(format!("{}/api/v1/torrents", server.base))
+            .json(&serde_json::json!({ "link": magnet }))
+            .send()
+            .await
+            .expect("请求失败");
+        assert_eq!(response.status(), 201);
+        let created: serde_json::Value = response.json().await.expect("JSON 解析失败");
+        assert_eq!(created["name"], "magnet.bin");
+        assert_eq!(created["info_hash"], hash_hex.as_str());
+        let id = created["id"].as_u64().expect("应有 id");
+        assert_eq!(
+            wait_for_state(&client, &server.base, id, "seeding").await["state"],
+            "seeding"
+        );
+
+        // 非法 magnet 语法：400 invalid_request。
+        let response = client
+            .post(format!("{}/api/v1/torrents", server.base))
+            .json(&serde_json::json!({ "link": "magnet:?xt=bogus" }))
+            .send()
+            .await
+            .expect("请求失败");
+        assert_eq!(response.status(), 400);
+        let body: serde_json::Value = response.json().await.expect("JSON 解析失败");
+        assert_eq!(body["code"], "invalid_request");
+
+        // 无 tracker 也无候选 peer 的 magnet：502 metadata_failed。
+        let lonely = format!("magnet:?xt=urn:btih:{}", "a".repeat(40));
+        let response = client
+            .post(format!("{}/api/v1/torrents", server.base))
+            .json(&serde_json::json!({ "link": lonely }))
+            .send()
+            .await
+            .expect("请求失败");
+        assert_eq!(response.status(), 502);
+        let body: serde_json::Value = response.json().await.expect("JSON 解析失败");
+        assert_eq!(body["code"], "metadata_failed");
         server.stop().await;
     }
 }

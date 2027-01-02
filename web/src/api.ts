@@ -233,6 +233,20 @@ export function addTorrent(file: File): Promise<TorrentSummary> {
   return request<TorrentSummary>('/api/v1/torrents', { method: 'POST', body: form })
 }
 
+/**
+ * 通过链接添加 torrent（M28 适配：`magnet:` 磁力链接或 `http(s)://` `.torrent` 链接）。
+ *
+ * 后端解析磁力元数据（最长约 30 s）或下载 `.torrent`（最长约 20 s），因此该请求可能较慢；
+ * 失败时返回 `invalid_request` / `metadata_failed` / `torrent_fetch_failed` / `invalid_torrent` 等错误码。
+ */
+export function addTorrentLink(link: string): Promise<TorrentSummary> {
+  return request<TorrentSummary>('/api/v1/torrents', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ link }),
+  })
+}
+
 /** 删除 torrent；`deleteFiles` 为 true 时同时删除已下载文件。 */
 export async function deleteTorrent(id: number, deleteFiles: boolean): Promise<void> {
   const query = deleteFiles ? 'true' : 'false'

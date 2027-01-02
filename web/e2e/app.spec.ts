@@ -3,11 +3,13 @@
 // 搜索/状态筛选/排序/多选批量操作与删除确认、设置对话框（全局限速/队列/主题/语言持久化）与
 // 基础可访问性（图标按钮 aria-label、搜索框可访问名称）。
 
-import { mkdtempSync } from 'node:fs'
+import { mkdtempSync, writeFileSync } from 'node:fs'
+import { createServer } from 'node:http'
+import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { expect, startAppServer, stopAppServer, test } from './fixtures'
-import { prepareSingleFileTorrent } from './torrent'
+import { makeData, prepareSingleFileTorrent, singleFileTorrent } from './torrent'
 
 /** 创建用例私有的 torrent 文件临时目录。 */
 function torrentDir(): string {
@@ -249,5 +251,46 @@ test('token auth: browser opens via ?token= and API/SSE/upload work', async ({ p
     await expect(page.getByTestId('conn-status')).toHaveAttribute('aria-label', '已连接后端')
   } finally {
     await stopAppServer(app)
+  }
+})
+
+test('adds a torrent by link through the add dialog', async ({ page, app }) => {
+  // 本地 HTTP 源提供 `.torrent` 文件（预置数据完整 → 添加后直接做种）。
+  const data = makeData(24_000, 33)
+  writeFileSync(join(app.outDir, 'linked.bin'), data)
+  const torrent = singleFileTorrent('linked.bin', data)
+  let requests = 0
+  const httpServer = createServer((_req, res) => {
+    requests += 1
+    res.writeHead(200, { 'content-type': 'application/x-bittorrent' })
+    res.end(torrent)
+  })
+  await new Promise<void>((resolve) => httpServer.listen(0, '127.0.0.1', resolve))
+  const port = (httpServer.address() as AddressInfo).port
+  try {
+    await page.goto(`${app.baseURL}/`)
+    // 点击「添加 Torrent」打开添加对话框（含链接输入与文件选择）。
+    await page.getByTestId('add-torrent').click()
+    const modal = page.getByTestId('add-modal')
+    await expect(modal).toBeVisible()
+
+    // 非法链接：对话框内显示错误并保持打开。
+    await page.locator('[data-testid="add-link-box"] input').fill('ftp://example.com/x.torrent')
+    await page.getByTestId('add-link-submit').click()
+    await expect(page.getByTestId('add-link-error')).toContainText('链接格式不支持')
+
+    // 合法 HTTP `.torrent` 链接：后端下载并添加 → 对话框关闭 → 列表出现并做种。
+    await page
+      .locator('[data-testid="add-link-box"] input')
+      .fill(`http://127.0.0.1:${port}/linked.torrent`)
+    await page.getByTestId('add-link-submit').click()
+    await expect(modal).toBeHidden()
+    const row = page.getByTestId('torrent-row')
+    await expect(row).toHaveCount(1)
+    await expect(row).toContainText('linked.bin')
+    await expect(row.getByTestId('row-state')).toHaveText('做种中', { timeout: 10000 })
+    expect(requests).toBeGreaterThan(0)
+  } finally {
+    await new Promise<void>((resolve) => httpServer.close(() => resolve()))
   }
 })

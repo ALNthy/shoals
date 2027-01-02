@@ -8,6 +8,7 @@ import { defineStore } from 'pinia'
 import { computed, ref } from 'vue'
 import {
   addTorrent,
+  addTorrentLink,
   ApiError,
   deleteTorrent,
   getTorrent,
@@ -314,6 +315,15 @@ export const useTorrentsStore = defineStore('torrents', () => {
     return errors
   }
 
+  /** 通过链接（magnet: 或 http(s):// .torrent）添加 torrent；成功返回摘要并合并到列表。 */
+  async function addLink(link: string): Promise<TorrentSummary> {
+    const trimmed = link.trim()
+    if (!trimmed) throw new ApiError(t('add.linkEmpty'))
+    const summary = await addTorrentLink(trimmed)
+    upsert(summary)
+    return summary
+  }
+
   /** 批量暂停（逐项串行调用单条 API）；返回失败信息列表。 */
   async function pause(ids: number[]): Promise<string[]> {
     const errors: string[] = []
@@ -497,6 +507,7 @@ export const useTorrentsStore = defineStore('torrents', () => {
     stop,
     refresh,
     addFiles,
+    addLink,
     pause,
     resume,
     remove,
