@@ -6,7 +6,7 @@
 import { mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { expect, test } from './fixtures'
+import { expect, startAppServer, stopAppServer, test } from './fixtures'
 import { prepareSingleFileTorrent } from './torrent'
 
 /** 创建用例私有的 torrent 文件临时目录。 */
@@ -219,4 +219,30 @@ test('settings modal saves limits, theme and locale persist, basic accessibility
   await expect(page.getByTestId('add-torrent')).toContainText('Add Torrent')
   await expect(page.getByTestId('empty-state')).toContainText('No torrents yet')
   await expect(page.locator('html')).toHaveAttribute('lang', 'en')
+})
+
+test('token auth: browser opens via ?token= and API/SSE/upload work', async ({ page }) => {
+  const app = await startAppServer(['--token', 'e2e-secret'])
+  try {
+    // 无令牌打开首页：401（页面为纯文本提示）。
+    const denied = await page.goto(`${app.baseURL}/`)
+    expect(denied?.status()).toBe(401)
+    expect(await page.textContent('body')).toContain('需要访问令牌')
+
+    // 首次用 ?token= 打开：页面加载、地址栏移除令牌（localStorage 保存）。
+    const torrentPath = prepareSingleFileTorrent(torrentDir(), app.outDir, 'golf.bin', 30000)
+    const allowed = await page.goto(`${app.baseURL}/?token=e2e-secret`)
+    expect(allowed?.status()).toBe(200)
+    expect(page.url()).not.toContain('token=')
+    await expect(page.getByTestId('empty-state')).toBeVisible()
+
+    // 前端从 localStorage 取令牌：上传（Authorization）与 SSE（?token=）都正常。
+    await page.locator('[data-testid="file-input"]').setInputFiles(torrentPath)
+    const row = page.getByTestId('torrent-row')
+    await expect(row).toHaveCount(1)
+    await expect(row.getByTestId('row-state')).toHaveText('做种中', { timeout: 10000 })
+    await expect(page.getByTestId('conn-status')).toHaveAttribute('aria-label', '已连接后端')
+  } finally {
+    await stopAppServer(app)
+  }
 })

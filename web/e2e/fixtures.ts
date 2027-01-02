@@ -17,16 +17,23 @@ export interface AppServer {
   proc: ChildProcess
 }
 
-/** 启动 `btd serve` 并等待 stderr 打印 `listening on http://...`。 */
-async function startServer(): Promise<AppServer> {
+/**
+ * 启动一个 `btd serve` 实例（M29：`extraArgs` 追加到 `--out` 之后，例如 `['--token', 'xxx']`）
+ * 并等待 stderr 打印 `listening on http://...`。
+ */
+export async function startAppServer(extraArgs: string[] = []): Promise<AppServer> {
   const repoRoot = resolve(process.cwd(), '..')
   const exe = process.platform === 'win32' ? 'btd.exe' : 'btd'
   const bin = process.env.BTD_BIN ?? join(repoRoot, 'target', 'debug', exe)
   const outDir = mkdtempSync(join(tmpdir(), 'shoals-e2e-out-'))
-  const proc = spawn(bin, ['serve', '--port', '0', '--listen-port', '0', '--out', outDir], {
-    cwd: repoRoot,
-    stdio: ['ignore', 'ignore', 'pipe'],
-  })
+  const proc = spawn(
+    bin,
+    ['serve', '--port', '0', '--listen-port', '0', '--out', outDir, ...extraArgs],
+    {
+      cwd: repoRoot,
+      stdio: ['ignore', 'ignore', 'pipe'],
+    },
+  )
   const baseURL = await new Promise<string>((resolveUrl, rejectUrl) => {
     let stderr = ''
     // 按完整行解析监听地址：stderr 分块到达时不能对半行做正则匹配（否则可能截到不完整的端口）。
@@ -58,24 +65,29 @@ async function startServer(): Promise<AppServer> {
   return { baseURL, outDir, proc }
 }
 
+/** 停止服务并清理临时下载目录。 */
+export async function stopAppServer(server: AppServer): Promise<void> {
+  server.proc.kill()
+  await new Promise<void>((done) => {
+    if (server.proc.exitCode !== null) {
+      done()
+      return
+    }
+    const timer = setTimeout(() => done(), 3000)
+    server.proc.once('exit', () => {
+      clearTimeout(timer)
+      done()
+    })
+  })
+  rmSync(server.outDir, { recursive: true, force: true })
+}
+
 /** 扩展的 `test`：提供 `app` fixture（独立后端与下载目录）。 */
 export const test = base.extend<{ app: AppServer }>({
   app: async ({}, use) => {
-    const server = await startServer()
+    const server = await startAppServer()
     await use(server)
-    server.proc.kill()
-    await new Promise<void>((done) => {
-      if (server.proc.exitCode !== null) {
-        done()
-        return
-      }
-      const timer = setTimeout(() => done(), 3000)
-      server.proc.once('exit', () => {
-        clearTimeout(timer)
-        done()
-      })
-    })
-    rmSync(server.outDir, { recursive: true, force: true })
+    await stopAppServer(server)
   },
 })
 

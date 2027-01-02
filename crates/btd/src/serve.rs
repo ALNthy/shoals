@@ -143,6 +143,14 @@ pub(crate) struct ServeArgs {
     /// 配置文件中的相对路径（out/state_dir）相对于配置文件所在目录解析
     #[arg(long, value_name = "PATH")]
     pub(crate) config: Option<PathBuf>,
+    /// HTTP 监听地址（M29；默认 127.0.0.1 只绑回环）：显式给出非回环地址才允许远程访问，
+    /// 且必须同时设置 --token（否则启动报错）
+    #[arg(long, value_name = "IP")]
+    pub(crate) bind: Option<IpAddr>,
+    /// 访问令牌（M29，可选）：启用后全部 HTTP 请求（API、SSE、静态资源）都需携带令牌；
+    /// 浏览器首次用 `/?token=<令牌>` 打开（下发 Cookie），脚本用 `Authorization: Bearer`
+    #[arg(long, value_name = "TOKEN")]
+    pub(crate) token: Option<String>,
 }
 
 /// 合并 CLI（显式参数）与配置文件后的 `btd serve` 启动参数（M27）。
@@ -178,6 +186,10 @@ struct ResolvedServeArgs {
     socks5: Option<btd_core::socks5::Socks5Proxy>,
     /// 出站 MSE/PE 加密策略。
     encryption: btd_core::mse::EncryptionPolicy,
+    /// HTTP 监听绑定地址（M29：默认 127.0.0.1；非回环必须已设置 token）。
+    bind: IpAddr,
+    /// 访问令牌（M29；`None` = 不鉴权，默认行为不变）。
+    token: Option<String>,
 }
 
 /// 读取 `--config`（若有）并与 CLI 显式参数合并（M27）。
@@ -263,6 +275,26 @@ fn resolve_serve_args(args: &ServeArgs, matches: &ArgMatches) -> anyhow::Result<
         }
         proxy
     });
+    // M29：监听地址（默认回环）与访问令牌合并校验。
+    let bind = args
+        .bind
+        .or(config.bind)
+        .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
+    let token = args.token.clone().or_else(|| config.token.clone());
+    if let Some(token) = &token {
+        if token.is_empty() {
+            bail!("访问令牌不能为空（--token 或配置文件中的 token）");
+        }
+        if !token
+            .bytes()
+            .all(|byte| (0x21..=0x7e).contains(&byte) && byte != b';' && byte != b',')
+        {
+            bail!("访问令牌只能包含可见 ASCII 字符，且不能包含空白、分号或逗号");
+        }
+    }
+    if !bind.is_loopback() && token.is_none() {
+        bail!("监听非回环地址 {bind} 必须同时设置 --token（或配置文件中的 token）");
+    }
     Ok(ResolvedServeArgs {
         port,
         listen_port,
@@ -278,6 +310,8 @@ fn resolve_serve_args(args: &ServeArgs, matches: &ArgMatches) -> anyhow::Result<
         announce_port,
         socks5,
         encryption: encrypt.into(),
+        bind,
+        token,
     })
 }
 
@@ -290,9 +324,9 @@ pub(crate) fn cmd_serve(args: &ServeArgs, matches: &ArgMatches) -> anyhow::Resul
         .build()
         .context("创建异步运行时失败")?;
     runtime.block_on(async {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, resolved.port))
+        let listener = TcpListener::bind((resolved.bind, resolved.port))
             .await
-            .with_context(|| format!("监听 127.0.0.1:{} 失败", resolved.port))?;
+            .with_context(|| format!("监听 {}:{} 失败", resolved.bind, resolved.port))?;
         let addr = listener.local_addr().context("获取监听地址失败")?;
         let bt_listener =
             btd_core::engine::bind_inbound_listener(resolved.listen_port, resolved.ipv4_only)
@@ -302,11 +336,13 @@ pub(crate) fn cmd_serve(args: &ServeArgs, matches: &ArgMatches) -> anyhow::Resul
         // 打印实际监听地址（--port / --listen-port 为 0 时由系统分配；测试与用户据此发现端口）。
         eprintln!("listening on http://{addr}");
         eprintln!("bt listening on {bt_addr}");
+        // 日志不打印令牌明文，只记录是否启用鉴权。
         tracing::info!(
             %addr,
             %bt_addr,
             out = %resolved.out.display(),
             state_dir = ?resolved.state_dir,
+            auth = resolved.token.is_some(),
             "btd serve 启动"
         );
         let session = Session::start(
@@ -324,29 +360,46 @@ pub(crate) fn cmd_serve(args: &ServeArgs, matches: &ArgMatches) -> anyhow::Resul
             resolved.encryption,
             resolved.state_dir,
         )?;
-        run_server(listener, session, PathBuf::from(WEB_DIST_DIR), async {
-            let _ = tokio::signal::ctrl_c().await;
-        })
+        let security = SecurityConfig {
+            bind: resolved.bind,
+            token: resolved.token.clone(),
+        };
+        run_server(
+            listener,
+            session,
+            PathBuf::from(WEB_DIST_DIR),
+            security,
+            async {
+                let _ = tokio::signal::ctrl_c().await;
+            },
+        )
         .await
     })
 }
 
 /// 运行 HTTP 服务直到 `shutdown` 完成；随后在优雅期内停止接受新连接，
 /// 超时则强制关闭剩余连接（例如 SSE 长连接），取消并等待所有 torrent 任务，释放端口。
+///
+/// `security` 为 M29 的绑定/鉴权配置（默认回环 + 无令牌 = 旧行为）。
 async fn run_server(
     listener: tokio::net::TcpListener,
     session: Session,
     web_dir: PathBuf,
+    security: SecurityConfig,
     shutdown: impl std::future::Future<Output = ()> + Send + 'static,
 ) -> anyhow::Result<()> {
-    let app = build_router(session.clone(), web_dir);
+    let app = build_router(session.clone(), web_dir, security);
     let (stop_tx, stop_rx) = oneshot::channel::<()>();
     let mut serve_task = tokio::spawn(async move {
-        axum::serve(listener, app)
-            .with_graceful_shutdown(async move {
-                let _ = stop_rx.await;
-            })
-            .await
+        // M29：需要 ConnectInfo<SocketAddr> 以按客户端 IP 限流。
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(async move {
+            let _ = stop_rx.await;
+        })
+        .await
     });
     shutdown.await;
     let _ = stop_tx.send(());
@@ -2918,18 +2971,224 @@ async fn events_handler(
     Sse::new(stream).keep_alive(KeepAlive::default())
 }
 
-/// 校验 `Host`/`Origin` 头：只允许 loopback 主机名（防 DNS rebinding）。
-async fn host_origin_guard(request: Request, next: Next) -> Response {
+/// HTTP 安全配置（M29）：绑定地址与访问令牌。
+///
+/// 默认（`127.0.0.1` + 无令牌）与 M28 行为一致：只接受回环 Host/Origin、不鉴权。
+#[derive(Debug, Clone)]
+struct SecurityConfig {
+    /// HTTP 监听绑定地址（非回环地址启用远程访问模式，启动前已要求必须设置令牌）。
+    bind: IpAddr,
+    /// 访问令牌（`None` = 不鉴权）。
+    token: Option<String>,
+}
+
+impl Default for SecurityConfig {
+    fn default() -> Self {
+        Self {
+            bind: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            token: None,
+        }
+    }
+}
+
+/// 每个客户端 IP 的限流突发容量（令牌桶容量；M29）。
+const RATE_LIMIT_BURST: f64 = 120.0;
+/// 每个客户端 IP 的限流补充速率（请求/秒；M29）。
+const RATE_LIMIT_PER_SECOND: f64 = 60.0;
+/// 访问令牌 Cookie 名（M29；首次带 `?token=` 打开 HTML 时下发）。
+const AUTH_COOKIE_NAME: &str = "shoals_token";
+
+/// 内部共享安全状态（M29）：Host/Origin 策略、访问令牌与限流器（中间件间共享）。
+struct SecurityState {
+    /// 是否绑定在回环地址（决定 Host/Origin 校验策略）。
+    bind_is_loopback: bool,
+    /// 访问令牌（`None` = 不鉴权）。
+    token: Option<String>,
+    /// 每 IP 令牌桶限流器。
+    rate_limiter: RateLimiterState,
+}
+
+/// 每 IP 令牌桶限流器（M29）：容量 [`RATE_LIMIT_BURST`]、速率 [`RATE_LIMIT_PER_SECOND`]。
+#[derive(Debug, Default)]
+struct RateLimiterState {
+    /// `客户端 IP → 令牌桶`。
+    buckets: Mutex<HashMap<IpAddr, RateBucket>>,
+}
+
+/// 单个 IP 的令牌桶状态。
+#[derive(Debug)]
+struct RateBucket {
+    /// 当前可用令牌数。
+    tokens: f64,
+    /// 上次扣减/补充时刻。
+    last: Instant,
+}
+
+impl RateLimiterState {
+    /// 尝试为 `ip` 扣除一个令牌；不足返回 `false`（调用方应响应 429）。
+    fn allow(&self, ip: IpAddr, now: Instant) -> bool {
+        let mut buckets = self
+            .buckets
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // 防止桶表随来源 IP 增长而无限膨胀：超过 1024 个 IP 时清理 60 秒未活跃的条目。
+        if buckets.len() > 1024 {
+            buckets.retain(|_, bucket| {
+                now.saturating_duration_since(bucket.last) < Duration::from_secs(60)
+            });
+        }
+        let bucket = buckets.entry(ip).or_insert(RateBucket {
+            tokens: RATE_LIMIT_BURST,
+            last: now,
+        });
+        let elapsed = now.saturating_duration_since(bucket.last).as_secs_f64();
+        bucket.tokens = (bucket.tokens + elapsed * RATE_LIMIT_PER_SECOND).min(RATE_LIMIT_BURST);
+        bucket.last = now;
+        if bucket.tokens >= 1.0 {
+            bucket.tokens -= 1.0;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// 请求限流中间件（M29）：按客户端 IP 令牌桶限速，超出返回 429 `rate_limited` + `Retry-After: 1`。
+///
+/// 位于最外层（先于 Host/Origin 与鉴权检查），同时约束未授权请求，缓解令牌暴力猜测。
+/// 请求扩展中没有 `ConnectInfo<SocketAddr>`（例如测试里直接调用 router）时放行不限流。
+async fn rate_limit_guard(
+    State(security): State<Arc<SecurityState>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    if let Some(connect) = request
+        .extensions()
+        .get::<axum::extract::ConnectInfo<SocketAddr>>()
+    {
+        if !security.rate_limiter.allow(connect.0.ip(), Instant::now()) {
+            let mut response = ApiError::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "rate_limited",
+                "请求过于频繁，请稍后重试",
+            )
+            .into_response();
+            response.headers_mut().insert(
+                axum::http::header::RETRY_AFTER,
+                HeaderValue::from_static("1"),
+            );
+            return response;
+        }
+    }
+    next.run(request).await
+}
+
+/// 访问令牌校验中间件（M29）：配置令牌时校验 `Authorization: Bearer`、`?token=` 或 Cookie。
+///
+/// - 未配置令牌：直接放行（默认行为不变）；
+/// - `/api/` 路径未授权：401 JSON `{code:"unauthorized"}` + `WWW-Authenticate: Bearer`；
+/// - 其它（静态资源/HTML）未授权：401 纯文本（提示用 `/?token=<令牌>` 打开）；
+/// - 带有效 `?token=` 访问 HTML 页面时：在 200 `text/html` 响应上下发
+///   `Set-Cookie: shoals_token=<令牌>; Path=/; HttpOnly; SameSite=Strict`，供 `/assets/*` 等
+///   静态子请求自动携带（浏览器无法给 `<script>` 请求添加 Authorization 头）。
+async fn auth_guard(
+    State(security): State<Arc<SecurityState>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let Some(expected) = security.token.as_deref() else {
+        return next.run(request).await;
+    };
     let headers = request.headers();
-    let host_ok = headers
-        .get("host")
+    let query_token = query_param(request.uri().query(), "token");
+    let bearer = headers
+        .get(axum::http::header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
-        .is_some_and(host_allowed);
+        .and_then(|value| value.strip_prefix("Bearer "));
+    let cookie = headers
+        .get(axum::http::header::COOKIE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|cookies| cookie_value(cookies, AUTH_COOKIE_NAME));
+    let query_ok = query_token
+        .as_deref()
+        .is_some_and(|token| token_eq(expected, token));
+    let authorized = query_ok
+        || bearer.is_some_and(|token| token_eq(expected, token))
+        || cookie.is_some_and(|token| token_eq(expected, token));
+    let is_api = request.uri().path().starts_with("/api/");
+    if !authorized {
+        if is_api {
+            let mut response = ApiError::new(
+                StatusCode::UNAUTHORIZED,
+                "unauthorized",
+                "未授权：需要访问令牌",
+            )
+            .into_response();
+            response.headers_mut().insert(
+                axum::http::header::WWW_AUTHENTICATE,
+                HeaderValue::from_static("Bearer"),
+            );
+            return response;
+        }
+        return (
+            StatusCode::UNAUTHORIZED,
+            [(
+                axum::http::header::CONTENT_TYPE,
+                "text/plain; charset=utf-8",
+            )],
+            "需要访问令牌：请使用 /?token=<令牌> 打开页面",
+        )
+            .into_response();
+    }
+    let set_cookie = query_ok && !is_api;
+    let mut response = next.run(request).await;
+    if set_cookie && response.status() == StatusCode::OK {
+        let is_html = response
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|content_type| content_type.starts_with("text/html"));
+        if is_html {
+            if let Ok(value) = HeaderValue::from_str(&format!(
+                "{AUTH_COOKIE_NAME}={expected}; Path=/; HttpOnly; SameSite=Strict"
+            )) {
+                response
+                    .headers_mut()
+                    .append(axum::http::header::SET_COOKIE, value);
+            }
+        }
+    }
+    response
+}
+
+/// 校验 `Host`/`Origin` 头（M29 扩展）：回环绑定时只允许 loopback 主机名（防 DNS rebinding）；
+/// 非回环绑定（远程访问模式）时只要求 Host 语法合法（防 rebinding 依赖访问令牌），
+/// 且 Origin 若存在必须与请求 Host 同源（防跨站带令牌请求）或为回环页面。
+async fn host_origin_guard(
+    State(security): State<Arc<SecurityState>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let headers = request.headers();
+    let host = headers
+        .get(axum::http::header::HOST)
+        .and_then(|value| value.to_str().ok());
+    let host_ok = match host {
+        Some(value) if security.bind_is_loopback => host_allowed(value),
+        Some(value) => any_host_allowed(value),
+        None => false,
+    };
     if !host_ok {
         return ApiError::forbidden().into_response();
     }
-    if let Some(origin) = headers.get("origin") {
-        let origin_ok = origin.to_str().ok().is_some_and(origin_allowed);
+    if let Some(origin) = headers.get(axum::http::header::ORIGIN) {
+        let origin_ok = origin.to_str().ok().is_some_and(|origin| {
+            if security.bind_is_loopback {
+                origin_allowed(origin)
+            } else {
+                origin_allowed(origin) || host.is_some_and(|host| origin_matches_host(origin, host))
+            }
+        });
         if !origin_ok {
             return ApiError::forbidden().into_response();
         }
@@ -3005,8 +3264,130 @@ fn origin_allowed(origin: &str) -> bool {
     host_allowed(rest)
 }
 
+/// 非回环绑定模式的 Host 语法校验（M29）：允许任意主机名或 IP 字面量，带可选数字端口。
+///
+/// 防 DNS rebinding 由访问令牌承担（所有 API/静态资源都需要令牌），这里只拒绝明显畸形值。
+fn any_host_allowed(value: &str) -> bool {
+    if value.is_empty()
+        || value.bytes().any(|byte| {
+            byte <= 0x20 || byte == 0x7f || byte == b'/' || byte == b'\\' || byte == b'@'
+        })
+    {
+        return false;
+    }
+    if let Some(rest) = value.strip_prefix('[') {
+        // IPv6 字面量：形如 [::1] 或 [::1]:3030。
+        let Some(end) = rest.find(']') else {
+            return false;
+        };
+        let after = &rest[end + 1..];
+        if after.is_empty() {
+            return true;
+        }
+        return after
+            .strip_prefix(':')
+            .is_some_and(|port| !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()));
+    }
+    // 未加括号的 IPv6 或多余冒号视为非法 Host。
+    if value.bytes().filter(|byte| *byte == b':').count() > 1 {
+        return false;
+    }
+    match value.rsplit_once(':') {
+        Some((name, port)) => {
+            !name.is_empty() && !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit())
+        }
+        None => true,
+    }
+}
+
+/// 非回环模式的 Origin 校验（M29）：`http(s)://<authority>` 的 authority 必须与请求 Host 一致。
+fn origin_matches_host(origin: &str, host: &str) -> bool {
+    let Some((scheme, rest)) = origin.split_once("://") else {
+        return false;
+    };
+    if !(scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")) {
+        return false;
+    }
+    rest.eq_ignore_ascii_case(host)
+}
+
+/// 常量时间字符串比较（M29）：用于访问令牌校验，避免按字节提前返回的时序侧信道。
+fn token_eq(expected: &str, provided: &str) -> bool {
+    let expected = expected.as_bytes();
+    let provided = provided.as_bytes();
+    if expected.len() != provided.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (a, b) in expected.iter().zip(provided.iter()) {
+        diff |= a ^ b;
+    }
+    diff == 0
+}
+
+/// 从查询串中取 `name` 参数的值（M29；percent 解码，`+` 视为空格）。
+fn query_param(query: Option<&str>, name: &str) -> Option<String> {
+    let query = query?;
+    for pair in query.split('&') {
+        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+        if key == name {
+            return Some(percent_decode(value));
+        }
+    }
+    None
+}
+
+/// 最小 percent 解码（M29）：`%XX` 十六进制转字节、`+` 转空格；非法序列保持原样。
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'+' => {
+                out.push(b' ');
+                index += 1;
+            }
+            b'%' if index + 2 < bytes.len() => {
+                let high = (bytes[index + 1] as char).to_digit(16);
+                let low = (bytes[index + 2] as char).to_digit(16);
+                match (high, low) {
+                    (Some(high), Some(low)) => {
+                        out.push((high * 16 + low) as u8);
+                        index += 3;
+                    }
+                    _ => {
+                        out.push(bytes[index]);
+                        index += 1;
+                    }
+                }
+            }
+            byte => {
+                out.push(byte);
+                index += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// 从 `Cookie` 请求头中取指定名称的 cookie 值（M29；`a=b; name=value`）。
+fn cookie_value<'a>(cookies: &'a str, name: &str) -> Option<&'a str> {
+    for part in cookies.split(';') {
+        let Some((key, value)) = part.trim().split_once('=') else {
+            continue;
+        };
+        if key.trim() == name {
+            return Some(value.trim());
+        }
+    }
+    None
+}
+
 /// 构建完整路由：`/api/v1` 嵌套 API 路由 + `/api/v1` 外静态资源（SPA 回退 index.html）+ 安全中间件。
-fn build_router(session: Session, web_dir: PathBuf) -> Router {
+///
+/// 中间件顺序（由外到内）：cache_headers → rate_limit → host_origin → auth → 路由（M29）。
+fn build_router(session: Session, web_dir: PathBuf, security: SecurityConfig) -> Router {
     let api = Router::new()
         .route("/session", get(get_session).patch(patch_session))
         .route(
@@ -3024,12 +3405,28 @@ fn build_router(session: Session, web_dir: PathBuf) -> Router {
         .fallback(api_not_found)
         .with_state(AppState { session });
 
+    let state = Arc::new(SecurityState {
+        bind_is_loopback: security.bind.is_loopback(),
+        token: security.token,
+        rate_limiter: RateLimiterState::default(),
+    });
     let index = web_dir.join("index.html");
     let static_service = ServeDir::new(&web_dir).fallback(ServeFile::new(index));
     Router::new()
         .nest("/api/v1", api)
         .fallback_service(static_service)
-        .layer(middleware::from_fn(host_origin_guard))
+        .layer(middleware::from_fn_with_state(
+            Arc::clone(&state),
+            auth_guard,
+        ))
+        .layer(middleware::from_fn_with_state(
+            Arc::clone(&state),
+            host_origin_guard,
+        ))
+        .layer(middleware::from_fn_with_state(
+            Arc::clone(&state),
+            rate_limit_guard,
+        ))
         .layer(middleware::from_fn(cache_headers_guard))
 }
 
@@ -3073,11 +3470,12 @@ mod tests {
         }
     }
 
-    /// 启动测试服务器（可指定下载完成后是否做种）。
-    async fn start_server_with_seeding(
+    /// 启动测试服务器（可指定是否做种与 M29 安全配置）。
+    async fn start_server_with_security(
         out_dir: tempfile::TempDir,
         web_dir: tempfile::TempDir,
         seeding: bool,
+        security: SecurityConfig,
     ) -> TestServer {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
             .await
@@ -3108,6 +3506,7 @@ mod tests {
             listener,
             session.clone(),
             web_dir.path().to_path_buf(),
+            security,
             async move {
                 let _ = shutdown_rx.await;
             },
@@ -3121,6 +3520,15 @@ mod tests {
             out_dir,
             web_dir,
         }
+    }
+
+    /// 启动测试服务器（可指定下载完成后是否做种；默认回环 + 不鉴权）。
+    async fn start_server_with_seeding(
+        out_dir: tempfile::TempDir,
+        web_dir: tempfile::TempDir,
+        seeding: bool,
+    ) -> TestServer {
+        start_server_with_security(out_dir, web_dir, seeding, SecurityConfig::default()).await
     }
 
     /// 启动带默认 web 目录（含 index.html）的测试服务器（默认开启做种）。
@@ -5256,6 +5664,7 @@ mod tests {
             listener,
             session.clone(),
             web_dir.path().to_path_buf(),
+            SecurityConfig::default(),
             async move {
                 let _ = shutdown_rx.await;
             },
@@ -5505,6 +5914,7 @@ mod tests {
             listener,
             session.clone(),
             web_dir.path().to_path_buf(),
+            SecurityConfig::default(),
             async move {
                 let _ = shutdown_rx.await;
             },
@@ -6283,6 +6693,391 @@ mod tests {
             detail["peer_list"].as_array().is_some_and(Vec::is_empty),
             "连接断开后 peer_list 应清空"
         );
+        server.stop().await;
+    }
+
+    // ---------- M29：远程访问与鉴权 ----------
+
+    /// 启动带访问令牌的测试服务器（回环绑定 + token）。
+    async fn start_token_server(token: &str) -> TestServer {
+        let out_dir = tempfile::tempdir().expect("创建临时目录失败");
+        let web_dir = tempfile::tempdir().expect("创建临时目录失败");
+        std::fs::write(web_dir.path().join("index.html"), "<html>index</html>")
+            .expect("写入 index.html 失败");
+        start_server_with_security(
+            out_dir,
+            web_dir,
+            true,
+            SecurityConfig {
+                bind: IpAddr::V4(Ipv4Addr::LOCALHOST),
+                token: Some(token.to_string()),
+            },
+        )
+        .await
+    }
+
+    /// 用原始 TCP 发一条 HTTP/1.1 请求（可自定义 Host/Origin 等头），返回状态码。
+    async fn raw_http_status(base: &str, request: &str) -> u16 {
+        let host_port = base.strip_prefix("http://").expect("base 应带 http://");
+        let mut stream = TcpStream::connect(host_port).await.expect("连接失败");
+        stream
+            .write_all(request.as_bytes())
+            .await
+            .expect("写请求失败");
+        stream.flush().await.expect("flush 失败");
+        let mut response = Vec::new();
+        stream.read_to_end(&mut response).await.expect("读响应失败");
+        let text = String::from_utf8_lossy(&response);
+        text.lines()
+            .next()
+            .and_then(|line| line.split_whitespace().nth(1))
+            .and_then(|code| code.parse().ok())
+            .unwrap_or(0)
+    }
+
+    #[test]
+    fn auth_helper_functions_match_expected_semantics() {
+        // token_eq：常量时间相等。
+        assert!(token_eq("s3cret", "s3cret"));
+        assert!(!token_eq("s3cret", "s3creT"));
+        assert!(!token_eq("s3cret", "s3cre"));
+        assert!(token_eq("", ""));
+
+        // percent_decode：%XX 与 '+'。
+        assert_eq!(percent_decode("a%2Bb+c%2Fd"), "a+b c/d");
+        assert_eq!(percent_decode("plain"), "plain");
+        assert_eq!(percent_decode("%zz"), "%zz");
+        assert_eq!(percent_decode("abc%"), "abc%");
+        assert_eq!(percent_decode("%41%42"), "AB");
+
+        // query_param：取指定参数并解码。
+        assert_eq!(
+            query_param(Some("a=1&token=s3%2Bcret&b=2"), "token").as_deref(),
+            Some("s3+cret")
+        );
+        assert_eq!(query_param(Some("a=1"), "token"), None);
+        assert_eq!(query_param(None, "token"), None);
+
+        // cookie_value：按名称取 cookie 值。
+        assert_eq!(
+            cookie_value("a=1; shoals_token=xyz; b=2", "shoals_token"),
+            Some("xyz")
+        );
+        assert_eq!(cookie_value("other=1", "shoals_token"), None);
+
+        // any_host_allowed：宽松 Host 语法（非回环模式）。
+        for ok in [
+            "example.com",
+            "example.com:3030",
+            "127.0.0.1:80",
+            "[::1]",
+            "[::1]:8080",
+            "my-host.local:1",
+        ] {
+            assert!(any_host_allowed(ok), "应允许：{ok}");
+        }
+        for bad in [
+            "",
+            "bad host",
+            "a/b",
+            "user@host",
+            "example.com:",
+            "example.com:abc",
+            "::1",
+            "host\t",
+        ] {
+            assert!(!any_host_allowed(bad), "应拒绝：{bad:?}");
+        }
+
+        // origin_matches_host：同源（忽略大小写）才通过。
+        assert!(origin_matches_host(
+            "http://example.com:3030",
+            "example.com:3030"
+        ));
+        assert!(origin_matches_host("https://Example.COM", "example.com"));
+        assert!(!origin_matches_host("http://evil.example", "example.com"));
+        assert!(!origin_matches_host("ftp://example.com", "example.com"));
+        assert!(!origin_matches_host("example.com", "example.com"));
+    }
+
+    #[tokio::test]
+    async fn auth_requires_token_for_api_sse_and_static_assets() {
+        let server = start_token_server("s3cret").await;
+        let client = reqwest::Client::new();
+        let base = &server.base;
+
+        // API 无令牌：401 JSON + WWW-Authenticate: Bearer。
+        let response = client
+            .get(format!("{base}/api/v1/session"))
+            .send()
+            .await
+            .expect("请求失败");
+        assert_eq!(response.status(), 401);
+        assert_eq!(
+            response
+                .headers()
+                .get("www-authenticate")
+                .and_then(|value| value.to_str().ok()),
+            Some("Bearer")
+        );
+        let body: serde_json::Value = response.json().await.expect("JSON 解析失败");
+        assert_eq!(body["code"], "unauthorized");
+
+        // Authorization: Bearer 通过；错误令牌 401。
+        let response = client
+            .get(format!("{base}/api/v1/session"))
+            .header("authorization", "Bearer s3cret")
+            .send()
+            .await
+            .expect("请求失败");
+        assert_eq!(response.status(), 200);
+        let response = client
+            .get(format!("{base}/api/v1/session"))
+            .header("authorization", "Bearer wrong")
+            .send()
+            .await
+            .expect("请求失败");
+        assert_eq!(response.status(), 401);
+
+        // ?token= 通过（API）；错误值 401。
+        let response = client
+            .get(format!("{base}/api/v1/torrents?token=s3cret"))
+            .send()
+            .await
+            .expect("请求失败");
+        assert_eq!(response.status(), 200);
+        let response = client
+            .get(format!("{base}/api/v1/torrents?token=wrong"))
+            .send()
+            .await
+            .expect("请求失败");
+        assert_eq!(response.status(), 401);
+
+        // Cookie 通过（含其他 cookie）；错误 Cookie 401。
+        let response = client
+            .get(format!("{base}/api/v1/session"))
+            .header("cookie", "other=1; shoals_token=s3cret; another=2")
+            .send()
+            .await
+            .expect("请求失败");
+        assert_eq!(response.status(), 200);
+        let response = client
+            .get(format!("{base}/api/v1/session"))
+            .header("cookie", "shoals_token=wrong")
+            .send()
+            .await
+            .expect("请求失败");
+        assert_eq!(response.status(), 401);
+
+        // SSE：无令牌 401；带 ?token= 返回 200 text/event-stream。
+        let response = client
+            .get(format!("{base}/api/v1/events"))
+            .send()
+            .await
+            .expect("请求失败");
+        assert_eq!(response.status(), 401);
+        let response = client
+            .get(format!("{base}/api/v1/events?token=s3cret"))
+            .send()
+            .await
+            .expect("请求失败");
+        assert_eq!(response.status(), 200);
+        assert!(
+            response
+                .headers()
+                .get("content-type")
+                .and_then(|value| value.to_str().ok())
+                .is_some_and(|value| value.starts_with("text/event-stream")),
+            "SSE 应返回 text/event-stream"
+        );
+        drop(response);
+
+        // 静态首页：无令牌 401 纯文本提示；?token= 200 且下发 Cookie。
+        let response = client
+            .get(format!("{base}/"))
+            .send()
+            .await
+            .expect("请求失败");
+        assert_eq!(response.status(), 401);
+        let text = response.text().await.expect("读取响应失败");
+        assert!(
+            text.contains("需要访问令牌"),
+            "静态资源 401 应提示令牌：{text}"
+        );
+
+        let response = client
+            .get(format!("{base}/?token=s3cret"))
+            .send()
+            .await
+            .expect("请求失败");
+        assert_eq!(response.status(), 200);
+        let set_cookie = response
+            .headers()
+            .get("set-cookie")
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default()
+            .to_string();
+        assert!(
+            set_cookie.contains("shoals_token=s3cret"),
+            "应下发令牌 Cookie：{set_cookie}"
+        );
+        assert!(
+            set_cookie.contains("Path=/"),
+            "Cookie 应 Path=/：{set_cookie}"
+        );
+        assert!(
+            set_cookie.contains("HttpOnly"),
+            "Cookie 应 HttpOnly：{set_cookie}"
+        );
+        assert!(
+            set_cookie.contains("SameSite=Strict"),
+            "Cookie 应 SameSite=Strict：{set_cookie}"
+        );
+
+        // 带 Cookie 访问静态资源（模拟 /assets 子请求）通过。
+        let response = client
+            .get(format!("{base}/index.html"))
+            .header("cookie", "shoals_token=s3cret")
+            .send()
+            .await
+            .expect("请求失败");
+        assert_eq!(response.status(), 200);
+
+        // 错误 query 令牌访问首页 401。
+        let response = client
+            .get(format!("{base}/?token=wrong"))
+            .send()
+            .await
+            .expect("请求失败");
+        assert_eq!(response.status(), 401);
+
+        server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn non_loopback_mode_relaxes_host_and_checks_origin() {
+        let out_dir = tempfile::tempdir().expect("创建临时目录失败");
+        let web_dir = tempfile::tempdir().expect("创建临时目录失败");
+        std::fs::write(web_dir.path().join("index.html"), "<html>index</html>")
+            .expect("写入 index.html 失败");
+        let server = start_server_with_security(
+            out_dir,
+            web_dir,
+            true,
+            SecurityConfig {
+                bind: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+                token: Some("tok".to_string()),
+            },
+        )
+        .await;
+        let base = &server.base;
+
+        // 任意合法 Host + 令牌放行。
+        assert_eq!(
+            raw_http_status(
+                base,
+                "GET /api/v1/session HTTP/1.1\r\nHost: example.com\r\nAuthorization: Bearer tok\r\nConnection: close\r\n\r\n"
+            )
+            .await,
+            200
+        );
+        // 带端口的自定义 Host 同样放行。
+        assert_eq!(
+            raw_http_status(
+                base,
+                "GET /api/v1/session HTTP/1.1\r\nHost: media.example.lan:8443\r\nAuthorization: Bearer tok\r\nConnection: close\r\n\r\n"
+            )
+            .await,
+            200
+        );
+        // 同源 Origin 放行。
+        assert_eq!(
+            raw_http_status(
+                base,
+                "GET /api/v1/session HTTP/1.1\r\nHost: example.com\r\nOrigin: http://example.com\r\nAuthorization: Bearer tok\r\nConnection: close\r\n\r\n"
+            )
+            .await,
+            200
+        );
+        // 跨源 Origin 被拒绝（CSRF 防护）。
+        assert_eq!(
+            raw_http_status(
+                base,
+                "GET /api/v1/session HTTP/1.1\r\nHost: example.com\r\nOrigin: http://evil.example\r\nAuthorization: Bearer tok\r\nConnection: close\r\n\r\n"
+            )
+            .await,
+            403
+        );
+        // 无令牌 401。
+        assert_eq!(
+            raw_http_status(
+                base,
+                "GET /api/v1/session HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n"
+            )
+            .await,
+            401
+        );
+        // 畸形 Host 403。
+        assert_eq!(
+            raw_http_status(
+                base,
+                "GET /api/v1/session HTTP/1.1\r\nHost: bad host\r\nAuthorization: Bearer tok\r\nConnection: close\r\n\r\n"
+            )
+            .await,
+            403
+        );
+        // 回环 Origin 视作本机页面放行。
+        assert_eq!(
+            raw_http_status(
+                base,
+                "GET /api/v1/session HTTP/1.1\r\nHost: example.com\r\nOrigin: http://127.0.0.1:3030\r\nAuthorization: Bearer tok\r\nConnection: close\r\n\r\n"
+            )
+            .await,
+            200
+        );
+        server.stop().await;
+
+        // 回环绑定时保持严格 Host 白名单（非 loopback Host 403，即使带令牌）。
+        let loopback = start_token_server("tok").await;
+        assert_eq!(
+            raw_http_status(
+                &loopback.base,
+                "GET /api/v1/session HTTP/1.1\r\nHost: example.com\r\nAuthorization: Bearer tok\r\nConnection: close\r\n\r\n"
+            )
+            .await,
+            403
+        );
+        loopback.stop().await;
+    }
+
+    #[tokio::test]
+    async fn rate_limit_returns_429_after_burst() {
+        let server = start_test_server().await;
+        let client = reqwest::Client::new();
+        let attempts = RATE_LIMIT_BURST as usize + 20;
+        let mut limited = None;
+        for _ in 0..attempts {
+            let response = client
+                .get(format!("{}/api/v1/session", server.base))
+                .send()
+                .await
+                .expect("请求失败");
+            if response.status() == 429 {
+                limited = Some(response);
+                break;
+            }
+            assert_eq!(response.status(), 200, "突发限额内应正常返回");
+        }
+        let response = limited.expect("超过突发容量后应返回 429");
+        assert_eq!(
+            response
+                .headers()
+                .get("retry-after")
+                .and_then(|value| value.to_str().ok()),
+            Some("1")
+        );
+        let body: serde_json::Value = response.json().await.expect("JSON 解析失败");
+        assert_eq!(body["code"], "rate_limited");
         server.stop().await;
     }
 }

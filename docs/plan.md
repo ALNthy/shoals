@@ -2,7 +2,7 @@
 
 > 状态：定稿（2027-01-01）。后续所有实现（人工或 AI）以本文件为准。
 > 规范有歧义时：先列问题，不要自行假设。
-> 变更记录：2027-01-01 初版（M0–M3 详细任务单；M4+ 先列验收标准）；2027-01-01 项目名定为 shoals（同步目录树根名）；2027-01-01 v0.5 验收：M0–M10 全部实现并通过验收（fmt/clippy/test/前端类型检查与构建/rqbit 互通 6 项）；2027-01-01 新增 §9 后续路线图（v0.6–v1.0，M11–M35，规划）；2027-01-02 补 M26 详细任务单（磁盘批处理/读缓存、SHA-1 移出主循环、消息解析减拷贝、criterion 基准与 soak，新增 dev 依赖 criterion）；2027-01-02 M26 完成（基准对比与 soak 记录见 docs/benchmarks.md）；2027-01-02 补 M27 详细任务单（serve 状态目录、可选 TOML 配置文件、重启恢复与 fastresume 统一到状态目录，新增 toml 依赖）；2027-01-02 M27 完成；2027-01-02 补 M28 详细任务单（qBittorrent 风格 Web UI、深色主题、zh/en i18n、Playwright E2E 与详情 peers/trackers DTO 扩展；按用户要求放开前端 UI 组件库/状态管理库约束，选用 naive-ui + pinia；新增 dev 依赖 @playwright/test）；2027-01-02 M28 完成。
+> 变更记录：2027-01-01 初版（M0–M3 详细任务单；M4+ 先列验收标准）；2027-01-01 项目名定为 shoals（同步目录树根名）；2027-01-01 v0.5 验收：M0–M10 全部实现并通过验收（fmt/clippy/test/前端类型检查与构建/rqbit 互通 6 项）；2027-01-01 新增 §9 后续路线图（v0.6–v1.0，M11–M35，规划）；2027-01-02 补 M26 详细任务单（磁盘批处理/读缓存、SHA-1 移出主循环、消息解析减拷贝、criterion 基准与 soak，新增 dev 依赖 criterion）；2027-01-02 M26 完成（基准对比与 soak 记录见 docs/benchmarks.md）；2027-01-02 补 M27 详细任务单（serve 状态目录、可选 TOML 配置文件、重启恢复与 fastresume 统一到状态目录，新增 toml 依赖）；2027-01-02 M27 完成；2027-01-02 补 M28 详细任务单（qBittorrent 风格 Web UI、深色主题、zh/en i18n、Playwright E2E 与详情 peers/trackers DTO 扩展；按用户要求放开前端 UI 组件库/状态管理库约束，选用 naive-ui + pinia；新增 dev 依赖 @playwright/test）；2027-01-02 M28 完成；2027-01-02 补 M29 详细任务单（远程访问 `--bind`、访问令牌鉴权（API/SSE/静态资源）、Origin/CSRF、每 IP 限流与安全文档；不新增依赖）；2027-01-02 M29 完成。
 
 ## 0. 一页概览
 
@@ -71,7 +71,7 @@
 | M9 | magnet（BEP 9/10） | 2–3 天 | 仅验收标准 |
 | M10 | DHT + UDP tracker + PEX | 4–6 天 | 仅验收标准 |
 
-> 实现状态（2027-01-02）：M0–M10 已全部实现并通过 v0.5 验收（`cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`、`web` 的 `vue-tsc --noEmit` + `npm run build`、ignored 的 rqbit 互通测试 6 项全部通过）；2027-01-01 M11（pause/resume）、M12（守护进程做种，含 `--no-seed`）、M13（文件选择/优先级/顺序下载）、M14（限速）、M15（队列与并发上限）、M16（多 tracker tier）、M17（断点缓存 fastresume）、M18（IPv6 与通告地址）、M19（Fast 扩展）、M20（LSD 与端口映射）、M21（web seed）、2027-01-02 M22（SOCKS5 代理）、M23（BEP 52 v2/hybrid）、M24（MSE 加密）、M25（uTP）、M26（性能与磁盘 I/O）、2027-01-02 M27（配置与会话持久化）、M28（Web UI 完善：qBittorrent 风格、naive-ui + pinia、深色主题、中文/English i18n、Playwright E2E）已完成并通过验收（同上命令 + rqbit 互通 8 项 + M26 基准对比记录于 `docs/benchmarks.md` 与 ignored 大种/并发/soak 压测 + `web` 的 `npm run e2e`；v0.6、v0.7 与 v0.8 已完成，v0.9 进行中（M27、M28 已完成））；后续规划见 §9 路线图（v0.6–v1.0）。
+> 实现状态（2027-01-02）：M0–M10 已全部实现并通过 v0.5 验收（`cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`、`web` 的 `vue-tsc --noEmit` + `npm run build`、ignored 的 rqbit 互通测试 6 项全部通过）；2027-01-01 M11（pause/resume）、M12（守护进程做种，含 `--no-seed`）、M13（文件选择/优先级/顺序下载）、M14（限速）、M15（队列与并发上限）、M16（多 tracker tier）、M17（断点缓存 fastresume）、M18（IPv6 与通告地址）、M19（Fast 扩展）、M20（LSD 与端口映射）、M21（web seed）、2027-01-02 M22（SOCKS5 代理）、M23（BEP 52 v2/hybrid）、M24（MSE 加密）、M25（uTP）、M26（性能与磁盘 I/O）、2027-01-02 M27（配置与会话持久化）、M28（Web UI 完善：qBittorrent 风格、naive-ui + pinia、深色主题、中文/English i18n、Playwright E2E）、2027-01-02 M29（远程访问与鉴权：`--bind`、访问令牌、Origin/CSRF、每 IP 限流与安全文档）已完成并通过验收（同上命令 + rqbit 互通 8 项 + M26 基准对比记录于 `docs/benchmarks.md` 与 ignored 大种/并发/soak 压测 + `web` 的 `npm run e2e`；v0.6、v0.7 与 v0.8 已完成，v0.9 进行中（M27、M28、M29 已完成））；后续规划见 §9 路线图（v0.6–v1.0）。
 
 估算假设：熟悉 Rust、每天 4–6 小时、含测试；仅作相对参考。
 
@@ -803,6 +803,30 @@ Have: 0-1
 - 已知限制（权威记录）：为 qBittorrent Web UI 的**功能形态参考**而非像素级复刻；不支持按 URL/magnet 添加（沿用 `.torrent` 文件上传与拖拽）；文件表不显示每文件进度（后端无每文件进度）；peers 表不显示客户端名/版本与扩展状态（后端未暴露）；trackers 表仅列出配置的 tracker（URL/层级），不显示实时 announce 状态/消息/peers 数；每 peer 速率按 1 Hz 采样、首次出现的 peer 首秒速率为 0；`encrypted` 仅表示 MSE/RC4 消息流（MSE 明文选择不算加密）；多选批量操作为前端逐项串行调用既有单条 API（非原子批处理）；E2E 仅 Chromium 单机离线，不覆盖 SSE 断线重连弱网场景与移动端；无图标库（内联 SVG）；移动端仅基本响应式（抽屉全屏、侧栏可收起），未做触控专门优化。
 - 验收命令：`cargo fmt --all --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo test --workspace`；`cd web && npm ci && npm run typecheck && npm run build && npm run e2e`；`cargo test -p btd --test rqbit_interop -- --ignored --test-threads=1`。
 
+### M29 任务单：远程访问与鉴权（v0.9）
+
+- 依赖：不新增 Rust crate 与 npm 依赖（令牌校验、常量时间比较、percent 解码、Cookie 与查询参数解析、限流均自实现）。
+- 歧义点与裁决：
+  - **监听地址**：`btd serve --bind <IP>`（默认 `127.0.0.1`，保持只绑回环）；显式给出非回环地址（如 `0.0.0.0`、具体网卡 IP 或 IPv6 地址）才允许远程访问。**非回环绑定必须同时提供 `--token`（或配置文件中的 `token`），否则启动报错（退出 1，stderr 提示需要 `--token`）**；`--bind` 不是合法 IP 为用法错误（clap 退出 2）。M27 配置文件新增 `bind`、`token` 键；优先级 CLI 显式 > 配置文件 > 默认。
+  - **访问令牌**：`btd serve --token <TOKEN>`（可选）。启用后**全部 HTTP 请求**（`/api/v1/*`、SSE `/api/v1/events`、静态资源与 SPA 回退）都需要令牌；未配置 `--token` 时行为与之前完全一致（不鉴权）。令牌三种携带来源任一匹配即可：`Authorization: Bearer <token>`（API/脚本首选）、查询参数 `?token=<token>`（EventSource 与浏览器首次打开；值做 percent 解码）、Cookie `shoals_token=<token>`。比较使用常量时间相等；空 token 或包含空白/分号/逗号（无法安全放入 Cookie/头部）的 token 在启动时报错（退出 1）。日志不打印 token 明文（启动日志只记录 `auth` 是否启用）。401 响应：`/api/` 路径返回 JSON `{code:"unauthorized", message:...}` 并带 `WWW-Authenticate: Bearer`；静态资源/HTML 返回 401 纯文本提示（说明用 `/?token=<令牌>` 打开）。
+  - **浏览器首次打开流程**：`GET /?token=<令牌>` 通过鉴权；对 `text/html` 的 200 响应下发 `Set-Cookie: shoals_token=<令牌>; Path=/; HttpOnly; SameSite=Strict`，使随后的 `/assets/*` 等静态子请求自动携带 Cookie；前端 `initAuth()` 读取 URL 的 `token` 查询参数存入 `localStorage`（`shoals.token`）并用 `history.replaceState` 从地址栏移除；之后所有 `fetch` 带 `Authorization: Bearer`，SSE 使用 `?token=`。刷新页面依赖 Cookie 加载 HTML，前端从 `localStorage` 取令牌请求 API；Cookie 被清后需重新带 `?token=` 打开。
+  - **Origin/CSRF**：默认回环绑定时保持 M6 的 Host/Origin 白名单（仅 `localhost`/`127.0.0.1`/`[::1]`）。非回环绑定时放宽 Host 语法校验（允许任意合法主机名/IP 与可选端口，以支持用绑定地址或反向代理域名访问；防 DNS rebinding 依赖访问令牌）；若请求带 `Origin`，必须与请求 `Host` 同源（忽略大小写）或为回环页面，否则 403 `forbidden`（防跨站带令牌请求）。
+  - **请求限流**：按客户端 IP（`ConnectInfo<SocketAddr>`）令牌桶：容量 `RATE_LIMIT_BURST = 120`、补充速率 `RATE_LIMIT_PER_SECOND = 60` 请求/秒；桶表超过 1024 个 IP 时清理 60 秒未活跃条目。默认即启用（覆盖全部路由，位于最外层先于 Host/Origin 与鉴权检查，以同时限制未授权请求与令牌猜测）；超出返回 429 JSON `{code:"rate_limited"}` + `Retry-After: 1`。连接来源信息缺失（例如直接调用 router）时不限流。中间件顺序：cache_headers（最外）→ rate_limit → host_origin → auth → 路由。
+  - **安全文档**：README 新增「安全与远程访问」小节：默认只绑回环；远程访问推荐 `--bind` 或反向代理（只监听本机）配合强随机令牌（如 `openssl rand -hex 32`）；**强烈建议经反向代理（nginx/Caddy）提供 HTTPS/TLS**（明文 HTTP 会暴露令牌与内容）；说明浏览器首次打开、Bearer/查询参数携带方式、限流阈值、配置文件含 token 的磁盘权限风险、`--token` 出现在进程命令行参数中、令牌存 `localStorage` 可被 XSS 读取、无多用户/会话/登出/令牌轮换，以及反向代理后的限流与访问日志提示。
+- 模块与接口：
+  - `btd/src/serve.rs`：`ServeArgs` 新增 `--bind <IP>`、`--token <TOKEN>`；`ResolvedServeArgs` 增加 `bind`/`token` 并在 `resolve_serve_args` 中合并与校验（非回环需 token、token 字符集）；`SecurityConfig { bind: IpAddr, token: Option<String> }`（默认 `127.0.0.1` + 无 token）；`run_server`/`build_router` 接收 `SecurityConfig`，`axum::serve` 改用 `into_make_service_with_connect_info::<SocketAddr>()`；新增 `SecurityState`/`RateLimiterState`/`RateBucket`、中间件 `rate_limit_guard`/`auth_guard`、改造 `host_origin_guard`（按 `bind_is_loopback` 分支）；辅助 `any_host_allowed`/`origin_matches_host`/`token_eq`/`query_param`/`percent_decode`/`cookie_value`；常量 `RATE_LIMIT_BURST`/`RATE_LIMIT_PER_SECOND`/`AUTH_COOKIE_NAME`。
+  - `btd/src/config.rs`：`ServeConfig` 新增 `bind: Option<IpAddr>`、`token: Option<String>`。
+  - `web/src/api.ts`：`initAuth()`（读取并保存 URL `?token=` 到 `localStorage` `shoals.token`、清理地址栏）、`authToken()`；`request()` 自动附加 `Authorization: Bearer`；`subscribeEvents` 的 EventSource 地址带 `?token=`；401 `unauthorized` 映射为本地化提示（i18n 新增 `auth.unauthorized`）。`web/src/main.ts` 挂载前调用 `initAuth()`。
+  - `web/e2e/fixtures.ts`：导出 `startAppServer(extraArgs)` 供带 `--token` 的用例复用；新增带令牌的 E2E 用例。
+- 测试：
+  - serve 单测/集成：带 token 的服务器——`/api/v1/session` 无令牌 401（JSON `unauthorized` + `WWW-Authenticate: Bearer`）；`Authorization: Bearer`、`?token=`、Cookie 三种来源均通过；错误令牌 401；SSE `/api/v1/events` 无令牌 401、带 `?token=` 返回 200 且 `content-type: text/event-stream`；静态首页无令牌 401、`/?token=` 返回 200 且下发 `Set-Cookie: shoals_token=...; Path=/; HttpOnly; SameSite=Strict`、带 Cookie 访问静态资源 200；未配置 token 时全部路径不鉴权（既有测试回归）。非回环安全模式：任意合法 Host + 令牌放行；跨源 Origin 403；同源 Origin 放行；无令牌 401；回环模式下非 loopback Host 仍 403（原始 TCP 请求构造自定义 Host/Origin）。限流：默认服务器快速发送超过 burst 的请求出现 429 `rate_limited` 且带 `Retry-After: 1`。辅助函数单测（`token_eq`/`percent_decode`/`query_param`/`cookie_value`/`any_host_allowed`/`origin_matches_host`）。
+  - config：`bind`/`token` 解析（未知键拒绝保持）。
+  - CLI：`serve --help` 列出 `--bind`/`--token`；`--bind 0.0.0.0` 无 token 退出 1 且 stderr 提示需要 `--token`；配置文件 `bind = "0.0.0.0"` 无 token 退出 1；`--bind` 非法值 clap 退出 2；`--token ""` / 含空白等非法字符退出 1；带 `--token` 的进程：无令牌 `/api/v1/session` 401、带 `?token=` 与 `/?token=` 200、`/api/v1/events?token=` 200。
+  - web：`vue-tsc --noEmit`、`npm run build`、`npm run e2e`（既有 4 用例不回归 + 新增令牌用例：无令牌打开 401 → `/?token=` 打开后页面加载、地址栏移除 token、上传/SSE 正常）。
+  - 回归：既有 Rust 测试与 rqbit 互通。
+- 已知限制（权威记录）：仅单令牌（无多用户/角色/会话/登出/令牌轮换）；令牌经明文 HTTP 传输（远程访问必须配合反向代理 TLS，文档说明）；`--token` 出现在进程命令行参数中（可用 M27 配置文件或反向代理避免），配置文件中的 `token` 以明文落盘；令牌存 `localStorage` 且由服务端下发 Cookie（可被 XSS 读取）；非回环模式放宽 Host 白名单，防 DNS rebinding 仅依赖令牌；Cookie 为 `SameSite=Strict` 不带 `Secure`（HTTP 直连场景可用，TLS 由反向代理提供）；限流按客户端 IP（反向代理后所有客户端共享代理 IP 的桶）且 SSE 长连接只计建立请求；无 CORS 响应头（跨源请求被同源校验与 401 拒绝）；无 IP 白名单/自动封禁；SSE 的 `?token=` 可能出现在反向代理访问日志中。
+- 验收命令：`cargo fmt --all --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo test --workspace`；`cd web && npm ci && npm run typecheck && npm run build && npm run e2e`；`cargo test -p btd --test rqbit_interop -- --ignored --test-threads=1`。
+
 ## 7. 主要风险
 
 - `info_hash` 取错字节 → M1 固定向量 + 独立实现交叉核对。
@@ -905,7 +929,7 @@ Have: 0-1
 - **M28 Web UI 完善**（4–6 天，2027-01-02 已完成）
   - 范围：文件选择与优先级、排序/搜索、暂停/恢复/限速/设置页、详情 peer/tracker 列表、深色主题、i18n（至少中/英）、可访问性；Playwright E2E（npm dev 依赖，CI 增加 e2e job 或本地跑）；按用户要求对齐 qBittorrent Web UI 功能形态并放开 UI 组件库/状态管理库约束（naive-ui + pinia，见 §6 M28 任务单）。
   - 验收：`vue-tsc --noEmit`、build、E2E 全绿；1 Hz 更新与断线重连不回归。
-- **M29 远程访问与鉴权**（2–4 天）
+- **M29 远程访问与鉴权**（2–4 天，2027-01-02 已完成）
   - 范围：显式 `--bind` 才允许非 loopback（默认仍 `127.0.0.1`）；API token 鉴权（含 SSE 与静态资源）；Origin/CSRF 与请求限流；安全文档（推荐反向代理 TLS）。
   - 验收：默认行为不变；开启鉴权后无 token 返回 401（含 SSE）；鉴权与 Origin 测试；文档安全须知。
 - **M30 安全加固与 fuzz**（3–5 天）

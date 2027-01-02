@@ -48,6 +48,10 @@ pub(crate) struct ServeConfig {
     pub(crate) socks5_password: Option<String>,
     /// 出站 MSE/PE 加密策略（`disabled`/`enabled`/`forced`，大小写敏感）。
     pub(crate) encrypt: Option<crate::EncryptArg>,
+    /// HTTP 监听地址（M29；默认 127.0.0.1；非回环地址必须同时设置 `token`）。
+    pub(crate) bind: Option<IpAddr>,
+    /// 访问令牌（M29；注意本文件以明文保存，需限制文件权限）。
+    pub(crate) token: Option<String>,
 }
 
 impl ServeConfig {
@@ -112,6 +116,8 @@ socks5 = "127.0.0.1:9050"
 socks5_user = "user"
 socks5_password = "pass"
 encrypt = "forced"
+bind = "0.0.0.0"
+token = "s3cret-token"
 "#,
         );
         let config = ServeConfig::load(&path).expect("配置文件应合法");
@@ -131,6 +137,8 @@ encrypt = "forced"
         assert_eq!(config.socks5_user.as_deref(), Some("user"));
         assert_eq!(config.socks5_password.as_deref(), Some("pass"));
         assert_eq!(config.encrypt, Some(crate::EncryptArg::Forced));
+        assert_eq!(config.bind, Some("0.0.0.0".parse().expect("IP")));
+        assert_eq!(config.token.as_deref(), Some("s3cret-token"));
     }
 
     #[test]

@@ -2437,3 +2437,131 @@ fn serve_settings_precedence_cli_over_config_over_state() {
     );
     server.kill();
 }
+
+// ---------- M29：远程访问与鉴权 ----------
+
+#[test]
+fn serve_help_lists_bind_and_token() {
+    let (code, stdout, _) = run(&["serve", "--help"]);
+    assert_eq!(code, Some(0), "serve --help 应退出 0");
+    for flag in ["--bind", "--token"] {
+        assert!(
+            stdout.contains(flag),
+            "serve --help 应列出 {flag}：\n{stdout}"
+        );
+    }
+}
+
+#[test]
+fn serve_non_loopback_bind_requires_token() {
+    let dir = tempfile::tempdir().expect("创建临时目录失败");
+    let out = dir.path().to_str().expect("路径应为 UTF-8");
+    let (code, _, stderr) = run(&[
+        "serve",
+        "--out",
+        out,
+        "--bind",
+        "0.0.0.0",
+        "--port",
+        "0",
+        "--listen-port",
+        "0",
+    ]);
+    assert_eq!(code, Some(1), "非回环绑定无令牌应退出 1：{stderr}");
+    assert!(
+        stderr.starts_with("error:"),
+        "stderr 应以 error: 开头：{stderr}"
+    );
+    assert!(
+        stderr.contains("--token"),
+        "错误应提示需要 --token：{stderr}"
+    );
+
+    // 配置文件提供 bind 但无 token 同样拒绝启动。
+    let config = dir.path().join("bind.toml");
+    std::fs::write(
+        &config,
+        "out = \"downloads\"\nbind = \"0.0.0.0\"\nport = 0\nlisten_port = 0\n",
+    )
+    .expect("写配置失败");
+    let (code, _, stderr) = run(&["serve", "--config", config.to_str().expect("UTF-8")]);
+    assert_eq!(code, Some(1), "配置文件非回环绑定无令牌应退出 1：{stderr}");
+    assert!(stderr.contains("token"), "错误应提示需要 token：{stderr}");
+}
+
+#[test]
+fn serve_invalid_bind_and_token_values_exit_with_clear_errors() {
+    let dir = tempfile::tempdir().expect("创建临时目录失败");
+    let out = dir.path().to_str().expect("路径应为 UTF-8");
+    // --bind 非 IP：clap 用法错误退出 2。
+    let (code, _, stderr) = run(&["serve", "--out", out, "--bind", "not-an-ip", "--token", "x"]);
+    assert_eq!(code, Some(2), "非法 --bind 应退出 2：{stderr}");
+
+    // 空令牌：退出 1。
+    let (code, _, stderr) = run(&[
+        "serve",
+        "--out",
+        out,
+        "--port",
+        "0",
+        "--listen-port",
+        "0",
+        "--token",
+        "",
+    ]);
+    assert_eq!(code, Some(1), "空令牌应退出 1：{stderr}");
+    assert!(stderr.starts_with("error:"));
+    assert!(stderr.contains("令牌"), "错误应说明令牌问题：{stderr}");
+
+    // 含空白令牌：退出 1（无法安全放入 Cookie/头部）。
+    let (code, _, stderr) = run(&[
+        "serve",
+        "--out",
+        out,
+        "--port",
+        "0",
+        "--listen-port",
+        "0",
+        "--token",
+        "bad token",
+    ]);
+    assert_eq!(code, Some(1), "含空白令牌应退出 1：{stderr}");
+    assert!(stderr.contains("ASCII"), "错误应说明字符集限制：{stderr}");
+}
+
+#[test]
+fn serve_with_token_requires_token_for_http() {
+    let dir = tempfile::tempdir().expect("创建临时目录失败");
+    let dist = dir.path().join("web").join("dist");
+    std::fs::create_dir_all(&dist).expect("创建 web/dist 失败");
+    std::fs::write(dist.join("index.html"), "<html>shoals-token</html>")
+        .expect("写 index.html 失败");
+    let out_dir = dir.path().join("downloads");
+    let out = out_dir.to_str().expect("路径应为 UTF-8");
+
+    let server = ServeProcess::start(dir.path(), &["--out", out, "--token", "s3cret"]);
+    // 无令牌：API 401（JSON code unauthorized），静态首页 401。
+    let (status, body) = http_request(&server.addr, "GET", "/api/v1/session", None, &[]);
+    assert_eq!(status, 401, "无令牌 API 应返回 401：{body}");
+    assert!(
+        body.contains("unauthorized"),
+        "401 应返回 JSON code unauthorized：{body}"
+    );
+    let (status, _) = http_request(&server.addr, "GET", "/", None, &[]);
+    assert_eq!(status, 401, "无令牌首页应返回 401");
+
+    // 带 query 令牌：API 与首页都 200。
+    let (status, body) = http_request(
+        &server.addr,
+        "GET",
+        "/api/v1/session?token=s3cret",
+        None,
+        &[],
+    );
+    assert_eq!(status, 200, "带令牌 API 应返回 200：{body}");
+    assert!(body.contains("\"version\""), "会话响应应含 version：{body}");
+    let (status, body) = http_request(&server.addr, "GET", "/?token=s3cret", None, &[]);
+    assert_eq!(status, 200, "带令牌首页应返回 200：{body}");
+    assert!(body.contains("shoals-token"), "首页应返回构建产物：{body}");
+    server.kill();
+}

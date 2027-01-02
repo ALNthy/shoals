@@ -2,8 +2,10 @@
 import { createApp } from 'vue'
 import { createPinia } from 'pinia'
 import App from './App.vue'
+import { initAuth } from './api'
 import { applyDocumentLang } from './i18n'
 import './style.css'
 
 applyDocumentLang()
+initAuth()
 createApp(App).use(createPinia()).mount('#app')

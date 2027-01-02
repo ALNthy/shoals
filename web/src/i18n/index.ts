@@ -152,6 +152,7 @@ const messages: Record<Locale, Record<string, string>> = {
     'detail.notFound': '该 torrent 不存在或已被移除。',
     'detail.loadFailed': '加载详情失败',
     'unit.none': '无',
+    'auth.unauthorized': '未授权：需要访问令牌（请使用 /?token=<令牌> 打开页面）',
   },
   en: {
     'app.subtitle': 'BitTorrent client',
@@ -293,6 +294,7 @@ const messages: Record<Locale, Record<string, string>> = {
     'detail.notFound': 'This torrent does not exist or has been removed.',
     'detail.loadFailed': 'Failed to load details',
     'unit.none': 'none',
+    'auth.unauthorized': 'Unauthorized: access token required (open /?token=<token>)',
   },
 }
 

@@ -2,6 +2,8 @@
 // - 类型定义与 `fetch` 封装（统一解析 `{code, message}` 错误）；
 // - SSE 订阅（`/api/v1/events`）：断线后按指数退避重连，并把连接状态回调给 UI。
 
+import { t } from './i18n'
+
 /** torrent 状态（与后端 `state` 字段一致）。 */
 export type TorrentState =
   | 'queued'
@@ -95,6 +97,38 @@ export class ApiError extends Error {
   }
 }
 
+/** localStorage 中的访问令牌键（M29）。 */
+const TOKEN_KEY = 'shoals.token'
+
+/**
+ * 初始化访问令牌（M29）：若 URL 带 `?token=`（浏览器首次打开启用鉴权的远程服务），
+ * 保存到 localStorage 并用 `history.replaceState` 从地址栏移除（避免令牌留在历史记录）。
+ * 在应用挂载前调用一次（`main.ts`）。
+ */
+export function initAuth(): void {
+  const params = new URLSearchParams(window.location.search)
+  const token = params.get('token')
+  if (!token) return
+  try {
+    localStorage.setItem(TOKEN_KEY, token)
+  } catch {
+    // 存储不可用：无法持久化；当前页面加载已由服务端下发的 Cookie 放行。
+  }
+  params.delete('token')
+  const query = params.toString()
+  const cleaned = `${window.location.pathname}${query ? `?${query}` : ''}${window.location.hash}`
+  window.history.replaceState(null, '', cleaned)
+}
+
+/** 当前保存的访问令牌（无令牌模式返回 null）。 */
+function authToken(): string | null {
+  try {
+    return localStorage.getItem(TOKEN_KEY)
+  } catch {
+    return null
+  }
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null
 }
@@ -102,6 +136,9 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 async function toApiError(response: Response): Promise<ApiError> {
   try {
     const body: unknown = await response.json()
+    if (isRecord(body) && body.code === 'unauthorized') {
+      return new ApiError(t('auth.unauthorized'), 'unauthorized')
+    }
     if (isRecord(body) && typeof body.message === 'string') {
       return new ApiError(body.message, typeof body.code === 'string' ? body.code : null)
     }
@@ -112,9 +149,15 @@ async function toApiError(response: Response): Promise<ApiError> {
 }
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  // M29：启用访问令牌时为每个 API 请求附加 Authorization: Bearer。
+  const headers = new Headers(init?.headers)
+  const token = authToken()
+  if (token && !headers.has('Authorization')) {
+    headers.set('Authorization', `Bearer ${token}`)
+  }
   let response: Response
   try {
-    response = await fetch(path, init)
+    response = await fetch(path, { ...init, headers })
   } catch (err) {
     throw new ApiError(err instanceof Error ? `网络错误：${err.message}` : '网络错误')
   }
@@ -269,7 +312,11 @@ export function subscribeEvents(handlers: EventHandlers): () => void {
   const connect = () => {
     if (closed) return
     source?.close()
-    const es = new EventSource('/api/v1/events')
+    // M29：EventSource 无法自定义请求头，启用访问令牌时用 ?token= 查询参数携带。
+    const token = authToken()
+    const es = new EventSource(
+      token ? `/api/v1/events?token=${encodeURIComponent(token)}` : '/api/v1/events',
+    )
     source = es
     es.onopen = () => {
       attempt = 0

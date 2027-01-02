@@ -63,10 +63,10 @@ cargo run -p btd -- download <torrent|magnet> --out <dir> [--peer 127.0.0.1:6881
 ## 守护进程与 HTTP API（serve）
 
 ```bash
-cargo run -p btd -- serve --port 3030 --listen-port 6881 --out <dir> [--state-dir <DIR>] [--config <PATH>] [--no-seed] [--max-down <B/s>] [--max-up <B/s>] [--max-active-downloads N] [--max-active-seeds N] [--ipv4-only] [--announce-ip <IP>] [--announce-port <PORT>] [--socks5 <ADDR>] [--socks5-user <USER> --socks5-password <PASS>] [--encrypt <disabled|enabled|forced>]
+cargo run -p btd -- serve --port 3030 --bind 127.0.0.1 --listen-port 6881 --out <dir> [--state-dir <DIR>] [--config <PATH>] [--token <TOKEN>] [--no-seed] [--max-down <B/s>] [--max-up <B/s>] [--max-active-downloads N] [--max-active-seeds N] [--ipv4-only] [--announce-ip <IP>] [--announce-port <PORT>] [--socks5 <ADDR>] [--socks5-user <USER> --socks5-password <PASS>] [--encrypt <disabled|enabled|forced>]
 ```
 
-- HTTP 只监听 `127.0.0.1`（默认端口 3030；`--port 0` 由系统分配）；`--out` 为默认下载目录（也可在配置文件中提供 `out`）；`--encrypt` 控制该守护进程出站 peer/magnet 连接策略（M24）；同时托管 `web/dist` 静态资源（未知路径回退 `index.html`）。启动时 stderr 打印 `listening on http://127.0.0.1:<port>` 与 `bt listening on 0.0.0.0:<port>`。
+- HTTP 默认只监听 `127.0.0.1`（默认端口 3030；`--port 0` 由系统分配；`--bind <IP>` 显式指定非回环地址才允许远程访问且必须同时设置 `--token`，见「安全与远程访问」）；`--out` 为默认下载目录（也可在配置文件中提供 `out`）；`--encrypt` 控制该守护进程出站 peer/magnet 连接策略（M24）；同时托管 `web/dist` 静态资源（未知路径回退 `index.html`）。启动时 stderr 打印 `listening on http://127.0.0.1:<port>` 与 `bt listening on 0.0.0.0:<port>`。
 - 状态目录（M27，可选 `--state-dir <DIR>`）：启用后创建 `<DIR>/session.json`（会话状态快照，`version = 1`）、`<DIR>/torrents/<info_hash>.torrent`（原始 `.torrent`）与 `<DIR>/fastresume/<info_hash>.state`（fastresume 统一位置）。torrent 添加/删除、暂停/恢复、文件选择、每 torrent 限速、全局设置（`PATCH /session`）与完成检测时原子写入（临时文件 + rename，失败仅日志）；重启时恢复列表/id、文件选择、每 torrent 与全局限速、队列并发上限、`paused`（保持暂停不自动启动）、`completed`（占做种槽并按本次是否 `--no-seed` 进入 `seeding` 或 `done`），其余条目按队列上限重新启动；文件快照匹配时经 fastresume 跳过全量重校验。损坏的状态文件/非法条目（非法 `info_hash`、缺少或解析失败的 `.torrent`、非法优先级等）记录日志并跳过，不阻塞启动。**不传 `--state-dir` 时不读写任何状态文件，行为与旧版一致（fastresume 仍在 `<out>/` 下）**。
 - 配置文件（M27，可选 `--config <PATH>`）：TOML 顶层键与 serve 参数同名（`port`、`listen_port`、`out`、`state_dir`、`no_seed`、`max_down`、`max_up`、`max_active_downloads`、`max_active_seeds`、`ipv4_only`、`announce_ip`、`announce_port`、`socks5`、`socks5_user`、`socks5_password`、`encrypt`），全部可选，未知键被拒绝；配置文件中的相对路径（`out`/`state_dir`）相对于配置文件所在目录解析。优先级：CLI 显式参数 > 配置文件 > 默认；会话设置（全局限速/队列上限）启动初值：CLI 显式 > 配置文件 > 状态文件保存值 > 默认 0。非法配置（未知键、类型/值错误、缺失文件、socks5 凭据不成对）报错清晰并以退出码 1 结束；`--out` 缺失（且配置无 `out`）为用法错误退出码 2。
 - `--listen-port`（M12，绑定 `0.0.0.0`，默认 6881，`0` 随机）：共享 BT 监听端口。accept 后窥视对端 68 字节握手按 `info_hash` 路由到对应 torrent 的入站队列；未知/已释放的 `info_hash`、非法握手或握手超时立即关闭；多个 torrent 共享同一端口互不干扰。
@@ -81,6 +81,28 @@ cargo run -p btd -- serve --port 3030 --listen-port 6881 --out <dir> [--state-di
 - 文件选择（M13）：`skip` 文件不请求、不校验、不写盘；只含纯 `skip` piece 的文件不创建。跨文件 piece 边界规则：需要下载的 piece 若同时覆盖选中文件与 `skip` 文件，仍整块下载并校验，`skip` 文件的边界部分字节也会写入（仅按需惰性创建，保持整 piece 可续传重校验）；重启重校验只覆盖 needed piece。
 - 做种（M12）：所有 torrent 下载/校验完成后进入 `seeding` 并保持做种（未完成时也可向入站 peer 提供已校验 piece）；`seeding` 可暂停/恢复；删除或暂停时注销路由并断开入站连接；`up_bps` 由入站上传字节计算。`--no-seed` 可关闭做种：完成后停在 `done`（仍广播 `completed`），入站连接关闭，`done` 状态不可暂停/恢复。
 - 队列与并发（M15）：超过 `max_active_downloads`（校验/下载中）或 `max_active_seeds`（做种中或已完成任务重校验中）的任务进入 `queued`（不启动引擎、不注册入站路由）；槽位释放（完成、暂停、删除、出错、调大上限）后按 id 升序自动提升；下载完成遇做种槽已满时取消引擎并排队等待做种槽（`completed` 在真正进入 seeding 时广播）；`queued` 可暂停，`resume` 遇满槽重新排队。
+
+## 安全与远程访问（M29）
+
+```bash
+# 默认：只绑 127.0.0.1，不鉴权（与旧版行为一致）
+cargo run -p btd -- serve --out <dir>
+# 远程访问示例：显式绑定非回环地址必须同时设置强随机令牌（如 openssl rand -hex 32 生成）
+cargo run -p btd -- serve --out <dir> --bind 0.0.0.0 --token <强随机令牌>
+# 只在本机监听、置于反向代理之后（推荐）：反向代理负责 TLS 与访问控制
+cargo run -p btd -- serve --out <dir> --token <强随机令牌>
+```
+
+- **监听地址**：`--bind <IP>`（默认 `127.0.0.1`）；显式给出非回环地址（`0.0.0.0`、网卡 IP、IPv6 地址）才启用远程访问。**非回环绑定必须同时提供 `--token`（或配置文件中的 `token`），否则启动报错退出 1**。`--bind`/`--token` 也可写入 M27 配置文件（键 `bind`、`token`；优先级 CLI 显式 > 配置文件 > 默认）。
+- **访问令牌**：设置 `--token <TOKEN>` 后，**全部 HTTP 请求**（`/api/v1/*`、SSE `/api/v1/events`、静态资源与 SPA 回退）都需要令牌；未设置时不鉴权（默认行为不变）。令牌只允许可见 ASCII 字符且不含空白、分号、逗号；日志不打印令牌明文。三种携带方式任一匹配（常量时间比较）：
+  - `Authorization: Bearer <TOKEN>`（脚本/curl 首选，如 `curl -H "Authorization: Bearer <TOKEN>" http://host:3030/api/v1/session`）；
+  - 查询参数 `?token=<TOKEN>`（SSE 必需；浏览器首次打开页面用 `http://<host>:<port>/?token=<TOKEN>`）；
+  - Cookie `shoals_token=<TOKEN>`（浏览器带 `?token=` 打开 HTML 后由服务端下发 `Set-Cookie: shoals_token=...; Path=/; HttpOnly; SameSite=Strict`，后续 `/assets/*` 等静态子请求自动携带；前端同时把令牌存入 `localStorage`（`shoals.token`）并从地址栏移除 `token` 参数，之后 API 请求带 `Authorization: Bearer`、SSE 带 `?token=`）。
+- **未授权响应**：`/api/*` 返回 401 JSON `{code:"unauthorized", message:...}` 并带 `WWW-Authenticate: Bearer`；静态资源/HTML 返回 401 纯文本（提示用 `/?token=<令牌>` 打开）。错误令牌同样 401。
+- **Origin/CSRF**：回环绑定保持原有白名单（`Host`/`Origin` 只允许 `localhost`、`127.0.0.1`、`[::1]`，防 DNS rebinding）。非回环绑定允许任意合法 `Host`（支持绑定地址或反向代理域名访问；防 DNS rebinding 依赖访问令牌），若请求带 `Origin`，必须与请求 `Host` 同源（忽略大小写）或为本机回环页面，否则 403 `forbidden`。
+- **请求限流**：按客户端 IP 的令牌桶，突发容量 120 个请求、持续补充速率 60 请求/秒（默认即启用，覆盖全部路由，先于 Host/Origin 与鉴权检查，也约束未授权请求与令牌暴力猜测）；超出返回 429 JSON `{code:"rate_limited"}` 与 `Retry-After: 1`。反向代理后所有客户端共享代理 IP 的桶；SSE 长连接只计建立请求。
+- **TLS（强烈建议）**：`btd serve` 自身只提供明文 HTTP；直连时令牌与内容会明文传输。远程访问请置于反向代理（nginx/Caddy）之后并启用 HTTPS（例如 Caddy：`example.com { reverse_proxy 127.0.0.1:3030 { flush_interval -1 } }`；nginx 需对 `/api/v1/events` 关闭 `proxy_buffering` 并透传 `Authorization`/`Cookie`）。反代场景可让 `btd serve` 继续只监听 `127.0.0.1`（默认）并设置 `--token`（或由反代自行做访问控制与鉴权）。
+- **注意**：`--token` 会出现在进程命令行参数中（可用配置文件 `token` 或反向代理避免；配置文件中的 token 以明文落盘，请限制权限）；令牌存 `localStorage` 与 HttpOnly Cookie 双通道，存在 XSS 可读风险；无多用户/角色/会话/登出/令牌轮换；Cookie 未设 `Secure`（TLS 由反向代理提供）；SSE 的 `?token=` 可能出现在反向代理访问日志中。
 
 ## Web 前端（web）
 
@@ -147,11 +169,12 @@ cargo test -p btd-core --release soak -- --ignored --nocapture --test-threads=1
 
 ## 已知限制
 
-> 面向使用者的摘要；完整语义与验收口径以 `docs/plan.md` §6 M11–M27 任务单的「已知限制」与 §9 路线图为准。
+> 面向使用者的摘要；完整语义与验收口径以 `docs/plan.md` §6 M11–M29 任务单的「已知限制」与 §9 路线图为准。
 
 - **尚未实现（路线图）**：远程访问与鉴权、fuzz、发布产物等见 `docs/plan.md` §9。
 - **守护进程与状态**：未传 `--state-dir` 时重启 `btd serve` 不保留任何状态（torrent 列表、文件选择、暂停/排队、限速、队列与全局设置均在内存中）；启用 `--state-dir` 时恢复列表/选择/暂停/完成标记/限速/队列上限（活动运行态由引擎重新推导，`queued` 按当前上限重新排队）；`btd serve` 未暴露 `--lsd`/`--portmap` 开关；暂停/删除等待任务结束最多 5s，tracker `stopped` 最长 20s 在后台收尾；暂停做种/恢复会重校验并再次广播 `completed`。
 - **配置与会话持久化（M27）**：状态只在列出的变更点原子写（未列出的瞬时状态变化重启后由引擎重新推导）；恢复使用本次启动的 `--out`，改变输出目录会使 fastresume 文件快照不匹配并回退完整重校验；不保存 error 信息与瞬时统计；状态文件损坏/版本不符/含非法条目时记录 warn 并忽略或跳过（旧文件在下一次保存时被覆盖）；状态文件未知字段被忽略（配置文件未知键被拒绝）；配置文件 `encrypt` 大小写敏感；不提供默认状态目录/默认配置文件路径（必须显式指定）；`delete_files=false` 删除 torrent 只清理状态目录内的 `.torrent` 与 fastresume 而不触碰输出文件；未做多进程并发访问同一状态目录的加锁保护。
+- **远程访问与鉴权（M29）**：仅单令牌（无多用户/角色/会话/登出/令牌轮换）；令牌经明文 HTTP 传输，远程访问必须配合反向代理 TLS；`--token` 出现在进程命令行参数中且配置文件中的 `token` 明文落盘（注意权限）；令牌存 `localStorage` 并下发 HttpOnly Cookie（可被 XSS 读取）；非回环模式放宽 Host 白名单，防 DNS rebinding 仅依赖令牌；Cookie 为 `SameSite=Strict` 不带 `Secure`；限流按客户端 IP（反向代理后共享代理 IP 桶）且 SSE 长连接只计建立请求；无 CORS 响应头、无 IP 白名单/自动封禁；SSE 的 `?token=` 可能出现在反向代理日志中。
 - **文件选择/优先级/顺序**：跨文件边界 piece 会向 `Skip` 文件写入边界字节（纯 `Skip` 文件不创建）；`high` 优先级仅 core/API 可用（Web 只有 normal/skip 勾选，CLI 无文件选择参数）；`--sequential` 仅 `btd download`；选择变更会取消并重启任务，`error` 状态更新返回 409；serve 的 `progress` 以选中 piece 覆盖字节为分母，`total_bytes` 仍是整个 torrent 大小。
 - **限速、队列与断点缓存**：限速单位为字节/秒（Web 用 KB/s 取整）；上传限速只作用于入站做种，协议控制帧与 magnet 元数据交换不计费，动态调整最多 50ms 生效；队列并发上限默认 0 = 不限；fastresume 无法检测「大小与 mtime 均未变化」的替换，缓存文件默认位于输出目录（启用 `--state-dir` 时统一到 `<state-dir>/fastresume/`，M27），每批写盘成功后额外一次小文件原子写（单 piece 批次等价每 piece 一次）；限速吞吐测试为真实计时 ±15%，极端负载下 CI 可能抖动。
 - **web seed**：仅 `http://`/`https://` 源，不校验 `Content-Range`/ETag/If-Range；`200`（源忽略 Range）会读取完整响应体再切片；单任务在途块上限 4，所有源共享同一伪 peer 身份；源失败退避期间仍持有其 piece 租约，真实 peer 需等源被禁用或租约到期后接手。
