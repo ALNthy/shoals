@@ -71,7 +71,7 @@
 | M9 | magnet（BEP 9/10） | 2–3 天 | 仅验收标准 |
 | M10 | DHT + UDP tracker + PEX | 4–6 天 | 仅验收标准 |
 
-> 实现状态（2027-01-01）：M0–M10 已全部实现并通过 v0.5 验收（`cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`、`web` 的 `vue-tsc --noEmit` + `npm run build`、ignored 的 rqbit 互通测试 6 项全部通过）；2027-01-01 M11（pause/resume）、M12（守护进程做种，含 `--no-seed`）、M13（文件选择/优先级/顺序下载）、M14（限速）、M15（队列与并发上限）、M16（多 tracker tier）、M17（断点缓存 fastresume）、M18（IPv6 与通告地址）、M19（Fast 扩展）、M20（LSD 与端口映射）已完成并通过验收（同上命令 + rqbit 互通 7 项；v0.6 进行中）；后续规划见 §9 路线图（v0.6–v1.0）。
+> 实现状态（2027-01-01）：M0–M10 已全部实现并通过 v0.5 验收（`cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`、`web` 的 `vue-tsc --noEmit` + `npm run build`、ignored 的 rqbit 互通测试 6 项全部通过）；2027-01-01 M11（pause/resume）、M12（守护进程做种，含 `--no-seed`）、M13（文件选择/优先级/顺序下载）、M14（限速）、M15（队列与并发上限）、M16（多 tracker tier）、M17（断点缓存 fastresume）、M18（IPv6 与通告地址）、M19（Fast 扩展）、M20（LSD 与端口映射）已完成并通过验收（同上命令 + rqbit 互通 7 项；v0.6 已完成，v0.7 进行中（M18–M20 已完成））；后续规划见 §9 路线图（v0.6–v1.0）。
 
 估算假设：熟悉 Rust、每天 4–6 小时、含测试；仅作相对参考。
 
@@ -523,6 +523,7 @@ Have: 0-1
 - 前端：`TorrentState` 增加 `paused`；`api.ts` 增加 `pauseTorrent`/`resumeTorrent` 与 SSE 回调；列表与详情按状态显示「暂停」/「恢复」按钮（`done`/`error` 不显示）；中文标签与徽章样式。
 - 测试（serve 集成，mock HTTP tracker + 沉默 peer）：下载中暂停 → 200 `paused`、peer 连接关闭、tracker 收到 `stopped`、速度与 peers 归零；重复 pause 幂等；运行中/done/error/不存在分别 409/409/409/404；暂停后 resume → 200 非 `paused`，补全数据后恢复完成并广播 `completed`；删除暂停中的任务可用；SSE 收到 `paused`/`resumed`/`completed` 且快照含 `paused`。
 - 验收命令：`cargo fmt --all --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo test --workspace`；`cd web && npm ci && npm run typecheck && npm run build`；ignored rqbit 互通测试不回归。
+- 已知限制（权威记录）：暂停/删除等待任务结束最多 5s（`TASK_STOP_TIMEOUT`）；若 tracker 不可达（`stopped` announce 最长 20s），旧任务在后台收尾，紧接着 resume 存在极短并发窗口（与 remove 同策略）；暂停做种/恢复会重走启动重校验并在进入 seeding 时再次广播 `completed`。
 
 ### M12 任务单：守护进程做种（v0.6）
 
@@ -535,6 +536,7 @@ Have: 0-1
 - 前端：暂停/恢复按钮把 `seeding` 视为可暂停状态。
 - 测试：serve 离线集成（两个完整 torrent 经共享端口按 info_hash 路由到各自引擎，实际完成握手 + bitfield + interested/unchoke + request/piece 数据一致；未知/非法握手立即关闭；pause/delete 释放路由并断开连接；resume 重新注册；`--no-seed` 下完成进入 `done`、广播 `completed`、入站关闭、pause/resume 409）；rqbit ignored 互通（rqbit 从 `btd serve` 完整下载且哈希一致、完成后保持 seeding）；`serve --help` 列出 `--no-seed`。原有 serve 测试中完成态的 `done` 断言更新为 `seeding`。
 - 验收命令：`cargo fmt --all --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo test --workspace`；`cd web && npm ci && npm run typecheck && npm run build`；`cargo test -p btd --test rqbit_interop -- --ignored --test-threads=1`。
+- 已知限制（权威记录）：serve 的 `done` 仅在 `--no-seed` 下出现；做种期间速率以入站上传字节计（`up_bps`）；重启 serve 后路由与状态不保留。
 
 ### M13 任务单：文件选择、优先级与顺序下载（v0.6）
 
@@ -556,6 +558,7 @@ Have: 0-1
 - Web：详情页文件列表复选框（勾选 = `normal`，取消 = `skip`），调用 PATCH 并用返回详情刷新文件列表与摘要；失败就地显示错误。
 - 测试：metainfo（piece 优先级/needed 边界）、storage（`Skip` 不预创建、边界惰性写入与读取、缺失按 0）、piece（优先级排序、同档 rarest-first、`Skip` 不入候选与完成判定、sequential 顺序）；engine（mock seeder：只请求 needed piece、仅写选中/边界文件且哈希通过、重启重校验跳过纯 `Skip`、优先级与顺序的请求顺序）；serve（PATCH 校验/重启/详情 priority；原 files 断言更新）；`download --help` 列出 `--sequential`；rqbit 互通不回归。
 - 验收命令：`cargo fmt --all --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo test --workspace`；`cd web && npm ci && npm run typecheck && npm run build`；`cargo test -p btd --test rqbit_interop -- --ignored --test-threads=1`。
+- 已知限制（权威记录）：跨文件边界 piece 会对 `Skip` 文件写入边界字节（纯 Skip 文件不创建）；`high` 优先级仅 core 与 PATCH API 可用（Web 只有 normal/skip 勾选，CLI 无文件选择参数）；`--sequential` 仅 `btd download`（serve/Web 未暴露）；选择变更会取消并重启任务（短暂中断并重校验），`error` 状态更新返回 409；serve `progress` 以选中 piece 覆盖字节数为分母，`total_bytes` 仍为整 torrent 大小。
 
 ### M14 任务单：限速（v0.6）
 
@@ -576,6 +579,7 @@ Have: 0-1
   - engine：下载限速吞吐在目标 ±15%（mock seeder 本地回环，3 MB、1 MB/s）；做种上传限速吞吐 ±15%（`leecher_download`）；不限速现有测试不回归。
   - serve：GET session 含全局速率；PATCH session 动态更新；详情含每 torrent 速率；PATCH limits 校验、动态更新且不改变状态；CLI `--help` 列出新参数。
 - 验收命令：`cargo fmt --all --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo test --workspace`；`cd web && npm ci && npm run typecheck && npm run build`；`cargo test -p btd --test rqbit_interop -- --ignored --test-threads=1`。
+- 已知限制（权威记录）：单位字节/秒（Web 输入 KB/s 取整保存）；上传限速仅覆盖入站做种上传，协议控制帧与 magnet 元数据交换不计费；下载在收到 `Piece` 块后计费（reader 反压），空闲突发上限 1 秒速率；动态调整最多 50ms 生效；吞吐验收为真实计时 ±15%，极高负载 CI 可能抖动。
 
 ### M15 任务单：队列与并发上限（v0.6）
 
@@ -590,6 +594,7 @@ Have: 0-1
 - Web：全局设置面板增加「最大同时下载」「最大同时做种」输入（0 = 不限），与限速一起 PATCH `/api/v1/session`；`queued` 状态沿用现有「排队中」标签与按钮逻辑。
 - 测试（serve 集成）：下载槽 =1 时后续任务 queued，任务完成/暂停/删除释放槽位后自动提升进入 seeding；做种槽 =1 时第二个完成任务排队做种、暂停/删除做种者后提升、恢复已暂停做种者遇满槽重新 queued、调大上限立即提升；PATCH session 部分更新与校验；默认 0=不限全部既有测试不回归。
 - 验收命令：`cargo fmt --all --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo test --workspace`；`cd web && npm ci && npm run typecheck && npm run build`；`cargo test -p btd --test rqbit_interop -- --ignored --test-threads=1`。
+- 已知限制（权威记录）：默认并发上限 0 = 不限；做种槽满时完成任务的 `completed` 事件延迟到真正进入 seeding 才广播；拒绝 `error` 状态的设置/选择变更；重启 serve 不保留队列/暂停/设置（M27）。
 
 ### M16 任务单：多 tracker tier（BEP 12，v0.6）
 
@@ -598,6 +603,7 @@ Have: 0-1
 - CLI：`btd download --tracker <URL>`（可重复）：追加到 `tracker_tiers` 末尾，每个作为新层；与已有 URL 重复则忽略。
 - 测试：metainfo tier 解析；engine mock tracker：首层全失败切次层成功下载、同层 A 失败轮换到 B、A 退避到期后恢复；既有单 tracker started/completed/stopped、周期 announce、全失败 NoPeers 不回归；CLI `--help` 列出 `--tracker`。
 - 验收命令：`cargo fmt --all --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo test --workspace`；`cd web && npm ci && npm run typecheck && npm run build`；`cargo test -p btd --test rqbit_interop -- --ignored --test-threads=1`。
+- 已知限制（权威记录）：层内按顺序轮换而非随机洗牌；`--tracker` 每项作为独立新层追加，不支持同层并行；每 tracker 退避 30s 起/30min 封顶（成功后清零）；周期阶段全部 tracker 失败不退出而是等待退避后重试，仅首轮全失败上报 `AllFailed`。
 
 ### M17 任务单：断点缓存 fastresume（v0.6）
 
@@ -606,6 +612,7 @@ Have: 0-1
 - 兼容：缓存不绑定文件选择（命中后与 needed 取交集）；状态目录位置在 M27 统一；已知限制：大小与 mtime 均未变化的替换无法检测。
 - 测试：引擎首次下载生成缓存；无 peer 重启直接续传；合法缓存命中确实跳过重校验（全 0 文件 + 全拥有缓存直接成功）；文件改写/截断 → 缓存不匹配回退重校验（无 peer 时报 NoPeers）；缓存损坏回退完整校验并成功；既有续传/选择/限速测试不回归。
 - 验收命令：`cargo fmt --all --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo test --workspace`；`cd web && npm ci && npm run typecheck && npm run build`；`cargo test -p btd --test rqbit_interop -- --ignored --test-threads=1`。
+- 已知限制（权威记录）：文件大小与 mtime 都未变化的替换无法检测；缓存位于 `<out_dir>/.shoals-resume-*.state`，未统一到状态目录（M27）；每个 piece 落盘标记后额外做一次原子小文件写。
 
 ### M18 任务单：IPv6 与通告地址（v0.7）
 
@@ -614,6 +621,7 @@ Have: 0-1
 - 通告地址：`EngineConfig.ipv4_only/announce_ip/announce_port`；tracker announce 的 `port` 与 `ip` 参数可被覆盖（`--announce-ip` 未给出时不发送 `ip`）；DHT `announce_peer` 使用 `announce_ip`（仅 IPv4；DHT 仍为 IPv4 协议）与 `announce_port`，不再写死 `127.0.0.1`；DHT IPv6（BEP 32）后置并记为已知限制。
 - CLI：`btd download` 与 `btd serve` 新增 `--ipv4-only`、`--announce-ip <IP>`、`--announce-port <PORT>`；serve 将其透传给每个 torrent 引擎。
 - 测试：IPv6 回环 mock seeder 下载成功；`--ipv4-only` 跳过 IPv6 候选返回 NoPeers；IPv6 与 IPv4 回环均可从双栈做种端完整下载；`announce_ip`/`announce_port` 反映到 tracker query（`ip=` 与 `port=`）；两命令 `--help` 列出新参数；rqbit 互通不回归。
+- 已知限制（权威记录）：DHT 仍仅 IPv4（BEP 32 IPv6 DHT 后置）且默认通告 `127.0.0.1`（可用 `--announce-ip` 覆盖）；双栈监听依赖系统 `[::]` 默认行为（Linux 双栈单套接字；Windows V6ONLY 时补绑 IPv4；无 IPv6 环境退回 IPv4）；LSD/端口映射仍仅 IPv4。
 
 ### M19 任务单：Fast 扩展（BEP 6，v0.7）
 
@@ -625,6 +633,7 @@ Have: 0-1
 - PieceManager：`on_block_rejected(peer, request)` 把该块退回 `Pending` 并记录该 peer 拒绝过它；租约到期前不把同一块再分配给该 peer（避免 reject 死循环）；租约到期（`expire_leases`）或 peer 注销时清除拒绝记录，允许重试。
 - 测试：消息编解码往返（新 5 种消息）；PieceManager reject 后同一 peer 不立即重试、租约到期后另一 peer 可接手；engine mock seeder 对首个请求回复 reject，客户端在租约到期后重新请求并完成下载；rqbit 互通不回归。
 - 验收命令：`cargo fmt --all --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo test --workspace`；`cd web && npm ci && npm run typecheck && npm run build`；`cargo test -p btd --test rqbit_interop -- --ignored --test-threads=1`。
+- 已知限制（权威记录）：`SuggestPiece`/`AllowedFast` 仅解码忽略（picker 未据此优先）；`reject` 记录随租约到期清除，无独立退避；握手 fast 位总是置位。
 
 ### M20 任务单：LSD 与端口映射（v0.7）
 
@@ -658,6 +667,7 @@ Have: 0-1
 ## 9. 后续路线图（v0.6–v1.0 · 完整 BT 下载器）
 
 > 状态：规划（2027-01-01）。v0.5 之后的里程碑，编号自 M11 续。执行约定同 §4/§6：一次只交一个里程碑；开工前在 §9 对应条目基础上补详细任务单（列出歧义点、依赖与新依赖清单，新增依赖须写入任务单，§4 第 7 条）；先写测试再实现；完成后更新 §2 实现状态并逐条跑验收命令。§0 中「至少到 v0.5」的范围外项按本路线图分批纳入。
+- 已知限制（权威记录）：`btd serve` 未暴露 `--lsd`/`--portmap` 开关；LSD 未发送 `ssdp:byebye` 下线通告，真实组播 6771 未设 `SO_REUSEADDR`（同机多实例可能绑定失败，仅日志）；NAT-PMP 不做外部地址查询（opcode 0）且仅 TCP，网关需指定或默认 `192.168.1.1:5351`；UPnP 为简化实现（仅 IPv4 IGD、字符串 XML 解析、无完整错误码/端口冲突重试，未在真实路由器验证）；失败均只记日志并重试，不影响下载。
 
 ### 9.1 「完整」的定义（v1.0 完成标准）
 
