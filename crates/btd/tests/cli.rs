@@ -1969,3 +1969,471 @@ fn utp_port_without_utp_is_usage_error() {
         "stderr 应提示缺少 --utp：{stderr}"
     );
 }
+
+// ---------- M27：配置与会话持久化 ----------
+
+/// 发一个 HTTP/1.1 请求（`Connection: close`），返回 `(状态码, 响应体)`。
+fn http_request(
+    addr: &str,
+    method: &str,
+    path: &str,
+    content_type: Option<&str>,
+    body: &[u8],
+) -> (u16, String) {
+    use std::io::{Read, Write};
+    use std::time::Duration;
+
+    let mut stream = std::net::TcpStream::connect(addr).expect("连接失败");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("设置读超时失败");
+    stream
+        .set_write_timeout(Some(Duration::from_secs(5)))
+        .expect("设置写超时失败");
+    let mut request = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nContent-Length: {}\r\n",
+        body.len()
+    );
+    if let Some(content_type) = content_type {
+        request.push_str(&format!("Content-Type: {content_type}\r\n"));
+    }
+    request.push_str("\r\n");
+    stream.write_all(request.as_bytes()).expect("写请求失败");
+    stream.write_all(body).expect("写请求体失败");
+    let mut response = String::new();
+    stream.read_to_string(&mut response).expect("读响应失败");
+    let status = response
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse::<u16>().ok())
+        .unwrap_or(0);
+    let body = response
+        .split_once("\r\n\r\n")
+        .map(|(_, body)| body.to_string())
+        .unwrap_or_default();
+    (status, body)
+}
+
+/// 同步等待 torrent 详情达到期望状态（最多 8 秒）；返回最终详情 JSON。
+fn wait_torrent_state(addr: &str, id: u64, want: &str) -> serde_json::Value {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+    loop {
+        let (status, body) =
+            http_request(addr, "GET", &format!("/api/v1/torrents/{id}"), None, &[]);
+        if status == 200 {
+            if let Ok(value) = serde_json::from_str::<serde_json::Value>(&body) {
+                if value["state"] == want || std::time::Instant::now() >= deadline {
+                    return value;
+                }
+            }
+        }
+        if std::time::Instant::now() >= deadline {
+            return serde_json::json!({ "state": "timeout", "body": body });
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+/// 构造 multipart 表单上传 `.torrent` 的 HTTP 请求。
+fn upload_torrent(addr: &str, torrent: &[u8]) -> (u16, String) {
+    let boundary = "----shoals-cli-boundary-7MA4YWxkTrZu0gW";
+    let mut body = Vec::new();
+    body.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"x.torrent\"\r\nContent-Type: application/x-bittorrent\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    body.extend_from_slice(torrent);
+    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    http_request(
+        addr,
+        "POST",
+        "/api/v1/torrents",
+        Some(&format!("multipart/form-data; boundary={boundary}")),
+        &body,
+    )
+}
+
+/// 启动 `btd serve` 子进程并等待 stderr 打印监听地址（其余 stderr 持续读取后丢弃）。
+struct ServeProcess {
+    child: std::process::Child,
+    addr: String,
+}
+
+impl ServeProcess {
+    /// 以 `work_dir` 为工作目录启动 `btd serve`（固定 `--port 0 --listen-port 0` 并追加 `extra_args`）。
+    fn start(work_dir: &std::path::Path, extra_args: &[&str]) -> Self {
+        use std::io::{BufRead, BufReader};
+        use std::process::Stdio;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let mut command = btd();
+        command
+            .arg("serve")
+            .args(["--port", "0", "--listen-port", "0"])
+            .args(extra_args);
+        let mut child = command
+            .current_dir(work_dir)
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("启动 btd serve 失败");
+        let stderr = child.stderr.take().expect("应捕获 stderr");
+        let (addr_tx, addr_rx) = mpsc::channel::<String>();
+        std::thread::spawn(move || {
+            let reader = BufReader::new(stderr);
+            for line in reader.lines().map_while(Result::ok) {
+                if let Some(found) = line.trim().strip_prefix("listening on http://") {
+                    let _ = addr_tx.send(found.to_string());
+                }
+            }
+        });
+        let addr = addr_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("未在 10 秒内看到 listening 行");
+        Self { child, addr }
+    }
+
+    /// 强杀子进程（不触发优雅关闭；等待其退出）。
+    fn kill(mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// 构造带真实 piece 哈希的多文件 torrent：`<name>/a.txt` + `<name>/sub/b.bin`。
+fn build_multifile_torrent_for_cli(name: &str, a: &[u8], b: &[u8], piece_length: u32) -> Vec<u8> {
+    let mut data = a.to_vec();
+    data.extend_from_slice(b);
+    let pieces: Vec<u8> = data
+        .chunks(piece_length as usize)
+        .flat_map(|chunk| <[u8; 20]>::from(Sha1::digest(chunk)))
+        .collect();
+    let files = Node::list(vec![
+        Node::dict(vec![
+            ("length", Node::integer(a.len() as i64)),
+            ("path", Node::list(vec![Node::bytes("a.txt")])),
+        ]),
+        Node::dict(vec![
+            ("length", Node::integer(b.len() as i64)),
+            (
+                "path",
+                Node::list(vec![Node::bytes("sub"), Node::bytes("b.bin")]),
+            ),
+        ]),
+    ]);
+    let info = Node::dict(vec![
+        ("files", files),
+        ("name", Node::bytes(name)),
+        ("piece length", Node::integer(i64::from(piece_length))),
+        ("pieces", Node::bytes(pieces)),
+    ]);
+    Node::dict(vec![("info", info)]).encode()
+}
+
+#[test]
+fn serve_help_lists_state_dir_and_config() {
+    let (code, stdout, _) = run(&["serve", "--help"]);
+    assert_eq!(code, Some(0), "serve --help 应退出 0");
+    for flag in ["--state-dir", "--config"] {
+        assert!(
+            stdout.contains(flag),
+            "serve --help 应列出 {flag}：\n{stdout}"
+        );
+    }
+}
+
+#[test]
+fn serve_config_file_provides_defaults_and_cli_overrides() {
+    let dir = tempfile::tempdir().expect("创建临时目录失败");
+    // 配置文件：相对路径 out 相对于配置文件所在目录解析。
+    let config_path = dir.path().join("serve.toml");
+    std::fs::write(
+        &config_path,
+        "port = 0\nlisten_port = 0\nout = \"downloads\"\nmax_down = 1000\nmax_up = 2000\nmax_active_downloads = 3\nmax_active_seeds = 4\n",
+    )
+    .expect("写配置失败");
+    let config_arg = config_path.to_str().expect("路径应为 UTF-8");
+
+    // 1) 仅配置文件（不传 --out）：默认目录为 <配置目录>/downloads，设置来自配置。
+    let server = ServeProcess::start(dir.path(), &["--config", config_arg]);
+    let (status, body) = http_request(&server.addr, "GET", "/api/v1/session", None, &[]);
+    assert_eq!(status, 200, "会话接口应返回 200：{body}");
+    let info: serde_json::Value = serde_json::from_str(&body).expect("JSON 解析失败");
+    let expected_out = dir.path().join("downloads").display().to_string();
+    assert_eq!(
+        info["default_out_dir"],
+        expected_out.as_str(),
+        "配置文件的相对 out 应相对配置文件目录解析"
+    );
+    assert_eq!(info["max_down_bps"], 1000);
+    assert_eq!(info["max_up_bps"], 2000);
+    assert_eq!(info["max_active_downloads"], 3);
+    assert_eq!(info["max_active_seeds"], 4);
+    server.kill();
+
+    // 2) CLI 显式参数覆盖配置文件。
+    let server = ServeProcess::start(
+        dir.path(),
+        &[
+            "--config",
+            config_arg,
+            "--out",
+            "cli-out",
+            "--max-down",
+            "5000",
+            "--max-active-downloads",
+            "9",
+        ],
+    );
+    let (status, body) = http_request(&server.addr, "GET", "/api/v1/session", None, &[]);
+    assert_eq!(status, 200);
+    let info: serde_json::Value = serde_json::from_str(&body).expect("JSON 解析失败");
+    assert_eq!(
+        info["default_out_dir"], "cli-out",
+        "CLI 给出的相对 out 应保持相对当前工作目录"
+    );
+    assert_eq!(info["max_down_bps"], 5000, "CLI 显式值应覆盖配置文件");
+    assert_eq!(info["max_up_bps"], 2000, "未显式给出的字段仍取配置文件");
+    assert_eq!(info["max_active_downloads"], 9);
+    assert_eq!(info["max_active_seeds"], 4);
+    server.kill();
+}
+
+#[test]
+fn serve_invalid_config_exits_1_with_clear_error() {
+    let dir = tempfile::tempdir().expect("创建临时目录失败");
+
+    // 未知键。
+    let path = dir.path().join("unknown.toml");
+    std::fs::write(&path, "out = \"out\"\nunknown_key = 1\n").expect("写配置失败");
+    let (code, _, stderr) = run(&["serve", "--config", path.to_str().expect("UTF-8")]);
+    assert_eq!(code, Some(1), "非法配置应退出 1：{stderr}");
+    assert!(
+        stderr.starts_with("error:"),
+        "stderr 应以 error: 开头：{stderr}"
+    );
+    assert!(stderr.contains("unknown_key"), "错误应指出未知键：{stderr}");
+
+    // 非法枚举值。
+    let path = dir.path().join("bad_encrypt.toml");
+    std::fs::write(&path, "out = \"out\"\nencrypt = \"aes\"\n").expect("写配置失败");
+    let (code, _, stderr) = run(&["serve", "--config", path.to_str().expect("UTF-8")]);
+    assert_eq!(code, Some(1), "非法枚举值应退出 1：{stderr}");
+    assert!(stderr.starts_with("error:"));
+    assert!(stderr.contains("encrypt"), "错误应指出字段名：{stderr}");
+
+    // 不存在的配置文件。
+    let missing = dir.path().join("missing.toml");
+    let (code, _, stderr) = run(&["serve", "--config", missing.to_str().expect("UTF-8")]);
+    assert_eq!(code, Some(1), "缺失配置文件应退出 1：{stderr}");
+    assert!(stderr.starts_with("error:"));
+    assert!(stderr.contains("读取配置文件"), "错误应清晰：{stderr}");
+
+    // 配置文件提供 socks5 但凭据不成对。
+    let path = dir.path().join("bad_socks.toml");
+    std::fs::write(
+        &path,
+        "out = \"out\"\nsocks5 = \"127.0.0.1:9050\"\nsocks5_user = \"u\"\n",
+    )
+    .expect("写配置失败");
+    let (code, _, stderr) = run(&["serve", "--config", path.to_str().expect("UTF-8")]);
+    assert_eq!(code, Some(1), "凭据不成对应退出 1：{stderr}");
+    assert!(stderr.starts_with("error:"));
+    assert!(
+        stderr.contains("socks5"),
+        "错误应提示 socks5 凭据：{stderr}"
+    );
+
+    // 配置文件与 CLI 都未提供 out → 用法错误退出 2。
+    let path = dir.path().join("no_out.toml");
+    std::fs::write(&path, "max_down = 100\n").expect("写配置失败");
+    let (code, _, stderr) = run(&["serve", "--config", path.to_str().expect("UTF-8")]);
+    assert_eq!(code, Some(2), "缺少 out 应退出 2：{stderr}");
+    assert!(stderr.starts_with("error:"));
+}
+
+#[test]
+fn serve_state_dir_restores_list_choices_limits_and_pause_after_kill() {
+    let dir = tempfile::tempdir().expect("创建临时目录失败");
+    // 静态资源目录（工作目录下 web/dist）。
+    let dist = dir.path().join("web").join("dist");
+    std::fs::create_dir_all(&dist).expect("创建 web/dist 失败");
+    std::fs::write(dist.join("index.html"), "<html>shoals</html>").expect("写 index.html 失败");
+    let out_dir = dir.path().join("downloads");
+    let state_dir = dir.path().join("state");
+    // 预置完整多文件数据：bundle/a.txt(20000) + bundle/sub/b.bin(5000)，piece 16384。
+    let a: Vec<u8> = (0..20000usize)
+        .map(|i| (i as u8).wrapping_mul(31).wrapping_add(5))
+        .collect();
+    let b: Vec<u8> = (0..5000usize)
+        .map(|i| (i as u8).wrapping_mul(17).wrapping_add(9))
+        .collect();
+    let torrent = build_multifile_torrent_for_cli("bundle", &a, &b, 16384);
+    let meta = btd_core::metainfo::from_bytes(&torrent).expect("torrent 应合法");
+    let info_hash: String = meta
+        .info_hash
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let root = out_dir.join("bundle");
+    std::fs::create_dir_all(root.join("sub")).expect("创建目录失败");
+    std::fs::write(root.join("a.txt"), &a).expect("写 a.txt 失败");
+    std::fs::write(root.join("sub").join("b.bin"), &b).expect("写 b.bin 失败");
+    let out_arg = out_dir.to_str().expect("路径应为 UTF-8");
+    let state_arg = state_dir.to_str().expect("路径应为 UTF-8");
+    let args = ["--out", out_arg, "--state-dir", state_arg];
+
+    // 第一次启动：上传 → 等 seeding → 改选择/限速/全局设置 → 暂停。
+    let server = ServeProcess::start(dir.path(), &args);
+    let (status, body) = upload_torrent(&server.addr, &torrent);
+    assert_eq!(status, 201, "上传应返回 201：{body}");
+    let added: serde_json::Value = serde_json::from_str(&body).expect("JSON 解析失败");
+    let id = added["id"].as_u64().expect("应有 id");
+    let seeded = wait_torrent_state(&server.addr, id, "seeding");
+    assert_eq!(seeded["state"], "seeding", "数据完整时应进入做种：{seeded}");
+    let (status, body) = http_request(
+        &server.addr,
+        "PATCH",
+        &format!("/api/v1/torrents/{id}/files"),
+        Some("application/json"),
+        br#"{"priorities":["skip","normal"]}"#,
+    );
+    assert_eq!(status, 200, "PATCH files 失败：{body}");
+    let reseeded = wait_torrent_state(&server.addr, id, "seeding");
+    assert_eq!(reseeded["state"], "seeding");
+    let (status, body) = http_request(
+        &server.addr,
+        "PATCH",
+        &format!("/api/v1/torrents/{id}/limits"),
+        Some("application/json"),
+        br#"{"max_down_bps":123,"max_up_bps":456}"#,
+    );
+    assert_eq!(status, 200, "PATCH limits 失败：{body}");
+    let (status, body) = http_request(
+        &server.addr,
+        "PATCH",
+        "/api/v1/session",
+        Some("application/json"),
+        br#"{"max_down_bps":789,"max_active_downloads":5}"#,
+    );
+    assert_eq!(status, 200, "PATCH session 失败：{body}");
+    let (status, _) = http_request(
+        &server.addr,
+        "POST",
+        &format!("/api/v1/torrents/{id}/pause"),
+        None,
+        &[],
+    );
+    assert_eq!(status, 200);
+    let paused = wait_torrent_state(&server.addr, id, "paused");
+    assert_eq!(paused["state"], "paused");
+    // 强杀（直接 kill，不触发优雅关闭）：状态在每次变更时已原子写入。
+    server.kill();
+
+    // 重启同一状态目录：恢复列表/选择/限速/暂停状态。
+    let server = ServeProcess::start(dir.path(), &args);
+    let (status, body) = http_request(&server.addr, "GET", "/api/v1/torrents", None, &[]);
+    assert_eq!(status, 200);
+    let list: Vec<serde_json::Value> = serde_json::from_str(&body).expect("JSON 解析失败");
+    assert_eq!(list.len(), 1, "强杀重启后应恢复 1 个 torrent：{list:?}");
+    assert_eq!(list[0]["id"], id);
+    assert_eq!(list[0]["info_hash"], info_hash.as_str());
+    assert_eq!(list[0]["state"], "paused", "暂停状态应恢复");
+    let (status, body) = http_request(
+        &server.addr,
+        "GET",
+        &format!("/api/v1/torrents/{id}"),
+        None,
+        &[],
+    );
+    assert_eq!(status, 200);
+    let detail: serde_json::Value = serde_json::from_str(&body).expect("JSON 解析失败");
+    assert_eq!(detail["max_down_bps"], 123);
+    assert_eq!(detail["max_up_bps"], 456);
+    assert_eq!(detail["files"][0]["priority"], "skip");
+    assert_eq!(detail["files"][1]["priority"], "normal");
+    let (status, body) = http_request(&server.addr, "GET", "/api/v1/session", None, &[]);
+    assert_eq!(status, 200);
+    let info: serde_json::Value = serde_json::from_str(&body).expect("JSON 解析失败");
+    assert_eq!(info["max_down_bps"], 789);
+    assert_eq!(info["max_active_downloads"], 5);
+    assert!(state_dir.join("session.json").is_file());
+    server.kill();
+}
+
+#[test]
+fn serve_settings_precedence_cli_over_config_over_state() {
+    let dir = tempfile::tempdir().expect("创建临时目录失败");
+    let dist = dir.path().join("web").join("dist");
+    std::fs::create_dir_all(&dist).expect("创建 web/dist 失败");
+    std::fs::write(dist.join("index.html"), "<html>shoals</html>").expect("写 index.html 失败");
+    let out_arg = dir.path().join("downloads");
+    let out_str = out_arg.to_str().expect("UTF-8");
+    let state_arg = dir.path().join("state");
+    let state_str = state_arg.to_str().expect("UTF-8");
+    let base_args = ["--out", out_str, "--state-dir", state_str];
+
+    // 第一次：PATCH 全局限速 3000 并持久化到状态文件。
+    let server = ServeProcess::start(dir.path(), &base_args);
+    let (status, body) = http_request(
+        &server.addr,
+        "PATCH",
+        "/api/v1/session",
+        Some("application/json"),
+        br#"{"max_down_bps":3000}"#,
+    );
+    assert_eq!(status, 200, "PATCH session 失败：{body}");
+    server.kill();
+
+    // 第二次：仅配置文件（max_down = 1000）→ 配置覆盖状态文件。
+    let config_path = dir.path().join("serve.toml");
+    std::fs::write(&config_path, "max_down = 1000\n").expect("写配置失败");
+    let config_arg = config_path.to_str().expect("UTF-8");
+    let config_args = [
+        "--config",
+        config_arg,
+        "--out",
+        out_str,
+        "--state-dir",
+        state_str,
+    ];
+    let server = ServeProcess::start(dir.path(), &config_args);
+    let (status, body) = http_request(&server.addr, "GET", "/api/v1/session", None, &[]);
+    assert_eq!(status, 200);
+    let info: serde_json::Value = serde_json::from_str(&body).expect("JSON 解析失败");
+    assert_eq!(info["max_down_bps"], 1000, "配置文件应覆盖状态文件保存值");
+    server.kill();
+
+    // 第三次：配置文件 + CLI 显式 --max-down 500 → CLI 覆盖配置文件。
+    let cli_args = [
+        "--config",
+        config_arg,
+        "--max-down",
+        "500",
+        "--out",
+        out_str,
+        "--state-dir",
+        state_str,
+    ];
+    let server = ServeProcess::start(dir.path(), &cli_args);
+    let (status, body) = http_request(&server.addr, "GET", "/api/v1/session", None, &[]);
+    assert_eq!(status, 200);
+    let info: serde_json::Value = serde_json::from_str(&body).expect("JSON 解析失败");
+    assert_eq!(info["max_down_bps"], 500, "CLI 显式值应覆盖配置文件");
+    server.kill();
+
+    // 第四次：无配置无 CLI → 使用状态文件保存值（3000）。
+    let server = ServeProcess::start(dir.path(), &base_args);
+    let (status, body) = http_request(&server.addr, "GET", "/api/v1/session", None, &[]);
+    assert_eq!(status, 200);
+    let info: serde_json::Value = serde_json::from_str(&body).expect("JSON 解析失败");
+    assert_eq!(
+        info["max_down_bps"], 3000,
+        "未显式指定时应使用状态文件保存值"
+    );
+    server.kill();
+}

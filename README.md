@@ -63,16 +63,18 @@ cargo run -p btd -- download <torrent|magnet> --out <dir> [--peer 127.0.0.1:6881
 ## 守护进程与 HTTP API（serve）
 
 ```bash
-cargo run -p btd -- serve --port 3030 --listen-port 6881 --out <dir> [--no-seed] [--max-down <B/s>] [--max-up <B/s>] [--max-active-downloads N] [--max-active-seeds N] [--ipv4-only] [--announce-ip <IP>] [--announce-port <PORT>] [--socks5 <ADDR>] [--socks5-user <USER> --socks5-password <PASS>] [--encrypt <disabled|enabled|forced>]
+cargo run -p btd -- serve --port 3030 --listen-port 6881 --out <dir> [--state-dir <DIR>] [--config <PATH>] [--no-seed] [--max-down <B/s>] [--max-up <B/s>] [--max-active-downloads N] [--max-active-seeds N] [--ipv4-only] [--announce-ip <IP>] [--announce-port <PORT>] [--socks5 <ADDR>] [--socks5-user <USER> --socks5-password <PASS>] [--encrypt <disabled|enabled|forced>]
 ```
 
-- HTTP 只监听 `127.0.0.1`（默认端口 3030；`--port 0` 由系统分配）；`--out` 为默认下载目录；`--encrypt` 控制该守护进程出站 peer/magnet 连接策略（M24）；同时托管 `web/dist` 静态资源（未知路径回退 `index.html`）。启动时 stderr 打印 `listening on http://127.0.0.1:<port>` 与 `bt listening on 0.0.0.0:<port>`。
+- HTTP 只监听 `127.0.0.1`（默认端口 3030；`--port 0` 由系统分配）；`--out` 为默认下载目录（也可在配置文件中提供 `out`）；`--encrypt` 控制该守护进程出站 peer/magnet 连接策略（M24）；同时托管 `web/dist` 静态资源（未知路径回退 `index.html`）。启动时 stderr 打印 `listening on http://127.0.0.1:<port>` 与 `bt listening on 0.0.0.0:<port>`。
+- 状态目录（M27，可选 `--state-dir <DIR>`）：启用后创建 `<DIR>/session.json`（会话状态快照，`version = 1`）、`<DIR>/torrents/<info_hash>.torrent`（原始 `.torrent`）与 `<DIR>/fastresume/<info_hash>.state`（fastresume 统一位置）。torrent 添加/删除、暂停/恢复、文件选择、每 torrent 限速、全局设置（`PATCH /session`）与完成检测时原子写入（临时文件 + rename，失败仅日志）；重启时恢复列表/id、文件选择、每 torrent 与全局限速、队列并发上限、`paused`（保持暂停不自动启动）、`completed`（占做种槽并按本次是否 `--no-seed` 进入 `seeding` 或 `done`），其余条目按队列上限重新启动；文件快照匹配时经 fastresume 跳过全量重校验。损坏的状态文件/非法条目（非法 `info_hash`、缺少或解析失败的 `.torrent`、非法优先级等）记录日志并跳过，不阻塞启动。**不传 `--state-dir` 时不读写任何状态文件，行为与旧版一致（fastresume 仍在 `<out>/` 下）**。
+- 配置文件（M27，可选 `--config <PATH>`）：TOML 顶层键与 serve 参数同名（`port`、`listen_port`、`out`、`state_dir`、`no_seed`、`max_down`、`max_up`、`max_active_downloads`、`max_active_seeds`、`ipv4_only`、`announce_ip`、`announce_port`、`socks5`、`socks5_user`、`socks5_password`、`encrypt`），全部可选，未知键被拒绝；配置文件中的相对路径（`out`/`state_dir`）相对于配置文件所在目录解析。优先级：CLI 显式参数 > 配置文件 > 默认；会话设置（全局限速/队列上限）启动初值：CLI 显式 > 配置文件 > 状态文件保存值 > 默认 0。非法配置（未知键、类型/值错误、缺失文件、socks5 凭据不成对）报错清晰并以退出码 1 结束；`--out` 缺失（且配置无 `out`）为用法错误退出码 2。
 - `--listen-port`（M12，绑定 `0.0.0.0`，默认 6881，`0` 随机）：共享 BT 监听端口。accept 后窥视对端 68 字节握手按 `info_hash` 路由到对应 torrent 的入站队列；未知/已释放的 `info_hash`、非法握手或握手超时立即关闭；多个 torrent 共享同一端口互不干扰。
 - API（前缀 `/api/v1`）：
   - `GET /session`：版本、默认下载目录、全局限速（`max_down_bps`/`max_up_bps`，字节/秒，0 = 不限）与队列并发上限（`max_active_downloads`/`max_active_seeds`，0 = 不限）；`PATCH /session`（M14/M15）：请求字段均可选（`max_down_bps`/`max_up_bps`/`max_active_downloads`/`max_active_seeds`，缺省保持原值），动态更新并返回会话信息；`--max-down/--max-up/--max-active-downloads/--max-active-seeds` 为对应初值；
   - `GET /torrents`：摘要列表；`POST /torrents`：multipart 上传 `.torrent`（字段 `file`，≤ 10 MiB）；
   - `GET /torrents/{id}`：详情（摘要 + 文件列表，文件项含 `priority`：`skip`/`normal`/`high`；含每 torrent 限速 `max_down_bps`/`max_up_bps`）；`DELETE /torrents/{id}?delete_files=false`：移除；
-  - `POST /torrents/{id}/pause`：暂停（M11：取消任务、断开 peer、尽力 announce `stopped`、保留已落盘数据；对已暂停幂等）；`POST /torrents/{id}/resume`：恢复（重新启动并重校验已有数据；仅 `paused` 允许）；成功均返回 200 + 详情 DTO，不存在 404，状态不合法 409 `invalid_state`；重启 serve 不保留 `paused`；
+  - `POST /torrents/{id}/pause`：暂停（M11：取消任务、断开 peer、尽力 announce `stopped`、保留已落盘数据；对已暂停幂等）；`POST /torrents/{id}/resume`：恢复（重新启动并重校验已有数据；仅 `paused` 允许）；成功均返回 200 + 详情 DTO，不存在 404，状态不合法 409 `invalid_state`；未启用 `--state-dir` 时重启 serve 不保留 `paused`（M27 启用后恢复）；
   - `PATCH /torrents/{id}/files`（M13）：更新文件选择/优先级，请求体 `{"priorities":["normal","skip",...]}`（长度 = 文件数且至少一个非 `skip`）；成功 200 + 详情，非法参数 400 `invalid_request`，不存在 404，`error` 状态 409 `invalid_state`；`paused` 只保存待恢复生效，其余状态以新选择重启任务并重校验。进度 `progress` 以选中（needed）piece 覆盖字节数为分母，`total_bytes` 仍为 torrent 总长度；
   - `PATCH /torrents/{id}/limits`（M14）：动态更新每 torrent 限速，请求体 `{"max_down_bps": u64, "max_up_bps": u64}`（字节/秒，0 = 不单独限制、仅受全局限制）；成功 200 + 详情，不重启任务、不改变状态；不存在 404，非法请求体 400；详情 DTO 含 `max_down_bps`/`max_up_bps`；
   - `GET /events`：SSE（1 Hz `snapshot` + 即时 `added`/`completed`/`error`/`removed`/`paused`/`resumed`），`state` 含 `paused`（M11）与 `seeding`（M12）。
@@ -138,12 +140,13 @@ cargo test -p btd-core --release soak -- --ignored --nocapture --test-threads=1
 
 ## 已知限制
 
-> 面向使用者的摘要；完整语义与验收口径以 `docs/plan.md` §6 M11–M26 任务单的「已知限制」与 §9 路线图为准。
+> 面向使用者的摘要；完整语义与验收口径以 `docs/plan.md` §6 M11–M27 任务单的「已知限制」与 §9 路线图为准。
 
-- **尚未实现（路线图）**：配置与会话持久化、远程访问与鉴权、fuzz、发布产物等见 `docs/plan.md` §9。
-- **守护进程与状态**：重启 `btd serve` 不保留任何状态（torrent 列表、文件选择、暂停/排队、限速、队列与全局设置均在内存中，M27 持久化）；`btd serve` 未暴露 `--lsd`/`--portmap` 开关；暂停/删除等待任务结束最多 5s，tracker `stopped` 最长 20s 在后台收尾；暂停做种/恢复会重校验并再次广播 `completed`。
+- **尚未实现（路线图）**：远程访问与鉴权、fuzz、发布产物等见 `docs/plan.md` §9。
+- **守护进程与状态**：未传 `--state-dir` 时重启 `btd serve` 不保留任何状态（torrent 列表、文件选择、暂停/排队、限速、队列与全局设置均在内存中）；启用 `--state-dir` 时恢复列表/选择/暂停/完成标记/限速/队列上限（活动运行态由引擎重新推导，`queued` 按当前上限重新排队）；`btd serve` 未暴露 `--lsd`/`--portmap` 开关；暂停/删除等待任务结束最多 5s，tracker `stopped` 最长 20s 在后台收尾；暂停做种/恢复会重校验并再次广播 `completed`。
+- **配置与会话持久化（M27）**：状态只在列出的变更点原子写（未列出的瞬时状态变化重启后由引擎重新推导）；恢复使用本次启动的 `--out`，改变输出目录会使 fastresume 文件快照不匹配并回退完整重校验；不保存 error 信息与瞬时统计；状态文件损坏/版本不符/含非法条目时记录 warn 并忽略或跳过（旧文件在下一次保存时被覆盖）；状态文件未知字段被忽略（配置文件未知键被拒绝）；配置文件 `encrypt` 大小写敏感；不提供默认状态目录/默认配置文件路径（必须显式指定）；`delete_files=false` 删除 torrent 只清理状态目录内的 `.torrent` 与 fastresume 而不触碰输出文件；未做多进程并发访问同一状态目录的加锁保护。
 - **文件选择/优先级/顺序**：跨文件边界 piece 会向 `Skip` 文件写入边界字节（纯 `Skip` 文件不创建）；`high` 优先级仅 core/API 可用（Web 只有 normal/skip 勾选，CLI 无文件选择参数）；`--sequential` 仅 `btd download`；选择变更会取消并重启任务，`error` 状态更新返回 409；serve 的 `progress` 以选中 piece 覆盖字节为分母，`total_bytes` 仍是整个 torrent 大小。
-- **限速、队列与断点缓存**：限速单位为字节/秒（Web 用 KB/s 取整）；上传限速只作用于入站做种，协议控制帧与 magnet 元数据交换不计费，动态调整最多 50ms 生效；队列并发上限默认 0 = 不限；fastresume 无法检测「大小与 mtime 均未变化」的替换，缓存文件位于输出目录（M27 统一到状态目录），每批写盘成功后额外一次小文件原子写（单 piece 批次等价每 piece 一次）；限速吞吐测试为真实计时 ±15%，极端负载下 CI 可能抖动。
+- **限速、队列与断点缓存**：限速单位为字节/秒（Web 用 KB/s 取整）；上传限速只作用于入站做种，协议控制帧与 magnet 元数据交换不计费，动态调整最多 50ms 生效；队列并发上限默认 0 = 不限；fastresume 无法检测「大小与 mtime 均未变化」的替换，缓存文件默认位于输出目录（启用 `--state-dir` 时统一到 `<state-dir>/fastresume/`，M27），每批写盘成功后额外一次小文件原子写（单 piece 批次等价每 piece 一次）；限速吞吐测试为真实计时 ±15%，极端负载下 CI 可能抖动。
 - **web seed**：仅 `http://`/`https://` 源，不校验 `Content-Range`/ETag/If-Range；`200`（源忽略 Range）会读取完整响应体再切片；单任务在途块上限 4，所有源共享同一伪 peer 身份；源失败退避期间仍持有其 piece 租约，真实 peer 需等源被禁用或租约到期后接手。
 - **SOCKS5 代理**：仅 TCP CONNECT（无 UDP ASSOCIATE/BIND），启用后 `udp://` tracker 被静默跳过；DHT 仅显式配置时直连、不经代理；LSD/端口映射/入站连接不代理；peer 目标不做本地域名解析；凭据仅支持 RFC 1929 1–255 字节；代理建连失败按普通连接失败重试（debug 日志）；`--socks5-password` 会出现在进程命令行中。
 - **v2/hybrid（BEP 52）**：hybrid 走 v1 层（不实现 v2 升级握手/不加入 v2-only swarm；rqbit 9.1 不支持纯 v2，仅验证 hybrid v1 层互通；hybrid magnet 仅给 `btmh` 时会报错，需同时提供 `btih`）；peers/tracker（含 UDP）/DHT/LSD/serve 路由/CLI 与 API/断点缓存仍使用 20 字节截断 hash（CLI/API 显示 40 hex，不显示完整 64 位 v2 hash）；BEP 52 hash 消息仅实现最小子集：客户端只请求 `base layer = piece layer`、`proof layers = 0` 且按 ≤ 512 分块，入站做种连接只响应 piece 层、`proof layers = 0`、长度 2..=512 的请求（不支持叶子层、proof 哈希与按块验证），magnet v2 依赖对端支持该子集，单 piece 文件无需 hash request；`file tree` 非 UTF-8/不安全路径直接拒绝，只识别 BEP 47 `p` 属性（padding 不写盘、不进文件列表）；hybrid 的进度分母含 padding 字节；`btd serve` 无 v2 展示字段；未与 libtorrent 等第三方 v2 客户端实测。

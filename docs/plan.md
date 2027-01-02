@@ -2,7 +2,7 @@
 
 > 状态：定稿（2027-01-01）。后续所有实现（人工或 AI）以本文件为准。
 > 规范有歧义时：先列问题，不要自行假设。
-> 变更记录：2027-01-01 初版（M0–M3 详细任务单；M4+ 先列验收标准）；2027-01-01 项目名定为 shoals（同步目录树根名）；2027-01-01 v0.5 验收：M0–M10 全部实现并通过验收（fmt/clippy/test/前端类型检查与构建/rqbit 互通 6 项）；2027-01-01 新增 §9 后续路线图（v0.6–v1.0，M11–M35，规划）；2027-01-02 补 M26 详细任务单（磁盘批处理/读缓存、SHA-1 移出主循环、消息解析减拷贝、criterion 基准与 soak，新增 dev 依赖 criterion）；2027-01-02 M26 完成（基准对比与 soak 记录见 docs/benchmarks.md）。
+> 变更记录：2027-01-01 初版（M0–M3 详细任务单；M4+ 先列验收标准）；2027-01-01 项目名定为 shoals（同步目录树根名）；2027-01-01 v0.5 验收：M0–M10 全部实现并通过验收（fmt/clippy/test/前端类型检查与构建/rqbit 互通 6 项）；2027-01-01 新增 §9 后续路线图（v0.6–v1.0，M11–M35，规划）；2027-01-02 补 M26 详细任务单（磁盘批处理/读缓存、SHA-1 移出主循环、消息解析减拷贝、criterion 基准与 soak，新增 dev 依赖 criterion）；2027-01-02 M26 完成（基准对比与 soak 记录见 docs/benchmarks.md）；2027-01-02 补 M27 详细任务单（serve 状态目录、可选 TOML 配置文件、重启恢复与 fastresume 统一到状态目录，新增 toml 依赖）；2027-01-02 M27 完成。
 
 ## 0. 一页概览
 
@@ -71,7 +71,7 @@
 | M9 | magnet（BEP 9/10） | 2–3 天 | 仅验收标准 |
 | M10 | DHT + UDP tracker + PEX | 4–6 天 | 仅验收标准 |
 
-> 实现状态（2027-01-02）：M0–M10 已全部实现并通过 v0.5 验收（`cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`、`web` 的 `vue-tsc --noEmit` + `npm run build`、ignored 的 rqbit 互通测试 6 项全部通过）；2027-01-01 M11（pause/resume）、M12（守护进程做种，含 `--no-seed`）、M13（文件选择/优先级/顺序下载）、M14（限速）、M15（队列与并发上限）、M16（多 tracker tier）、M17（断点缓存 fastresume）、M18（IPv6 与通告地址）、M19（Fast 扩展）、M20（LSD 与端口映射）、M21（web seed）、2027-01-02 M22（SOCKS5 代理）、M23（BEP 52 v2/hybrid）、M24（MSE 加密）、M25（uTP）、M26（性能与磁盘 I/O）已完成并通过验收（同上命令 + rqbit 互通 8 项 + M26 基准对比记录于 `docs/benchmarks.md` 与 ignored 大种/并发/soak 压测；v0.6、v0.7 与 v0.8 已完成）；后续规划见 §9 路线图（v0.6–v1.0）。
+> 实现状态（2027-01-02）：M0–M10 已全部实现并通过 v0.5 验收（`cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`、`web` 的 `vue-tsc --noEmit` + `npm run build`、ignored 的 rqbit 互通测试 6 项全部通过）；2027-01-01 M11（pause/resume）、M12（守护进程做种，含 `--no-seed`）、M13（文件选择/优先级/顺序下载）、M14（限速）、M15（队列与并发上限）、M16（多 tracker tier）、M17（断点缓存 fastresume）、M18（IPv6 与通告地址）、M19（Fast 扩展）、M20（LSD 与端口映射）、M21（web seed）、2027-01-02 M22（SOCKS5 代理）、M23（BEP 52 v2/hybrid）、M24（MSE 加密）、M25（uTP）、M26（性能与磁盘 I/O）、2027-01-02 M27（配置与会话持久化）已完成并通过验收（同上命令 + rqbit 互通 8 项 + M26 基准对比记录于 `docs/benchmarks.md` 与 ignored 大种/并发/soak 压测；v0.6、v0.7 与 v0.8 已完成，v0.9 进行中（M27 已完成））；后续规划见 §9 路线图（v0.6–v1.0）。
 
 估算假设：熟悉 Rust、每天 4–6 小时、含测试；仅作相对参考。
 
@@ -742,6 +742,32 @@ Have: 0-1
 - 已知限制（权威记录）：批处理写窗口最多引入 `WRITE_BATCH_DELAY`（2 ms）的 have 广播/完成事件延迟，批大小上限 4 个 piece（受组装配额约束）；批量写中途 I/O 失败不保证已写片段回滚（与原有单写语义一致，引擎以 fatal 结束）；读缓存每 Storage 实例上限 8 MiB、每连接读缓冲上限 64 KiB（新增固定内存预算，§3.3 原有「同时在组装的 piece ≤ 4」不变但含测试/待写中的 piece）；消息读取不做零拷贝（块数据仍需一次必要拷贝进入组装缓冲），超过 64 KiB 的帧走直接读取路径；基准为单机数据且不进 CI，soak 为 ignored 手动测试（RSS 采样依赖平台工具：Linux `/proc/self/status`、Windows PowerShell，其它平台只打印跳过断言）；未做 io_uring/mmap/合并相邻段为单次 writev、fastresume 保存节流（仍每批刷新，单 piece 批次时等价每 piece 一次）、跨 torrent 共享缓存池；`btd serve`/CLI/API/Web 无新增参数与字段。
 - 验收命令：`cargo fmt --all --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo test --workspace`；`cargo bench -p btd-core --bench core -- --warm-up-time 0.5 --measurement-time 2`（人工记录到 `docs/benchmarks.md`）；`cd web && npm ci && npm run typecheck && npm run build`；`cargo test -p btd --test rqbit_interop -- --ignored --test-threads=1`；`cargo test -p btd-core --release soak -- --ignored --nocapture --test-threads=1`（人工运行并记录）。
 
+### M27 任务单：配置与会话持久化（v0.9）
+
+- 依赖：`btd` 新增 `toml = "1"`（解析可选 TOML 配置文件；不进入 `btd-core`）；不新增其它 crate；`Cargo.lock` 提交。
+- 歧义点与决策：
+  - **状态目录**：`btd serve --state-dir <DIR>`（可选，默认不启用）。提供时启动阶段创建目录（失败退出 1），布局：`<dir>/session.json`（会话状态快照，`version = 1`）、`<dir>/torrents/<info_hash>.torrent`（添加时的原始 `.torrent` 字节）、`<dir>/fastresume/<info_hash>.state`（统一后的 fastresume 缓存）。**不提供 `--state-dir` 时行为与 M26 等价**（不读写状态目录，fastresume 仍在 `<out_dir>/.shoals-resume-<hash>.state`）。
+  - **持久化内容与恢复**：保存全局设置（`max_down_bps`/`max_up_bps`/`max_active_downloads`/`max_active_seeds`）、`next_id` 与 torrent 列表（`id`、`info_hash`、每文件优先级、每 torrent 限速、`paused`、`completed`）。活动运行态（`verifying`/`downloading`/`seeding`/`queued`/`error`）不保存，重启后由引擎重新推导：`paused` 条目恢复为 `paused`（不启动、不注册入站路由）；其余条目恢复为 `queued` 后按现有槽位逻辑（`promote_queued`）启动；`completed` 保存为 `entry.completed || state ∈ {done, seeding}`，恢复后占做种槽并按本次启动的 seeding 配置进入 `seeding`（默认）或 `done`（`--no-seed`）；恢复分配原 `id`；`out_dir` 与网络/启动参数不保存（恢复使用本次启动的 `--out` 与参数）。
+  - **写入时机与容错**：add（写 `.torrent` 与状态）、remove（删 `.torrent` 与 fastresume 文件并更新状态）、pause/resume、文件选择更新（含 paused 只保存分支）、每 torrent 限速、全局设置（`PATCH /session`）、ticker 检测到 completed/seeding 变化时。所有状态文件写入为「临时文件 + rename」原子写；运行期写失败仅 warn 日志、不中断下载；读取时缺失→空会话，损坏/版本不符/非法条目（`info_hash` 非 40 位 hex、`.torrent` 缺失或解析失败/哈希不匹配、优先级长度不符或含非法值、全 skip、id 重复或为 0）→ warn 并跳过该条目，不阻塞启动（跳过后的状态在下一次保存时清理）。
+  - **fastresume 统一**：`EngineConfig` 新增 `resume_dir: Option<PathBuf>`（默认 `None`）；`ResumeCache::prepare_with_cache_dir(Option<&Path>, out_dir, metainfo)`（`None` 保持 M17 的 `<out_dir>/.shoals-resume-<hash>.state`；`Some(dir)` 读写 `<dir>/<info_hash>.state`）。serve 启用状态目录时对每个引擎设 `resume_dir = <state-dir>/fastresume`；`btd download` 不设置（行为不变）。
+  - **配置文件**：`btd serve --config <PATH>`（可选 TOML）。未知键/类型错误/非法值报错清晰：stderr `error: 配置文件 <path> 无效：...`（含字段与位置）退出 1；文件不可读退出 1。键与 serve 参数同名（snake_case）：`port`、`listen_port`、`out`、`state_dir`、`no_seed`、`max_down`、`max_up`、`max_active_downloads`、`max_active_seeds`、`ipv4_only`、`announce_ip`、`announce_port`、`socks5`、`socks5_user`、`socks5_password`、`encrypt`（`"disabled"`/`"enabled"`/`"forced"`，大小写敏感）。配置文件中相对路径（`out`/`state_dir`）相对于配置文件所在目录解析；CLI 相对路径仍相对当前工作目录。优先级：**CLI 显式参数 > 配置文件 > 默认**；会话设置的启动初值：**CLI 显式 > 配置文件 > 状态文件保存值（启用状态目录时）> 默认 0**；`no_seed`/`ipv4_only` 为逻辑或（CLI 标志或配置 true）。`--out` 改为可选：CLI 与配置文件都未提供时按用法错误退出 2（stderr `error:` 开头）；socks5 凭据成对与依赖 `socks5` 在合并后再次校验（配置/混合缺失 → 退出 1 错误）。
+- 模块与接口：
+  - `btd-core/src/resume.rs`：新增 `ResumeCache::prepare_with_cache_dir`（`prepare` 委托它）。
+  - `btd-core/src/engine.rs`：`EngineConfig::resume_dir: Option<PathBuf>`（默认 `None`）；`TorrentEngine::new` 按其选择缓存位置。
+  - `btd/src/state.rs`（新）：`StateStore`（`new`/`ensure_dirs`/`load_session`/`save_session`/`save_torrent`/`load_torrent`/`remove_torrent_files`/`fastresume_dir`）、`PersistedState`/`PersistedSettings`/`PersistedTorrent`（`STATE_VERSION = 1`）、原子写 `write_atomic`。
+  - `btd/src/config.rs`（新）：`ServeConfig`（`#[serde(deny_unknown_fields)]`、全部可选字段）与 `ServeConfig::load`（读取/解析/相对路径解析；`encrypt` 由 `EncryptArg` 的 serde 反序列化校验）。
+  - `btd/src/serve.rs`：`ServeArgs` 新增 `--state-dir`、`--config`，`--out` 改为可选；`cmd_serve` 接收 clap `ArgMatches` 以区分 CLI 显式参数并合并配置；`Session::start` 新增 `state_dir: Option<PathBuf>`、会话设置初值改为 `Option<u64>`（`None` = 未显式指定，可被状态文件覆盖）；`session_actor` 启动时恢复条目（`restore_entry`）、各变更点调用 `persist_state`、新增 `SessionCommand::Persist`（`patch_session` 更新全局设置后调用）；add/恢复的 `EngineConfig` 设 `resume_dir`；remove 清理状态目录中的 `.torrent` 与 fastresume 文件。
+  - `btd/src/main.rs`：`Cli::command().get_matches()` + `from_arg_matches`（`ValueSource::CommandLine` 判定显式参数）；新增 `UsageError`（退出码 2）并在 `main` 映射；`mod config; mod state;`。
+- 测试：
+  - core：`ResumeCache::prepare_with_cache_dir` 在指定目录读写缓存（out_dir 不产生 `.shoals-resume-*`）；`EngineConfig.resume_dir` 命中时跳过重校验、文件变化时回退重校验。
+  - state 单测：原子写/覆盖读回、损坏 JSON/版本不符/缺文件 → 空状态、torrent 保存/读取/删除、非法 info_hash 条目恢复时跳过。
+  - config 单测：全字段解析、未知键报错、类型/枚举非法报错含字段、相对路径按配置文件目录解析、缺失文件报错。
+  - serve 测试：带状态目录添加→重启（同进程重建 Session）恢复列表/id/选择（含与文件数不符或全 skip 的容错）/每 torrent 限速/全局设置/队列上限/paused（不自动启动）/completed（占做种槽并按本次 seeding 配置进入 seeding 或 done）；删除后重启不再恢复且状态文件清理；损坏 `session.json` 空会话启动；`PATCH /session` 后持久化；fastresume 在 `<state-dir>/fastresume/` 生成且重启命中（日志「命中断点缓存，跳过重校验」/行为）；无状态目录路径不读写任何状态文件。
+  - CLI：`--help` 列出 `--state-dir`/`--config`；配置文件生效与 CLI 覆盖（全局限速/队列上限/out）；非法配置（未知键、非法值、缺失文件、socks5 凭据不成对）退出 1 且 `error:` 开头；缺 `--out`（无配置）仍退出 2；状态目录 + 配置文件 + CLI 的会话设置优先级（CLI > 配置 > 状态文件 > 默认）；真实子进程强杀（add → 选择/限速/pause → `child.kill()` → 重启同一 `--state-dir`）恢复列表/选择/暂停/限速。
+  - 回归：既有 serve/CLI 测试（无状态目录/无配置路径）全部不变；rqbit 互通不回归。
+- 已知限制（权威记录）：状态只在列出的变更点原子写（未列出的瞬时状态变化重启后由引擎重新推导）；恢复使用本次启动的 `--out`，改变输出目录会使文件快照不匹配并回退完整重校验；不保存 error 信息与瞬时统计；状态文件损坏/版本不符时忽略（仅 warn 日志，旧文件被下一次保存覆盖）；状态文件未知字段被忽略（配置文件未知键被拒绝）；配置文件 `encrypt` 大小写敏感；不提供默认状态目录/默认配置文件路径（必须显式指定）；`delete_files=false` 删除 torrent 不触碰输出文件（只清理状态目录内的 `.torrent` 与 fastresume）；不持久化 LSD/端口映射（serve 未暴露对应参数）；未做多进程并发访问同一状态目录的加锁保护。
+- 验收命令：`cargo fmt --all --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo test --workspace`；`cd web && npm ci && npm run typecheck && npm run build`；`cargo test -p btd --test rqbit_interop -- --ignored --test-threads=1`。
+
 ## 7. 主要风险
 
 - `info_hash` 取错字节 → M1 固定向量 + 独立实现交叉核对。
@@ -838,7 +864,7 @@ Have: 0-1
 
 #### v0.9 持久化、体验与安全（M27–M31，约 14–23 天）
 
-- **M27 配置与会话持久化**（3–5 天）
+- **M27 配置与会话持久化**（3–5 天，2027-01-02 已完成）
   - 范围：daemon 状态目录（torrent 列表、文件选择、限速、暂停/排队状态、fastresume 缓存）；可选 TOML 配置文件（新增 `toml` 依赖；优先级 CLI > 配置文件 > 默认，无配置文件行为不变）；启动恢复任务列表与状态；原子写保证崩溃一致性。
   - 验收：强杀后重启恢复列表/选择并跳过已校验 piece 的重校验；配置非法值报错清晰；无状态目录时行为与 v0.5 等价。
 - **M28 Web UI 完善**（4–6 天）

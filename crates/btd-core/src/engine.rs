@@ -24,7 +24,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -160,6 +160,11 @@ pub struct EngineConfig {
     pub sequential: bool,
     /// 限速器句柄（M14）：每 torrent 与全局的下载/上传令牌桶；默认全部 `None` = 不限速。
     pub rate_limits: RateLimitHandles,
+    /// fastresume 缓存目录（M27）：`None` = 沿用 M17 行为写到
+    /// `<out_dir>/.shoals-resume-<info_hash hex>.state`；`Some(dir)` = 读写
+    /// `<dir>/<info_hash hex>.state`（serve 状态目录统一位置）。目录由调用方准备；
+    /// 写失败只记录日志（缓存是优化，不影响正确性）。
+    pub resume_dir: Option<PathBuf>,
 }
 
 impl Default for EngineConfig {
@@ -210,6 +215,7 @@ impl Default for EngineConfig {
             file_priorities: Vec::new(),
             sequential: false,
             rate_limits: RateLimitHandles::default(),
+            resume_dir: None,
         }
     }
 }
@@ -777,7 +783,8 @@ impl TorrentEngine {
             &priorities,
         )?);
         // M17 断点缓存：在输出文件准备完成后快照文件大小/mtime；缓存有效时跳过全量重校验。
-        let resume = ResumeCache::prepare(out_dir, &metainfo);
+        let resume =
+            ResumeCache::prepare_with_cache_dir(config.resume_dir.as_deref(), out_dir, &metainfo);
         let cached_owned = resume.load();
         let metainfo = Arc::new(metainfo);
         let (initial_owned, resume_cache) = match cached_owned {
@@ -4516,6 +4523,69 @@ mod tests {
     }
 
     // ---------- M17 断点缓存（fastresume） ----------
+
+    #[tokio::test]
+    async fn fastresume_with_resume_dir_skips_reverify_and_keeps_cache_out_of_out_dir() {
+        let data = sample_data(40000); // 3 个 piece
+        let meta = make_metainfo(16384, &data);
+        let dir = tempfile::tempdir().expect("创建临时目录失败");
+        let cache_dir = tempfile::tempdir().expect("创建临时目录失败");
+        // 预置完整数据：首次 new 重校验后全部拥有，并写 fastresume 缓存到指定目录。
+        std::fs::write(dir.path().join("file.bin"), &data).expect("预置数据失败");
+        let make_config = || EngineConfig {
+            resume_dir: Some(cache_dir.path().to_path_buf()),
+            ..test_config(Vec::new())
+        };
+        let engine = TorrentEngine::new(meta.clone(), dir.path(), make_config())
+            .await
+            .expect("创建引擎失败");
+        let stats = engine
+            .run(CancellationToken::new())
+            .await
+            .expect("应直接完成");
+        assert_eq!(stats.resumed_pieces, 3);
+        let cache_file = cache_dir
+            .path()
+            .join(format!("{}.state", hex::encode(meta.info_hash)));
+        assert!(cache_file.is_file(), "fastresume 应写到 resume_dir");
+        let legacy_files: Vec<String> = std::fs::read_dir(dir.path())
+            .expect("读目录失败")
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with(".shoals-resume-"))
+            .collect();
+        assert!(
+            legacy_files.is_empty(),
+            "启用 resume_dir 时 out_dir 不应出现旧路径缓存：{legacy_files:?}"
+        );
+
+        // 再次运行：命中缓存跳过重校验（无 peer 也能直接完成）。
+        let engine = TorrentEngine::new(meta.clone(), dir.path(), make_config())
+            .await
+            .expect("创建引擎失败");
+        let stats = engine
+            .run(CancellationToken::new())
+            .await
+            .expect("命中缓存应直接完成");
+        assert_eq!(stats.resumed_pieces, 3);
+
+        // 截断输出文件：快照不匹配 → 回退完整重校验（已拥有 0 个），无 peer 时返回 NoPeers。
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(dir.path().join("file.bin"))
+            .expect("打开失败");
+        file.set_len(100).expect("截断失败");
+        drop(file);
+        let engine = TorrentEngine::new(meta, dir.path(), make_config())
+            .await
+            .expect("创建引擎失败");
+        assert_eq!(engine.progress().pieces_done(), 0, "截断后应回退完整重校验");
+        let result = engine.run(CancellationToken::new()).await;
+        assert!(
+            matches!(result, Err(EngineError::NoPeers)),
+            "数据不完整且无 peer 应返回 NoPeers，实际：{result:?}"
+        );
+    }
 
     #[tokio::test]
     async fn fastresume_skips_reverify_and_detects_file_changes() {

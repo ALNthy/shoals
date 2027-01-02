@@ -2,11 +2,14 @@
 //!
 //! 子命令：`info`（M1，解析 `.torrent` 并展示元数据）、`peers`（M2，通过 HTTP(S) tracker 查询 peer）、
 //! `probe`（M3，对单个 peer 做握手 + 消息探测）、`download`（M4/M5，多 peer 下载与续传）、
-//! `serve`（M6，本地守护进程 + HTTP API + 静态资源，见 [`serve`]）。
+//! `serve`（M6，本地守护进程 + HTTP API + 静态资源，见 [`serve`]；M27 支持可选状态目录与
+//! TOML 配置文件，见 [`state`] 与 [`config`]）。
 
 #![forbid(unsafe_code)]
 
+mod config;
 mod serve;
+mod state;
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
@@ -26,13 +29,14 @@ use btd_core::peer::bitfield::format_ranges;
 use btd_core::peer::conn::{self, ProbeOptions, ProbeResult};
 use btd_core::rate::{RateLimitHandles, RateLimiter};
 use btd_core::tracker::{self, AnnounceParams, AnnounceResponse};
-use clap::{ArgAction, Args, Parser, Subcommand};
+use clap::{ArgAction, Args, CommandFactory, FromArgMatches, Parser, Subcommand};
 use serde::Serialize;
 use tokio_util::sync::CancellationToken;
 use tracing_subscriber::EnvFilter;
 
-/// MSE/PE 出站加密策略 CLI 值（M24）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+/// MSE/PE 出站加密策略 CLI 值（M24）；同样用于 TOML 配置文件的 `encrypt` 键（M27，小写）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub(crate) enum EncryptArg {
     /// 禁用（默认）：出站只用明文握手
     Disabled,
@@ -41,6 +45,19 @@ pub(crate) enum EncryptArg {
     /// 强制：只用 MSE/RC4，失败即断开
     Forced,
 }
+
+/// 用法错误（退出码 2，与 clap 的解析错误一致）：用于合并 CLI 与配置文件后才能发现的
+/// 用法问题（例如缺少 `--out` 且配置文件也未提供）。
+#[derive(Debug)]
+pub(crate) struct UsageError(pub(crate) String);
+
+impl std::fmt::Display for UsageError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for UsageError {}
 
 impl From<EncryptArg> for btd_core::mse::EncryptionPolicy {
     fn from(value: EncryptArg) -> Self {
@@ -194,28 +211,44 @@ struct DownloadArgs {
 }
 
 fn main() -> ExitCode {
-    let cli = Cli::parse();
+    // 先取得原始 matches：`btd serve` 需要按 `ValueSource::CommandLine` 判断哪些参数由命令行
+    // 显式给出，以便与配置文件合并（M27：CLI 显式 > 配置文件 > 默认）。
+    let matches = Cli::command().get_matches();
+    let cli = match Cli::from_arg_matches(&matches) {
+        Ok(cli) => cli,
+        Err(err) => err.exit(),
+    };
     init_logging(cli.verbose);
 
-    match run(cli) {
+    match run(cli, &matches) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             // 可处理的失败：stderr 以 `error: ` 开头，退出码 1（docs/plan.md §4 第 9 条）。
+            // 用法错误（UsageError）与 clap 解析错误一致退出 2。
             // `{err:#}` 输出 anyhow 的完整错误链（外层上下文 + 根因）。
             eprintln!("error: {err:#}");
-            ExitCode::FAILURE
+            if err.downcast_ref::<UsageError>().is_some() {
+                ExitCode::from(2)
+            } else {
+                ExitCode::FAILURE
+            }
         }
     }
 }
 
 /// 分发子命令。
-fn run(cli: Cli) -> Result<()> {
+fn run(cli: Cli, matches: &clap::ArgMatches) -> Result<()> {
     match cli.command {
         Command::Info { path, json } => cmd_info(&path, json),
         Command::Peers(args) => cmd_peers(&args),
         Command::Probe(args) => cmd_probe(&args),
         Command::Download(args) => cmd_download(&args),
-        Command::Serve(args) => serve::cmd_serve(&args),
+        Command::Serve(args) => {
+            let serve_matches = matches
+                .subcommand_matches("serve")
+                .context("缺少 serve 子命令的解析结果")?;
+            serve::cmd_serve(&args, serve_matches)
+        }
     }
 }
 

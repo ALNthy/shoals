@@ -22,16 +22,24 @@
 //!   恢复用保存的元数据新建取消令牌与任务。
 //! - 安全：只绑 loopback；校验 `Host`/`Origin` 白名单（防 DNS rebinding）；上传大小上限；
 //!   错误统一 `{code, message}` JSON（见 [`ApiError`]）。
+//! - M27 配置与会话持久化（`docs/plan.md` §6 M27）：
+//!   - `--state-dir <DIR>`（可选）：启用后把会话状态（全局/每 torrent 限速、队列上限、torrent
+//!     列表与文件选择、`paused`/`completed` 标记）原子写入 `<DIR>/session.json`，原始 `.torrent`
+//!     字节保存到 `<DIR>/torrents/`，fastresume 缓存统一到 `<DIR>/fastresume/`；启动时恢复列表与
+//!     状态（`paused` 保持暂停，其余条目按队列上限重新启动）。不提供时不读写任何状态文件，
+//!     行为与旧版一致。
+//!   - `--config <PATH>`（可选）：TOML 配置文件提供缺省的启动参数；优先级 CLI 显式 > 配置文件 >
+//!     默认；会话设置的启动初值为 CLI 显式 > 配置文件 > 状态文件保存值 > 默认 0。
 
 use std::collections::{BTreeMap, HashMap};
 use std::convert::Infallible;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
-use anyhow::Context;
+use anyhow::{Context, bail};
 use axum::extract::multipart::MultipartRejection;
 use axum::extract::rejection::{JsonRejection, PathRejection, QueryRejection};
 use axum::extract::{DefaultBodyLimit, Multipart, Path as AxumPath, Query, Request, State};
@@ -42,7 +50,8 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, patch, post};
 use axum::{Json, Router};
-use clap::Args;
+use clap::parser::ValueSource;
+use clap::{ArgMatches, Args};
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncReadExt;
 use tokio::net::{TcpListener, TcpStream};
@@ -62,6 +71,10 @@ use btd_core::mse;
 use btd_core::peer::handshake;
 use btd_core::rate::{RateLimitHandles, RateLimiter};
 use btd_core::{HANDSHAKE_TIMEOUT, MAX_TORRENT_SIZE};
+
+use crate::state::{
+    PersistedState, PersistedTorrent, STATE_VERSION, StateStore, is_valid_info_hash_hex,
+};
 
 /// 优雅关闭的等待上限：超过则强制关闭所有连接（含不会自行结束的 SSE 长连接）。
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
@@ -119,51 +132,197 @@ pub(crate) struct ServeArgs {
     /// 出站 MSE/PE 加密策略（M24）：disabled（默认）/enabled（尽力，失败回退明文）/forced（强制）
     #[arg(long, value_name = "POLICY", value_enum, default_value = "disabled")]
     pub(crate) encrypt: crate::EncryptArg,
-    /// 默认下载目录（相对路径的文件下载到此目录；不存在时在添加 torrent 时创建）
+    /// 默认下载目录（必填；也可在配置文件中用 `out` 提供；相对路径的文件下载到此目录，不存在时在添加 torrent 时创建）
     #[arg(long)]
-    pub(crate) out: PathBuf,
+    pub(crate) out: Option<PathBuf>,
+    /// 状态目录（M27，可选）：提供后持久化 torrent 列表/文件选择/限速/暂停与完成标记，
+    /// 并把 fastresume 缓存统一到 `<state-dir>/fastresume/`；重启后恢复（缺省不持久化，行为与旧版一致）
+    #[arg(long, value_name = "DIR")]
+    pub(crate) state_dir: Option<PathBuf>,
+    /// TOML 配置文件路径（M27，可选）：命令行未显式给出的参数取配置文件值，
+    /// 配置文件中的相对路径（out/state_dir）相对于配置文件所在目录解析
+    #[arg(long, value_name = "PATH")]
+    pub(crate) config: Option<PathBuf>,
 }
 
-/// `btd serve` 入口：绑定 HTTP 与共享 BT 监听、启动 Session、托管 `web/dist`，等待 Ctrl-C 优雅退出。
-pub(crate) fn cmd_serve(args: &ServeArgs) -> anyhow::Result<()> {
-    let socks5 = args.socks5.map(|addr| {
+/// 合并 CLI（显式参数）与配置文件后的 `btd serve` 启动参数（M27）。
+///
+/// 优先级：CLI 显式 > 配置文件 > 默认；会话设置（全局限速/队列并发上限）为
+/// CLI 显式 > 配置文件 > 状态文件保存值 > 默认 0（后者在 [`Session::start`] 中合并）。
+struct ResolvedServeArgs {
+    /// HTTP 监听端口。
+    port: u16,
+    /// BT 入站监听端口。
+    listen_port: u16,
+    /// 下载完成后是否做种。
+    seeding: bool,
+    /// 默认下载目录。
+    out: PathBuf,
+    /// 可选状态目录。
+    state_dir: Option<PathBuf>,
+    /// 全局限速初值（`None` = 命令行与配置都未显式指定，可由状态文件覆盖）。
+    max_down: Option<u64>,
+    /// 全局限速初值（`None` = 未显式指定）。
+    max_up: Option<u64>,
+    /// 队列并发上限初值（`None` = 未显式指定）。
+    max_active_downloads: Option<u64>,
+    /// 队列并发上限初值（`None` = 未显式指定）。
+    max_active_seeds: Option<u64>,
+    /// 是否仅使用 IPv4。
+    ipv4_only: bool,
+    /// 通告 IP。
+    announce_ip: Option<IpAddr>,
+    /// 通告端口。
+    announce_port: Option<u16>,
+    /// 出站 SOCKS5 代理（已含凭据）。
+    socks5: Option<btd_core::socks5::Socks5Proxy>,
+    /// 出站 MSE/PE 加密策略。
+    encryption: btd_core::mse::EncryptionPolicy,
+}
+
+/// 读取 `--config`（若有）并与 CLI 显式参数合并（M27）。
+///
+/// `cli_explicit` 为 `true` 表示该参数由命令行显式给出（覆盖配置文件）；其余取配置文件值，
+/// 再退回 `clap` 默认值。合并后校验 SOCKS5 凭据成对与依赖关系（配置/混合缺失为可处理错误，
+/// 退出码 1）；缺少 `--out` 且配置文件也未提供时为用法错误（[`crate::UsageError`]，退出码 2）。
+fn resolve_serve_args(args: &ServeArgs, matches: &ArgMatches) -> anyhow::Result<ResolvedServeArgs> {
+    let config = match &args.config {
+        Some(path) => crate::config::ServeConfig::load(path)?,
+        None => crate::config::ServeConfig::default(),
+    };
+    let cli_explicit = |id: &str| matches.value_source(id) == Some(ValueSource::CommandLine);
+
+    let port = if cli_explicit("port") {
+        args.port
+    } else {
+        config.port.unwrap_or(args.port)
+    };
+    let listen_port = if cli_explicit("listen_port") {
+        args.listen_port
+    } else {
+        config.listen_port.unwrap_or(args.listen_port)
+    };
+    let out = args
+        .out
+        .clone()
+        .or_else(|| config.out.clone())
+        .ok_or_else(|| {
+            crate::UsageError("缺少必需参数 --out（或在配置文件中设置 out）".to_string())
+        })?;
+    let state_dir = args.state_dir.clone().or_else(|| config.state_dir.clone());
+    let seeding = !(args.no_seed || config.no_seed.unwrap_or(false));
+    let ipv4_only = args.ipv4_only || config.ipv4_only.unwrap_or(false);
+    let max_down = if cli_explicit("max_down") {
+        Some(args.max_down)
+    } else {
+        config.max_down
+    };
+    let max_up = if cli_explicit("max_up") {
+        Some(args.max_up)
+    } else {
+        config.max_up
+    };
+    let max_active_downloads = if cli_explicit("max_active_downloads") {
+        Some(args.max_active_downloads)
+    } else {
+        config.max_active_downloads
+    };
+    let max_active_seeds = if cli_explicit("max_active_seeds") {
+        Some(args.max_active_seeds)
+    } else {
+        config.max_active_seeds
+    };
+    let announce_ip = args.announce_ip.or(config.announce_ip);
+    let announce_port = args.announce_port.or(config.announce_port);
+    let socks5_addr = args.socks5.or(config.socks5);
+    let socks5_user = args
+        .socks5_user
+        .clone()
+        .or_else(|| config.socks5_user.clone());
+    let socks5_password = args
+        .socks5_password
+        .clone()
+        .or_else(|| config.socks5_password.clone());
+    let encrypt = if cli_explicit("encrypt") {
+        args.encrypt
+    } else {
+        config.encrypt.unwrap_or(args.encrypt)
+    };
+    // 合并后校验 SOCKS5 凭据成对，且凭据依赖 socks5 地址（命令行纯参数错误已由 clap 拦截，
+    // 这里覆盖配置文件或 CLI+配置文件混合的情况）。
+    if socks5_user.is_some() != socks5_password.is_some() {
+        bail!("socks5_user 与 socks5_password 必须成对给出（检查配置文件与命令行参数）");
+    }
+    if (socks5_user.is_some() || socks5_password.is_some()) && socks5_addr.is_none() {
+        bail!("给出 socks5 凭据时必须同时提供 socks5 代理地址");
+    }
+    let socks5 = socks5_addr.map(|addr| {
         let mut proxy = btd_core::socks5::Socks5Proxy::new(addr);
-        if let (Some(user), Some(pass)) = (&args.socks5_user, &args.socks5_password) {
+        if let (Some(user), Some(pass)) = (&socks5_user, &socks5_password) {
             proxy = proxy.with_credentials(user.clone(), pass.clone());
         }
         proxy
     });
-    let encryption: btd_core::mse::EncryptionPolicy = args.encrypt.into();
+    Ok(ResolvedServeArgs {
+        port,
+        listen_port,
+        seeding,
+        out,
+        state_dir,
+        max_down,
+        max_up,
+        max_active_downloads,
+        max_active_seeds,
+        ipv4_only,
+        announce_ip,
+        announce_port,
+        socks5,
+        encryption: encrypt.into(),
+    })
+}
+
+/// `btd serve` 入口：合并配置、绑定 HTTP 与共享 BT 监听、启动 Session、托管 `web/dist`，
+/// 等待 Ctrl-C 优雅退出。
+pub(crate) fn cmd_serve(args: &ServeArgs, matches: &ArgMatches) -> anyhow::Result<()> {
+    let resolved = resolve_serve_args(args, matches)?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .context("创建异步运行时失败")?;
     runtime.block_on(async {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, args.port))
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, resolved.port))
             .await
-            .with_context(|| format!("监听 127.0.0.1:{} 失败", args.port))?;
+            .with_context(|| format!("监听 127.0.0.1:{} 失败", resolved.port))?;
         let addr = listener.local_addr().context("获取监听地址失败")?;
-        let bt_listener = btd_core::engine::bind_inbound_listener(args.listen_port, args.ipv4_only)
-            .await
-            .with_context(|| format!("监听 BT 端口 {} 失败", args.listen_port))?;
+        let bt_listener =
+            btd_core::engine::bind_inbound_listener(resolved.listen_port, resolved.ipv4_only)
+                .await
+                .with_context(|| format!("监听 BT 端口 {} 失败", resolved.listen_port))?;
         let bt_addr = bt_listener.local_addr().context("获取 BT 监听地址失败")?;
         // 打印实际监听地址（--port / --listen-port 为 0 时由系统分配；测试与用户据此发现端口）。
         eprintln!("listening on http://{addr}");
         eprintln!("bt listening on {bt_addr}");
-        tracing::info!(%addr, %bt_addr, out = %args.out.display(), "btd serve 启动");
+        tracing::info!(
+            %addr,
+            %bt_addr,
+            out = %resolved.out.display(),
+            state_dir = ?resolved.state_dir,
+            "btd serve 启动"
+        );
         let session = Session::start(
-            args.out.clone(),
+            resolved.out.clone(),
             bt_listener,
-            !args.no_seed,
-            args.max_down,
-            args.max_up,
-            args.max_active_downloads,
-            args.max_active_seeds,
-            args.ipv4_only,
-            args.announce_ip,
-            args.announce_port,
-            socks5,
-            encryption,
+            resolved.seeding,
+            resolved.max_down,
+            resolved.max_up,
+            resolved.max_active_downloads,
+            resolved.max_active_seeds,
+            resolved.ipv4_only,
+            resolved.announce_ip,
+            resolved.announce_port,
+            resolved.socks5,
+            resolved.encryption,
+            resolved.state_dir,
         )?;
         run_server(listener, session, PathBuf::from(WEB_DIST_DIR), async {
             let _ = tokio::signal::ctrl_c().await;
@@ -634,6 +793,9 @@ enum LimitsError {
 enum SessionCommand {
     Add {
         metainfo: Box<Metainfo>,
+        /// 原始 `.torrent` 字节（M27：启用状态目录时保存到 `<state-dir>/torrents/` 以供重启恢复；
+        /// `None` 时该条目无法持久化恢复）。
+        torrent_bytes: Option<Vec<u8>>,
         reply: oneshot::Sender<Result<TorrentSummary, AddError>>,
     },
     Remove {
@@ -662,6 +824,10 @@ enum SessionCommand {
     },
     /// 重新计算并提升可运行的 queued 条目（M15；并发上限更新后调用）。
     Reschedule {
+        reply: oneshot::Sender<()>,
+    },
+    /// 把当前会话状态写入状态目录（M27；未启用状态目录时为无操作）。
+    Persist {
         reply: oneshot::Sender<()>,
     },
     List {
@@ -1040,23 +1206,27 @@ impl Session {
     ///
     /// `bt_listener` 已绑定；其端口用于向 tracker 通告并转发给各引擎。
     /// `seeding` 为 false 时（`--no-seed`）任务完成后停在 `done` 并停止做种。
-    /// `max_down_bps`/`max_up_bps` 为全局限速初值（字节/秒；0 = 不限）。
-    /// `max_active_downloads`/`max_active_seeds` 为队列并发上限初值（0 = 不限；M15）。
+    /// `max_down_bps`/`max_up_bps`/`max_active_downloads`/`max_active_seeds` 为全局限速与队列
+    /// 并发上限的启动初值（`None` = 命令行与配置都未显式指定：启用状态目录时优先使用状态文件
+    /// 保存值，否则为 0 = 不限；M27）。
     /// `ipv4_only`/`announce_ip`/`announce_port` 为网络选项（M18）。
+    /// `state_dir` 为可选状态目录（M27）：`Some` 时创建目录、读取保存的会话状态并在 actor
+    /// 启动时恢复 torrent 列表；`None` 时不读写任何状态文件（行为与旧版一致）。
     #[allow(clippy::too_many_arguments)]
     fn start(
         default_out_dir: PathBuf,
         bt_listener: InboundListener,
         seeding: bool,
-        max_down_bps: u64,
-        max_up_bps: u64,
-        max_active_downloads: u64,
-        max_active_seeds: u64,
+        max_down_bps: Option<u64>,
+        max_up_bps: Option<u64>,
+        max_active_downloads: Option<u64>,
+        max_active_seeds: Option<u64>,
         ipv4_only: bool,
         announce_ip: Option<IpAddr>,
         announce_port: Option<u16>,
         socks5: Option<btd_core::socks5::Socks5Proxy>,
         encryption: btd_core::mse::EncryptionPolicy,
+        state_dir: Option<PathBuf>,
     ) -> anyhow::Result<Self> {
         let bt_port = bt_listener
             .local_addr()
@@ -1066,6 +1236,31 @@ impl Session {
         let (events, _) = broadcast::channel(256);
         let default_out_dir = Arc::new(default_out_dir);
         let router = InboundRouter::new();
+        // M27：状态目录（可选）。启用时创建目录并读取会话状态；保存的全局设置只在命令行与
+        // 配置文件都未显式指定时作为初值（CLI 显式 > 配置文件 > 状态文件 > 默认 0）。
+        let store = match state_dir {
+            Some(dir) => {
+                let display = dir.display().to_string();
+                let store = StateStore::new(dir);
+                store
+                    .ensure_dirs()
+                    .with_context(|| format!("准备状态目录 {display} 失败"))?;
+                Some(Arc::new(store))
+            }
+            None => None,
+        };
+        let saved = match &store {
+            Some(store) => store.load_session(),
+            None => PersistedState::default(),
+        };
+        let max_down_bps = max_down_bps.or(saved.settings.max_down_bps).unwrap_or(0);
+        let max_up_bps = max_up_bps.or(saved.settings.max_up_bps).unwrap_or(0);
+        let max_active_downloads = max_active_downloads
+            .or(saved.settings.max_active_downloads)
+            .unwrap_or(0);
+        let max_active_seeds = max_active_seeds
+            .or(saved.settings.max_active_seeds)
+            .unwrap_or(0);
         let global_down = Arc::new(RateLimiter::new(max_down_bps));
         let global_up = Arc::new(RateLimiter::new(max_up_bps));
         let queue_limits = Arc::new(QueueLimits::new(max_active_downloads, max_active_seeds));
@@ -1090,6 +1285,8 @@ impl Session {
             announce_port,
             socks5,
             encryption,
+            store,
+            saved,
         ));
         Ok(Self {
             cmd_tx,
@@ -1140,12 +1337,20 @@ impl Session {
     }
 
     /// 添加 torrent：成功返回新摘要；重复 info_hash 返回 [`AddError::Duplicate`]。
-    async fn add(&self, metainfo: Metainfo) -> Result<TorrentSummary, AddError> {
+    ///
+    /// `torrent_bytes` 为原始 `.torrent` 字节（M27：启用状态目录时保存到
+    /// `<state-dir>/torrents/` 以便重启恢复；`None` 时该条目无法持久化恢复）。
+    async fn add(
+        &self,
+        metainfo: Metainfo,
+        torrent_bytes: Option<Vec<u8>>,
+    ) -> Result<TorrentSummary, AddError> {
         let (reply, rx) = oneshot::channel();
         if self
             .cmd_tx
             .send(SessionCommand::Add {
                 metainfo: Box::new(metainfo),
+                torrent_bytes,
                 reply,
             })
             .await
@@ -1248,6 +1453,19 @@ impl Session {
         rx.await.unwrap_or(Err(LimitsError::Closed))
     }
 
+    /// 把当前会话状态写入状态目录（M27；未启用状态目录时为无操作）。
+    async fn persist(&self) {
+        let (reply, rx) = oneshot::channel();
+        if self
+            .cmd_tx
+            .send(SessionCommand::Persist { reply })
+            .await
+            .is_ok()
+        {
+            let _ = rx.await;
+        }
+    }
+
     /// 全部 torrent 摘要（按 id 升序）。
     async fn list(&self) -> Vec<TorrentSummary> {
         let (reply, rx) = oneshot::channel();
@@ -1300,7 +1518,228 @@ impl Session {
     }
 }
 
+/// 构造单个 torrent 的引擎配置（添加与恢复共用；M27）。
+///
+/// `file_priorities` 为空表示全部 `Normal`；`resume_dir` 为 `Some` 时 fastresume 缓存写到
+/// 状态目录的 `fastresume/`（`None` 保持 M17 的 `<out_dir>` 隐藏文件）。
+#[allow(clippy::too_many_arguments)]
+fn make_engine_config(
+    seeding: bool,
+    ipv4_only: bool,
+    announce_ip: Option<IpAddr>,
+    announce_port: Option<u16>,
+    socks5: &Option<btd_core::socks5::Socks5Proxy>,
+    encryption: btd_core::mse::EncryptionPolicy,
+    file_priorities: Vec<FilePriority>,
+    resume_dir: Option<PathBuf>,
+    download_limit: &Arc<RateLimiter>,
+    upload_limit: &Arc<RateLimiter>,
+    global_download: &Arc<RateLimiter>,
+    global_upload: &Arc<RateLimiter>,
+) -> EngineConfig {
+    EngineConfig {
+        // 每个 torrent 使用一次性随机 peer_id。
+        peer_id: btd_core::tracker::generate_peer_id(),
+        seed_after_complete: seeding,
+        ipv4_only,
+        announce_ip,
+        announce_port,
+        socks5: socks5.clone(),
+        encryption,
+        file_priorities,
+        rate_limits: RateLimitHandles {
+            download: Some(Arc::clone(download_limit)),
+            upload: Some(Arc::clone(upload_limit)),
+            global_download: Some(Arc::clone(global_download)),
+            global_upload: Some(Arc::clone(global_upload)),
+        },
+        resume_dir,
+        ..EngineConfig::default()
+    }
+}
+
+/// 从状态目录恢复一个 torrent 条目（M27）。
+///
+/// 校验 `info_hash`（40 位 hex）、读取并解析保存的 `.torrent`、核对哈希一致；优先级解析失败/
+/// 长度不符/全 `skip` 时回退为全部 `Normal` 并 warn。元数据缺失或非法时记录 warn 并返回
+/// `None`（调用方跳过该条目）。`paused` 条目恢复为 `paused` 状态（不自动启动）。
+#[allow(clippy::too_many_arguments)]
+fn restore_entry(
+    persisted: &PersistedTorrent,
+    store: &StateStore,
+    default_out_dir: &Path,
+    seeding: bool,
+    ipv4_only: bool,
+    announce_ip: Option<IpAddr>,
+    announce_port: Option<u16>,
+    socks5: &Option<btd_core::socks5::Socks5Proxy>,
+    encryption: btd_core::mse::EncryptionPolicy,
+    global_download: &Arc<RateLimiter>,
+    global_upload: &Arc<RateLimiter>,
+) -> Option<Entry> {
+    let info_hash = persisted.info_hash.clone();
+    if !is_valid_info_hash_hex(&info_hash) {
+        tracing::warn!(id = persisted.id, info_hash = %info_hash, "状态条目的 info_hash 非法，已跳过");
+        return None;
+    }
+    let Some(bytes) = store.load_torrent(&info_hash) else {
+        tracing::warn!(id = persisted.id, info_hash = %info_hash, "状态条目缺少保存的 .torrent，已跳过");
+        return None;
+    };
+    let metainfo = match metainfo::from_bytes(&bytes) {
+        Ok(metainfo) => metainfo,
+        Err(err) => {
+            tracing::warn!(id = persisted.id, info_hash = %info_hash, error = %err, "状态条目的 .torrent 解析失败，已跳过");
+            return None;
+        }
+    };
+    if !crate::hex_lower(&metainfo.info_hash).eq_ignore_ascii_case(&info_hash) {
+        tracing::warn!(id = persisted.id, info_hash = %info_hash, "状态条目的 .torrent 哈希不匹配，已跳过");
+        return None;
+    }
+    // 文件优先级：解析字符串；长度不符/含非法值/全 skip 时回退为全部 Normal（保持 API 约束）。
+    let parsed: Option<Vec<FilePriority>> = persisted
+        .file_priorities
+        .iter()
+        .map(|text| parse_priority(text))
+        .collect();
+    let priorities = match parsed {
+        Some(priorities)
+            if priorities.len() == metainfo.files.len()
+                && priorities
+                    .iter()
+                    .any(|priority| *priority != FilePriority::Skip) =>
+        {
+            priorities
+        }
+        _ => {
+            if !persisted.file_priorities.is_empty() {
+                tracing::warn!(
+                    id = persisted.id,
+                    info_hash = %info_hash,
+                    "状态条目的文件优先级无效，回退为全部 normal"
+                );
+            }
+            vec![FilePriority::Normal; metainfo.files.len()]
+        }
+    };
+    let id = persisted.id;
+    let handle = Arc::new(TorrentHandle::new(
+        id,
+        &metainfo,
+        info_hash,
+        default_out_dir.to_path_buf(),
+    ));
+    handle.set_limits(persisted.max_down_bps, persisted.max_up_bps);
+    if persisted.paused {
+        handle.set_state(TorrentState::Paused);
+    }
+    let download_limit = Arc::new(RateLimiter::new(persisted.max_down_bps));
+    let upload_limit = Arc::new(RateLimiter::new(persisted.max_up_bps));
+    let config = make_engine_config(
+        seeding,
+        ipv4_only,
+        announce_ip,
+        announce_port,
+        socks5,
+        encryption,
+        priorities,
+        Some(store.fastresume_dir()),
+        &download_limit,
+        &upload_limit,
+        global_download,
+        global_upload,
+    );
+    handle.set_file_priorities(config.file_priorities.clone());
+    Some(Entry {
+        handle,
+        metainfo: Arc::new(metainfo),
+        config,
+        download_limit,
+        upload_limit,
+        cancel: CancellationToken::new(),
+        join: None,
+        completed: persisted.completed,
+        last_bytes: 0,
+        last_uploaded: 0,
+        last_instant: Instant::now(),
+    })
+}
+
+/// 构造当前会话的持久化快照（M27）。
+///
+/// `completed` 记录 `entry.completed || state ∈ {done, seeding}`（已完成过下载，重启后占做种槽）；
+/// `paused` 记录当前是否处于 `paused`；活动运行态（verifying/downloading/queued/error）不保存，
+/// 重启后由引擎重新推导。
+fn snapshot_persisted(
+    entries: &BTreeMap<u64, Entry>,
+    next_id: u64,
+    global_download: &RateLimiter,
+    global_upload: &RateLimiter,
+    queue_limits: &QueueLimits,
+) -> PersistedState {
+    PersistedState {
+        version: STATE_VERSION,
+        next_id,
+        settings: crate::state::PersistedSettings {
+            max_down_bps: Some(global_download.rate()),
+            max_up_bps: Some(global_upload.rate()),
+            max_active_downloads: Some(queue_limits.max_active_downloads()),
+            max_active_seeds: Some(queue_limits.max_active_seeds()),
+        },
+        torrents: entries
+            .values()
+            .map(|entry| {
+                let state = entry.handle.state();
+                PersistedTorrent {
+                    id: entry.handle.id,
+                    info_hash: entry.handle.info_hash.clone(),
+                    file_priorities: entry
+                        .handle
+                        .file_priorities()
+                        .iter()
+                        .map(|priority| priority_to_str(*priority).to_string())
+                        .collect(),
+                    max_down_bps: entry.download_limit.rate(),
+                    max_up_bps: entry.upload_limit.rate(),
+                    paused: state == TorrentState::Paused,
+                    completed: entry.completed
+                        || matches!(state, TorrentState::Done | TorrentState::Seeding),
+                }
+            })
+            .collect(),
+    }
+}
+
+/// 把当前会话状态原子写入状态目录（M27）；未启用状态目录时为无操作，写失败仅记录 warn。
+fn persist_state(
+    store: &Option<Arc<StateStore>>,
+    entries: &BTreeMap<u64, Entry>,
+    next_id: u64,
+    global_download: &RateLimiter,
+    global_upload: &RateLimiter,
+    queue_limits: &QueueLimits,
+) {
+    let Some(store) = store else {
+        return;
+    };
+    let state = snapshot_persisted(
+        entries,
+        next_id,
+        global_download,
+        global_upload,
+        queue_limits,
+    );
+    if let Err(err) = store.save_session(&state) {
+        tracing::warn!(error = %err, "写入会话状态失败");
+    }
+}
+
 /// Session actor 主循环：串行处理命令，并每秒计算速度、检测下载完成、广播快照。
+///
+/// M27：启用状态目录（`store = Some`）时，actor 启动前按 `saved` 恢复 torrent 列表与状态
+/// （`paused` 保持暂停，其余条目进入 `queued` 后按槽位提升），并在各状态变更点调用
+/// `persist_state` 原子写入状态文件。
 #[allow(clippy::too_many_arguments)]
 async fn session_actor(
     mut cmd_rx: mpsc::Receiver<SessionCommand>,
@@ -1317,9 +1756,61 @@ async fn session_actor(
     announce_port: Option<u16>,
     socks5: Option<btd_core::socks5::Socks5Proxy>,
     encryption: btd_core::mse::EncryptionPolicy,
+    store: Option<Arc<StateStore>>,
+    saved: PersistedState,
 ) {
     let mut entries: BTreeMap<u64, Entry> = BTreeMap::new();
-    let mut next_id: u64 = 1;
+    let mut next_id: u64 = saved.next_id.max(1);
+    // M27：恢复保存的 torrent 列表（仅启用状态目录时）。非法条目跳过；若有跳过则立刻重写状态。
+    if let Some(state_store) = &store {
+        let mut skipped = false;
+        for persisted in &saved.torrents {
+            // id 0 / u64::MAX 为非法值（后者会导致 next_id 溢出）；重复 id 也跳过。
+            if persisted.id == 0 || persisted.id == u64::MAX || entries.contains_key(&persisted.id)
+            {
+                skipped = true;
+                tracing::warn!(
+                    id = persisted.id,
+                    info_hash = %persisted.info_hash,
+                    "状态文件中的 torrent 条目 id 非法或重复，已跳过"
+                );
+                continue;
+            }
+            match restore_entry(
+                persisted,
+                state_store,
+                default_out_dir.as_path(),
+                seeding,
+                ipv4_only,
+                announce_ip,
+                announce_port,
+                &socks5,
+                encryption,
+                &global_download,
+                &global_upload,
+            ) {
+                Some(entry) => {
+                    next_id = next_id.max(entry.handle.id.saturating_add(1));
+                    entries.insert(entry.handle.id, entry);
+                }
+                None => skipped = true,
+            }
+        }
+        if skipped {
+            persist_state(
+                &store,
+                &entries,
+                next_id,
+                &global_download,
+                &global_upload,
+                &queue_limits,
+            );
+        }
+        if !entries.is_empty() {
+            tracing::info!(count = entries.len(), "已从状态目录恢复 torrent 列表");
+        }
+        promote_queued(&mut entries, &queue_limits, &router, &events, bt_port);
+    }
     let mut ticker = tokio::time::interval(SNAPSHOT_INTERVAL);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     ticker.tick().await; // 第一次立即触发，跳过
@@ -1330,7 +1821,7 @@ async fn session_actor(
             cmd = cmd_rx.recv() => {
                 let Some(cmd) = cmd else { break; };
                 match cmd {
-                    SessionCommand::Add { metainfo, reply } => {
+                    SessionCommand::Add { metainfo, torrent_bytes, reply } => {
                         let metainfo = *metainfo;
                         let info_hash = crate::hex_lower(&metainfo.info_hash);
                         if entries.values().any(|entry| entry.handle.info_hash == info_hash) {
@@ -1338,7 +1829,7 @@ async fn session_actor(
                             continue;
                         }
                         let id = next_id;
-                        next_id += 1;
+                        next_id = next_id.saturating_add(1);
                         let handle = Arc::new(TorrentHandle::new(
                             id,
                             &metainfo,
@@ -1350,23 +1841,22 @@ async fn session_actor(
                         let download_limit = Arc::new(RateLimiter::new(0));
                         let upload_limit = Arc::new(RateLimiter::new(0));
                         // 每个 torrent 使用一次性随机 peer_id；默认在下载完成后保持做种（M12），
-                        // `--no-seed` 时改为完成后停在 `done`。
-                        let config = EngineConfig {
-                            peer_id: btd_core::tracker::generate_peer_id(),
-                            seed_after_complete: seeding,
+                        // `--no-seed` 时改为完成后停在 `done`。M27：启用状态目录时 fastresume 缓存
+                        // 统一写到 `<state-dir>/fastresume/`。
+                        let config = make_engine_config(
+                            seeding,
                             ipv4_only,
                             announce_ip,
                             announce_port,
-                            socks5: socks5.clone(),
+                            &socks5,
                             encryption,
-                            rate_limits: RateLimitHandles {
-                                download: Some(Arc::clone(&download_limit)),
-                                upload: Some(Arc::clone(&upload_limit)),
-                                global_download: Some(Arc::clone(&global_download)),
-                                global_upload: Some(Arc::clone(&global_upload)),
-                            },
-                            ..EngineConfig::default()
-                        };
+                            Vec::new(),
+                            store.as_ref().map(|state_store| state_store.fastresume_dir()),
+                            &download_limit,
+                            &upload_limit,
+                            &global_download,
+                            &global_upload,
+                        );
                         entries.insert(
                             id,
                             Entry {
@@ -1393,6 +1883,34 @@ async fn session_actor(
                             continue;
                         };
                         tracing::info!(id, info_hash = %info_hash, state = summary.state, "torrent 已添加");
+                        // M27：启用状态目录时保存原始 .torrent 字节并原子写入会话状态。
+                        if let Some(state_store) = &store {
+                            match &torrent_bytes {
+                                Some(bytes) => {
+                                    if let Err(err) = state_store.save_torrent(&info_hash, bytes) {
+                                        tracing::warn!(
+                                            id,
+                                            info_hash = %info_hash,
+                                            error = %err,
+                                            "保存 .torrent 到状态目录失败"
+                                        );
+                                    }
+                                }
+                                None => tracing::warn!(
+                                    id,
+                                    info_hash = %info_hash,
+                                    "未提供原始 .torrent 字节，重启后无法恢复该 torrent"
+                                ),
+                            }
+                            persist_state(
+                                &store,
+                                &entries,
+                                next_id,
+                                &global_download,
+                                &global_upload,
+                                &queue_limits,
+                            );
+                        }
                         let _ = events.send(SessionEvent::json("added", &summary));
                         let _ = reply.send(Ok(summary));
                     }
@@ -1410,6 +1928,18 @@ async fn session_actor(
                             delete_torrent_files(&entry.handle).await;
                         }
                         tracing::info!(id, info_hash = %entry.handle.info_hash, "torrent 已移除");
+                        // M27：清理状态目录中该 torrent 的 .torrent 与 fastresume 文件并写入状态。
+                        if let Some(state_store) = &store {
+                            state_store.remove_torrent_files(&entry.handle.info_hash);
+                            persist_state(
+                                &store,
+                                &entries,
+                                next_id,
+                                &global_download,
+                                &global_upload,
+                                &queue_limits,
+                            );
+                        }
                         let _ = events.send(SessionEvent::json("removed", &serde_json::json!({ "id": id })));
                         let _ = reply.send(Ok(()));
                         promote_queued(&mut entries, &queue_limits, &router, &events, bt_port);
@@ -1420,6 +1950,7 @@ async fn session_actor(
                             continue;
                         };
                         let state = entry.handle.state();
+                        let mut changed = false;
                         match state {
                             TorrentState::Paused => {
                                 // 幂等：已在暂停状态，不重复发事件。
@@ -1449,9 +1980,20 @@ async fn session_actor(
                                 let summary = entry.handle.summary();
                                 let _ = events.send(SessionEvent::json("paused", &summary));
                                 let _ = reply.send(Ok(entry.handle.detail()));
+                                changed = true;
                             }
                         }
                         promote_queued(&mut entries, &queue_limits, &router, &events, bt_port);
+                        if changed {
+                            persist_state(
+                                &store,
+                                &entries,
+                                next_id,
+                                &global_download,
+                                &global_upload,
+                                &queue_limits,
+                            );
+                        }
                     }
                     SessionCommand::Resume { id, reply } => {
                         let Some(state) = entries.get(&id).map(|entry| entry.handle.state())
@@ -1484,6 +2026,14 @@ async fn session_actor(
                         let summary = entry.handle.summary();
                         let _ = events.send(SessionEvent::json("resumed", &summary));
                         let _ = reply.send(Ok(entry.handle.detail()));
+                        persist_state(
+                            &store,
+                            &entries,
+                            next_id,
+                            &global_download,
+                            &global_upload,
+                            &queue_limits,
+                        );
                     }
                     SessionCommand::SetFilePriorities { id, priorities, reply } => {
                         let Some((expected, state)) = entries
@@ -1517,6 +2067,14 @@ async fn session_actor(
                                 entry.handle.set_file_priorities(priorities);
                                 let _ = reply.send(Ok(entry.handle.detail()));
                             }
+                            persist_state(
+                                &store,
+                                &entries,
+                                next_id,
+                                &global_download,
+                                &global_upload,
+                                &queue_limits,
+                            );
                             continue;
                         }
                         // 取消当前任务（保留已落盘数据），并把任务放回 queued 再按槽位重新启动或排队。
@@ -1564,6 +2122,14 @@ async fn session_actor(
                         };
                         let _ = reply.send(Ok(detail));
                         promote_queued(&mut entries, &queue_limits, &router, &events, bt_port);
+                        persist_state(
+                            &store,
+                            &entries,
+                            next_id,
+                            &global_download,
+                            &global_upload,
+                            &queue_limits,
+                        );
                     }
                     SessionCommand::SetTorrentLimits {
                         id,
@@ -1587,9 +2153,28 @@ async fn session_actor(
                             "已更新 torrent 限速"
                         );
                         let _ = reply.send(Ok(entry.handle.detail()));
+                        persist_state(
+                            &store,
+                            &entries,
+                            next_id,
+                            &global_download,
+                            &global_upload,
+                            &queue_limits,
+                        );
                     }
                     SessionCommand::Reschedule { reply } => {
                         promote_queued(&mut entries, &queue_limits, &router, &events, bt_port);
+                        let _ = reply.send(());
+                    }
+                    SessionCommand::Persist { reply } => {
+                        persist_state(
+                            &store,
+                            &entries,
+                            next_id,
+                            &global_download,
+                            &global_upload,
+                            &queue_limits,
+                        );
                         let _ = reply.send(());
                     }
                     SessionCommand::List { reply } => {
@@ -1606,6 +2191,15 @@ async fn session_actor(
                             router.unregister(&entry.metainfo.info_hash);
                             entry.cancel.cancel();
                         }
+                        // M27：关闭前再保存一次状态（记录最新的 paused/completed/选择/限速等）。
+                        persist_state(
+                            &store,
+                            &entries,
+                            next_id,
+                            &global_download,
+                            &global_upload,
+                            &queue_limits,
+                        );
                         let drained = std::mem::take(&mut entries);
                         for (_, mut entry) in drained {
                             if let Some(join) = entry.join.take() {
@@ -1679,6 +2273,15 @@ async fn session_actor(
                             );
                         }
                     }
+                    // M27：completed/进入 seeding 的状态变化持久化（每轮至多一次）。
+                    persist_state(
+                        &store,
+                        &entries,
+                        next_id,
+                        &global_download,
+                        &global_upload,
+                        &queue_limits,
+                    );
                     if let Some(join) = join_to_stop {
                         let _ = tokio::time::timeout(TASK_STOP_TIMEOUT, join).await;
                     }
@@ -1960,6 +2563,8 @@ async fn patch_session(
             .set_queue_limits(request.max_active_downloads, request.max_active_seeds)
             .await;
     }
+    // M27：启用状态目录时把更新后的全局设置持久化（未启用时为无操作）。
+    state.session.persist().await;
     tracing::info!(
         max_down_bps = request.max_down_bps,
         max_up_bps = request.max_up_bps,
@@ -2031,10 +2636,14 @@ async fn add_torrent(
     let metainfo =
         metainfo::from_bytes(&bytes).map_err(|err| ApiError::invalid_torrent(err.to_string()))?;
     let info_hash = crate::hex_lower(&metainfo.info_hash);
-    let summary = state.session.add(metainfo).await.map_err(|err| match err {
-        AddError::Duplicate => ApiError::duplicate(&info_hash),
-        AddError::Closed => ApiError::internal("会话已关闭"),
-    })?;
+    let summary = state
+        .session
+        .add(metainfo, Some(bytes))
+        .await
+        .map_err(|err| match err {
+            AddError::Duplicate => ApiError::duplicate(&info_hash),
+            AddError::Closed => ApiError::internal("会话已关闭"),
+        })?;
     Ok((StatusCode::CREATED, Json(summary)))
 }
 
@@ -2352,15 +2961,16 @@ mod tests {
             out_dir.path().to_path_buf(),
             bt_listener,
             seeding,
-            0,
-            0,
-            0,
-            0,
+            None,
+            None,
+            None,
+            None,
             false,
             None,
             None,
             None,
             btd_core::mse::EncryptionPolicy::Disabled,
+            None,
         )
         .expect("启动 Session 失败");
         let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
@@ -4492,15 +5102,16 @@ mod tests {
             out_dir.path().to_path_buf(),
             bt_listener,
             true,
-            0,
-            0,
-            0,
-            0,
+            None,
+            None,
+            None,
+            None,
             false,
             None,
             None,
             None,
             btd_core::mse::EncryptionPolicy::Disabled,
+            None,
         )
         .expect("启动 Session 失败");
         let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
@@ -4509,7 +5120,7 @@ mod tests {
         let data = sample_data(1000, 1);
         let torrent = build_torrent("x.bin", &data, 16384);
         let metainfo = metainfo::from_bytes(&torrent).expect("torrent 应合法");
-        let _ = session.add(metainfo).await.expect("添加应成功");
+        let _ = session.add(metainfo, None).await.expect("添加应成功");
 
         let task = tokio::spawn(run_server(
             listener,
@@ -4692,6 +5303,564 @@ mod tests {
         .expect("未知 info_hash 的加密握手不应挂起");
         assert!(result.is_err(), "未知 info_hash 的加密连接应失败");
 
+        server.stop().await;
+    }
+
+    // ---------- M27：配置与会话持久化 ----------
+
+    /// 带/不带状态目录的测试服务器句柄（M27）：目录由调用方持有，可在同一目录上重启。
+    struct StateServer {
+        base: String,
+        #[allow(dead_code)]
+        session: Session,
+        shutdown: Option<oneshot::Sender<()>>,
+        task: JoinHandle<anyhow::Result<()>>,
+        /// 静态资源目录（保持存活直到服务器停止）。
+        _web_dir: tempfile::TempDir,
+    }
+
+    impl StateServer {
+        /// 显式关闭服务器并等待其退出。
+        async fn stop(mut self) {
+            if let Some(tx) = self.shutdown.take() {
+                let _ = tx.send(());
+            }
+            let result = tokio::time::timeout(Duration::from_secs(5), &mut self.task)
+                .await
+                .expect("关闭服务器超时")
+                .expect("服务器任务不应 panic");
+            result.expect("服务器应正常退出");
+        }
+    }
+
+    /// 启动测试服务器（M27：可带状态目录与显式会话设置初值；目录由调用方持有以便重启）。
+    #[allow(clippy::too_many_arguments)]
+    async fn start_state_server(
+        out_dir: &Path,
+        state_dir: Option<&Path>,
+        seeding: bool,
+        max_down: Option<u64>,
+        max_up: Option<u64>,
+        max_active_downloads: Option<u64>,
+        max_active_seeds: Option<u64>,
+    ) -> StateServer {
+        let web_dir = tempfile::tempdir().expect("创建临时目录失败");
+        std::fs::write(web_dir.path().join("index.html"), "<html>index</html>")
+            .expect("写入 index.html 失败");
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("绑定失败");
+        let addr = listener.local_addr().expect("获取地址失败");
+        let bt_listener = btd_core::engine::bind_inbound_listener(0, false)
+            .await
+            .expect("绑定 BT 端口失败");
+        let session = Session::start(
+            out_dir.to_path_buf(),
+            bt_listener,
+            seeding,
+            max_down,
+            max_up,
+            max_active_downloads,
+            max_active_seeds,
+            false,
+            None,
+            None,
+            None,
+            btd_core::mse::EncryptionPolicy::Disabled,
+            state_dir.map(Path::to_path_buf),
+        )
+        .expect("启动 Session 失败");
+        let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+        let task = tokio::spawn(run_server(
+            listener,
+            session.clone(),
+            web_dir.path().to_path_buf(),
+            async move {
+                let _ = shutdown_rx.await;
+            },
+        ));
+        StateServer {
+            base: format!("http://{addr}"),
+            session,
+            shutdown: Some(shutdown_tx),
+            task,
+            _web_dir: web_dir,
+        }
+    }
+
+    #[tokio::test]
+    async fn state_dir_persists_and_restores_list_choices_limits_and_pause() {
+        let out_dir = tempfile::tempdir().expect("创建临时目录失败");
+        let state_dir = tempfile::tempdir().expect("创建临时目录失败");
+        // 预置完整多文件数据：bundle/a.txt(20000) + bundle/sub/b.bin(5000)，piece 16384。
+        let a = sample_data(20000, 5);
+        let b = sample_data(5000, 9);
+        let torrent = build_multifile_torrent("bundle", &a, &b, 16384);
+        let meta = metainfo::from_bytes(&torrent).expect("torrent 应合法");
+        let info_hash = crate::hex_lower(&meta.info_hash);
+        let root = out_dir.path().join("bundle");
+        std::fs::create_dir_all(root.join("sub")).expect("创建目录失败");
+        std::fs::write(root.join("a.txt"), &a).expect("写 a.txt 失败");
+        std::fs::write(root.join("sub").join("b.bin"), &b).expect("写 b.bin 失败");
+        let client = reqwest::Client::new();
+
+        // 第一次启动：上传 → 重校验 → seeding；修改选择/限速/全局设置后暂停。
+        let server = start_state_server(
+            out_dir.path(),
+            Some(state_dir.path()),
+            true,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await;
+        let response = upload(&client, &server.base, &torrent).await;
+        assert_eq!(response.status(), 201);
+        let added: serde_json::Value = response.json().await.expect("JSON 解析失败");
+        let id = added["id"].as_u64().expect("应有 id");
+        let seeded = wait_for_state(&client, &server.base, id, "seeding").await;
+        assert_eq!(seeded["state"], "seeding", "数据完整时应进入做种：{seeded}");
+        // 文件选择：跳过 a.txt，保留 sub/b.bin。
+        let response = client
+            .patch(format!("{}/api/v1/torrents/{id}/files", server.base))
+            .json(&serde_json::json!({ "priorities": ["skip", "normal"] }))
+            .send()
+            .await
+            .expect("PATCH files 失败");
+        assert_eq!(response.status(), 200);
+        let reseeded = wait_for_state(&client, &server.base, id, "seeding").await;
+        assert_eq!(reseeded["state"], "seeding");
+        // 每 torrent 限速。
+        let response = client
+            .patch(format!("{}/api/v1/torrents/{id}/limits", server.base))
+            .json(&serde_json::json!({ "max_down_bps": 111, "max_up_bps": 222 }))
+            .send()
+            .await
+            .expect("PATCH limits 失败");
+        assert_eq!(response.status(), 200);
+        // 全局设置。
+        let response = client
+            .patch(format!("{}/api/v1/session", server.base))
+            .json(&serde_json::json!({
+                "max_down_bps": 333,
+                "max_up_bps": 444,
+                "max_active_downloads": 1,
+                "max_active_seeds": 2,
+            }))
+            .send()
+            .await
+            .expect("PATCH session 失败");
+        assert_eq!(response.status(), 200);
+        // 暂停（seeding 可暂停）。
+        let response = client
+            .post(format!("{}/api/v1/torrents/{id}/pause", server.base))
+            .send()
+            .await
+            .expect("pause 失败");
+        assert_eq!(response.status(), 200);
+        let paused = wait_for_state(&client, &server.base, id, "paused").await;
+        assert_eq!(paused["state"], "paused");
+        // 状态目录文件已生成；fastresume 统一在状态目录，out_dir 不再有旧路径缓存。
+        assert!(state_dir.path().join("session.json").is_file());
+        assert!(
+            state_dir
+                .path()
+                .join("torrents")
+                .join(format!("{info_hash}.torrent"))
+                .is_file(),
+            "应保存原始 .torrent"
+        );
+        assert!(
+            state_dir
+                .path()
+                .join("fastresume")
+                .join(format!("{info_hash}.state"))
+                .is_file(),
+            "fastresume 应写到 state_dir/fastresume"
+        );
+        assert!(
+            !out_dir
+                .path()
+                .join(format!(".shoals-resume-{info_hash}.state"))
+                .exists(),
+            "启用状态目录时 out_dir 不应出现旧路径缓存"
+        );
+        server.stop().await;
+
+        // 重启（不显式给会话设置）：恢复列表/暂停状态/选择/限速/全局设置。
+        let server = start_state_server(
+            out_dir.path(),
+            Some(state_dir.path()),
+            true,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await;
+        let info: serde_json::Value = client
+            .get(format!("{}/api/v1/session", server.base))
+            .send()
+            .await
+            .expect("请求失败")
+            .json()
+            .await
+            .expect("JSON 解析失败");
+        assert_eq!(info["max_down_bps"], 333, "保存的全局下载限速应恢复");
+        assert_eq!(info["max_up_bps"], 444, "保存的全局上传限速应恢复");
+        assert_eq!(info["max_active_downloads"], 1);
+        assert_eq!(info["max_active_seeds"], 2);
+        let list: Vec<serde_json::Value> = client
+            .get(format!("{}/api/v1/torrents", server.base))
+            .send()
+            .await
+            .expect("请求失败")
+            .json()
+            .await
+            .expect("JSON 解析失败");
+        assert_eq!(list.len(), 1, "应恢复 1 个 torrent：{list:?}");
+        assert_eq!(list[0]["id"], id, "应保持原 id");
+        assert_eq!(list[0]["info_hash"], info_hash.as_str());
+        assert_eq!(list[0]["state"], "paused", "暂停状态应恢复且不自动启动");
+        let detail: serde_json::Value = client
+            .get(format!("{}/api/v1/torrents/{id}", server.base))
+            .send()
+            .await
+            .expect("请求失败")
+            .json()
+            .await
+            .expect("JSON 解析失败");
+        assert_eq!(detail["max_down_bps"], 111, "每 torrent 限速应恢复");
+        assert_eq!(detail["max_up_bps"], 222);
+        let files = detail["files"].as_array().expect("files 应为数组");
+        assert_eq!(files[0]["priority"], "skip", "文件选择应恢复");
+        assert_eq!(files[1]["priority"], "normal");
+        // 恢复后重新启动并回到 seeding（数据完整，重校验/断点缓存命中）。
+        let response = client
+            .post(format!("{}/api/v1/torrents/{id}/resume", server.base))
+            .send()
+            .await
+            .expect("resume 失败");
+        assert_eq!(response.status(), 200);
+        let resumed = wait_for_state(&client, &server.base, id, "seeding").await;
+        assert_eq!(
+            resumed["state"], "seeding",
+            "恢复后应重新进入做种：{resumed}"
+        );
+        // 删除 torrent（不删文件）→ 状态目录中的 .torrent 与 fastresume 被清理。
+        let response = client
+            .delete(format!(
+                "{}/api/v1/torrents/{id}?delete_files=false",
+                server.base
+            ))
+            .send()
+            .await
+            .expect("remove 失败");
+        assert_eq!(response.status(), 204, "删除成功应返回 204");
+        assert!(
+            !state_dir
+                .path()
+                .join("torrents")
+                .join(format!("{info_hash}.torrent"))
+                .exists()
+        );
+        assert!(
+            !state_dir
+                .path()
+                .join("fastresume")
+                .join(format!("{info_hash}.state"))
+                .exists()
+        );
+        assert!(
+            root.join("a.txt").is_file(),
+            "delete_files=false 不应删除输出文件"
+        );
+        server.stop().await;
+
+        // 再次重启：列表为空（已删除的 torrent 不再恢复）。
+        let server = start_state_server(
+            out_dir.path(),
+            Some(state_dir.path()),
+            true,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await;
+        let list: Vec<serde_json::Value> = client
+            .get(format!("{}/api/v1/torrents", server.base))
+            .send()
+            .await
+            .expect("请求失败")
+            .json()
+            .await
+            .expect("JSON 解析失败");
+        assert!(list.is_empty(), "删除后重启不应恢复：{list:?}");
+        server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn state_dir_skips_invalid_entries_and_recovers_from_corrupt_session() {
+        let out_dir = tempfile::tempdir().expect("创建临时目录失败");
+        let state_dir = tempfile::tempdir().expect("创建临时目录失败");
+        let client = reqwest::Client::new();
+
+        // 损坏的 session.json：按空会话启动，不崩溃。
+        std::fs::write(state_dir.path().join("session.json"), b"{ not valid json")
+            .expect("写坏状态失败");
+        let server = start_state_server(
+            out_dir.path(),
+            Some(state_dir.path()),
+            true,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await;
+        let list: Vec<serde_json::Value> = client
+            .get(format!("{}/api/v1/torrents", server.base))
+            .send()
+            .await
+            .expect("请求失败")
+            .json()
+            .await
+            .expect("JSON 解析失败");
+        assert!(list.is_empty(), "损坏状态应按空会话启动");
+        server.stop().await;
+
+        // 含非法条目的状态文件：id 0、非法 info_hash、缺 .torrent、合法但优先级非法。
+        let data = sample_data(1000, 3);
+        let torrent = build_torrent("good.bin", &data, 16384);
+        let meta = metainfo::from_bytes(&torrent).expect("torrent 应合法");
+        let good_hash = crate::hex_lower(&meta.info_hash);
+        std::fs::create_dir_all(state_dir.path().join("torrents")).expect("创建目录失败");
+        std::fs::write(
+            state_dir
+                .path()
+                .join("torrents")
+                .join(format!("{good_hash}.torrent")),
+            &torrent,
+        )
+        .expect("写 .torrent 失败");
+        let state = serde_json::json!({
+            "version": 1,
+            "next_id": 7,
+            "settings": { "max_down_bps": 123, "max_up_bps": 456 },
+            "torrents": [
+                { "id": 0, "info_hash": good_hash, "file_priorities": ["normal"] },
+                { "id": 3, "info_hash": "zz".repeat(20), "file_priorities": [] },
+                { "id": 4, "info_hash": "ab".repeat(20), "file_priorities": [] },
+                {
+                    "id": 2,
+                    "info_hash": good_hash,
+                    "file_priorities": ["bogus"],
+                    "max_down_bps": 11,
+                    "max_up_bps": 22,
+                    "paused": true,
+                    "completed": false
+                }
+            ],
+        });
+        std::fs::write(
+            state_dir.path().join("session.json"),
+            serde_json::to_vec(&state).expect("序列化失败"),
+        )
+        .expect("写状态失败");
+        let server = start_state_server(
+            out_dir.path(),
+            Some(state_dir.path()),
+            true,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await;
+        let info: serde_json::Value = client
+            .get(format!("{}/api/v1/session", server.base))
+            .send()
+            .await
+            .expect("请求失败")
+            .json()
+            .await
+            .expect("JSON 解析失败");
+        assert_eq!(info["max_down_bps"], 123, "保存的全局设置应生效");
+        assert_eq!(info["max_up_bps"], 456);
+        let list: Vec<serde_json::Value> = client
+            .get(format!("{}/api/v1/torrents", server.base))
+            .send()
+            .await
+            .expect("请求失败")
+            .json()
+            .await
+            .expect("JSON 解析失败");
+        assert_eq!(list.len(), 1, "非法条目应被跳过：{list:?}");
+        assert_eq!(list[0]["id"], 2);
+        assert_eq!(list[0]["state"], "paused");
+        let detail: serde_json::Value = client
+            .get(format!("{}/api/v1/torrents/2", server.base))
+            .send()
+            .await
+            .expect("请求失败")
+            .json()
+            .await
+            .expect("JSON 解析失败");
+        assert_eq!(
+            detail["files"][0]["priority"], "normal",
+            "非法优先级应回退为 normal"
+        );
+        assert_eq!(detail["max_down_bps"], 11);
+        // 跳过非法条目后状态文件被重写清理（只剩 1 条），next_id 保留。
+        let saved: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(state_dir.path().join("session.json")).expect("读状态失败"),
+        )
+        .expect("状态应为合法 JSON");
+        assert_eq!(
+            saved["torrents"].as_array().map(Vec::len),
+            Some(1),
+            "非法条目应被清理：{saved}"
+        );
+        assert_eq!(saved["next_id"], 7);
+        // 新添加的 torrent 使用保存的 next_id（7）。
+        let next_torrent = build_torrent("next.bin", &sample_data(2000, 4), 16384);
+        let response = upload(&client, &server.base, &next_torrent).await;
+        assert_eq!(response.status(), 201);
+        let added: serde_json::Value = response.json().await.expect("JSON 解析失败");
+        assert_eq!(added["id"], 7, "新条目应使用保存的 next_id");
+        server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn state_dir_fastresume_skips_reverify_after_restart() {
+        let out_dir = tempfile::tempdir().expect("创建临时目录失败");
+        let state_dir = tempfile::tempdir().expect("创建临时目录失败");
+        let data = sample_data(20_000, 7);
+        let torrent = build_torrent("file.bin", &data, 16_384);
+        let meta = metainfo::from_bytes(&torrent).expect("torrent 应合法");
+        let info_hash = crate::hex_lower(&meta.info_hash);
+        let file_path = out_dir.path().join("file.bin");
+        std::fs::write(&file_path, &data).expect("写数据失败");
+        let original_mtime = std::fs::metadata(&file_path)
+            .expect("metadata")
+            .modified()
+            .expect("mtime");
+        let client = reqwest::Client::new();
+
+        // 第一次启动：重校验通过并进入 seeding，fastresume 写到状态目录。
+        let server = start_state_server(
+            out_dir.path(),
+            Some(state_dir.path()),
+            true,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await;
+        let response = upload(&client, &server.base, &torrent).await;
+        assert_eq!(response.status(), 201);
+        let added: serde_json::Value = response.json().await.expect("JSON 解析失败");
+        let id = added["id"].as_u64().expect("应有 id");
+        let seeded = wait_for_state(&client, &server.base, id, "seeding").await;
+        assert_eq!(seeded["state"], "seeding");
+        let fastresume = state_dir
+            .path()
+            .join("fastresume")
+            .join(format!("{info_hash}.state"));
+        assert!(fastresume.is_file(), "fastresume 应写到状态目录");
+        server.stop().await;
+
+        // 同长度篡改数据但恢复 mtime：文件快照仍匹配 → 重启后应跳过重校验（直接做种）。
+        let garbage = vec![0xFFu8; data.len()];
+        std::fs::write(&file_path, &garbage).expect("写垃圾数据失败");
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&file_path)
+            .expect("打开文件失败");
+        file.set_modified(original_mtime).expect("恢复 mtime 失败");
+        drop(file);
+        let server = start_state_server(
+            out_dir.path(),
+            Some(state_dir.path()),
+            true,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await;
+        let seeded = wait_for_state(&client, &server.base, id, "seeding").await;
+        assert_eq!(
+            seeded["state"], "seeding",
+            "快照匹配时应命中 fastresume 跳过重校验：{seeded}"
+        );
+        server.stop().await;
+
+        // 删除 fastresume 缓存：重启后重校验发现数据损坏，无 peer → error
+        // （证明上面的 seeding 确实来自跳过重校验）。
+        std::fs::remove_file(&fastresume).expect("删除 fastresume 失败");
+        let server = start_state_server(
+            out_dir.path(),
+            Some(state_dir.path()),
+            true,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await;
+        let failed = wait_for_state(&client, &server.base, id, "error").await;
+        assert_eq!(
+            failed["state"], "error",
+            "无缓存时应重校验并因无 peer 失败：{failed}"
+        );
+        server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn state_dir_no_seed_completed_restores_as_done() {
+        let out_dir = tempfile::tempdir().expect("创建临时目录失败");
+        let state_dir = tempfile::tempdir().expect("创建临时目录失败");
+        let data = sample_data(5_000, 2);
+        let torrent = build_torrent("file.bin", &data, 16_384);
+        std::fs::write(out_dir.path().join("file.bin"), &data).expect("写数据失败");
+        let client = reqwest::Client::new();
+        let server = start_state_server(
+            out_dir.path(),
+            Some(state_dir.path()),
+            false,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await;
+        let response = upload(&client, &server.base, &torrent).await;
+        assert_eq!(response.status(), 201);
+        let added: serde_json::Value = response.json().await.expect("JSON 解析失败");
+        let id = added["id"].as_u64().expect("应有 id");
+        let done = wait_for_state(&client, &server.base, id, "done").await;
+        assert_eq!(
+            done["state"], "done",
+            "数据完整且 --no-seed 应立即完成：{done}"
+        );
+        server.stop().await;
+        // 重启（同样 --no-seed）：恢复列表并再次完成 → done。
+        let server = start_state_server(
+            out_dir.path(),
+            Some(state_dir.path()),
+            false,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await;
+        let done = wait_for_state(&client, &server.base, id, "done").await;
+        assert_eq!(done["state"], "done", "重启后应恢复为 done：{done}");
         server.stop().await;
     }
 }

@@ -1,6 +1,8 @@
 //! 断点缓存 fastresume（M17，见 `docs/plan.md` §6 M17）。
 //!
-//! - 缓存文件位于 `<out_dir>/.shoals-resume-<info_hash hex>.state`（纯文本、带版本号）；
+//! - 缓存文件默认位于 `<out_dir>/.shoals-resume-<info_hash hex>.state`（纯文本、带版本号）；
+//!   M27 起可通过 [`ResumeCache::prepare_with_cache_dir`] 指定缓存目录（serve 状态目录统一位置
+//!   `<cache_dir>/<info_hash hex>.state`）；
 //! - 内容：版本、info_hash、piece 几何信息、输出文件快照（大小 + mtime）、已拥有位图（hex）；
 //! - 启动时若缓存有效且所有记录的文件快照仍匹配，可跳过全量 SHA-1 重校验；否则返回 `None`
 //!   走完整重校验（文件被修改/截断/删除/替换、缓存损坏或版本不符）；
@@ -35,10 +37,34 @@ impl ResumeCache {
     /// 创建缓存句柄（输出布局与 `Storage` 一致：单文件在 `out_dir/<name>`，多文件在
     /// `out_dir/<name>/<路径...>`）。尚未存在的文件（如 `Skip` 文件）在快照中不记录；
     /// 之后被创建/修改/删除都会使缓存不匹配。
+    ///
+    /// 等价于 `cache_dir = None` 的 [`ResumeCache::prepare_with_cache_dir`]
+    /// （缓存写到 `<out_dir>/.shoals-resume-<info_hash hex>.state`）。
     pub fn prepare(out_dir: &Path, metainfo: &Metainfo) -> Self {
+        Self::prepare_with_cache_dir(None, out_dir, metainfo)
+    }
+
+    /// 指定缓存目录的构造（M27）：`cache_dir` 为 `Some(dir)` 时缓存写到
+    /// `<dir>/<info_hash hex>.state`（serve 状态目录统一位置）；`None` 时保持 M17 的
+    /// `<out_dir>/.shoals-resume-<info_hash hex>.state`。
+    ///
+    /// 只计算缓存路径，不创建目录；写入失败只记录日志（缓存是优化，不影响正确性）。
+    pub fn prepare_with_cache_dir(
+        cache_dir: Option<&Path>,
+        out_dir: &Path,
+        metainfo: &Metainfo,
+    ) -> Self {
         let info_hash_hex = hex::encode(metainfo.info_hash);
-        let path = out_dir.join(format!(".shoals-resume-{info_hash_hex}.state"));
-        let tmp_path = out_dir.join(format!(".shoals-resume-{info_hash_hex}.tmp"));
+        let (path, tmp_path) = match cache_dir {
+            Some(dir) => (
+                dir.join(format!("{info_hash_hex}.state")),
+                dir.join(format!("{info_hash_hex}.tmp")),
+            ),
+            None => (
+                out_dir.join(format!(".shoals-resume-{info_hash_hex}.state")),
+                out_dir.join(format!(".shoals-resume-{info_hash_hex}.tmp")),
+            ),
+        };
         let root = if metainfo.is_single_file {
             out_dir.to_path_buf()
         } else {
@@ -152,5 +178,73 @@ impl ResumeCache {
     /// 缓存文件路径（测试/诊断用）。
     pub fn path(&self) -> &Path {
         &self.path
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SINGLE_EXACT: &[u8] = include_bytes!("../../../fixtures/single-exact.torrent");
+
+    fn fixture_metainfo() -> Metainfo {
+        crate::metainfo::from_bytes(SINGLE_EXACT).expect("夹具应可解析")
+    }
+
+    #[test]
+    fn prepare_with_cache_dir_writes_into_given_directory_and_loads_back() {
+        let out_dir = tempfile::tempdir().expect("创建临时目录失败");
+        let cache_dir = tempfile::tempdir().expect("创建临时目录失败");
+        let metainfo = fixture_metainfo();
+        // 输出文件必须存在且大小与声明一致（文件快照匹配）。
+        std::fs::write(out_dir.path().join("exact.bin"), vec![0u8; 32768]).expect("写输出文件失败");
+        let cache =
+            ResumeCache::prepare_with_cache_dir(Some(cache_dir.path()), out_dir.path(), &metainfo);
+        assert_eq!(
+            cache.path(),
+            cache_dir
+                .path()
+                .join(format!("{}.state", hex::encode(metainfo.info_hash)))
+                .as_path()
+        );
+        let mut owned = crate::peer::bitfield::Bitfield::empty(metainfo.piece_count);
+        owned.set(0);
+        cache.save(&owned);
+        assert!(cache.path().is_file(), "应写到指定的缓存目录");
+        let loaded = cache.load().expect("应可读取刚保存的缓存");
+        assert_eq!(loaded, owned);
+        // out_dir 不应出现旧的隐藏缓存文件。
+        let legacy = out_dir.path().join(format!(
+            ".shoals-resume-{}.state",
+            hex::encode(metainfo.info_hash)
+        ));
+        assert!(
+            !legacy.exists(),
+            "启用缓存目录后不应在 out_dir 写旧路径缓存"
+        );
+    }
+
+    #[test]
+    fn prepare_without_cache_dir_keeps_legacy_out_dir_path() {
+        let out_dir = tempfile::tempdir().expect("创建临时目录失败");
+        let metainfo = fixture_metainfo();
+        std::fs::write(out_dir.path().join("exact.bin"), vec![0u8; 32768]).expect("写输出文件失败");
+        let cache = ResumeCache::prepare(out_dir.path(), &metainfo);
+        assert_eq!(
+            cache.path(),
+            out_dir
+                .path()
+                .join(format!(
+                    ".shoals-resume-{}.state",
+                    hex::encode(metainfo.info_hash)
+                ))
+                .as_path()
+        );
+        let legacy = ResumeCache::prepare_with_cache_dir(None, out_dir.path(), &metainfo);
+        assert_eq!(legacy.path(), cache.path());
+        let owned = crate::peer::bitfield::Bitfield::empty(metainfo.piece_count);
+        legacy.save(&owned);
+        assert!(legacy.path().is_file());
+        assert_eq!(legacy.load(), Some(owned));
     }
 }
