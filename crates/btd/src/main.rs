@@ -125,6 +125,9 @@ struct DownloadArgs {
     /// 每 torrent 上传限速（字节/秒；0 = 不限）
     #[arg(long, default_value_t = 0)]
     max_up: u64,
+    /// 追加 tracker URL（可重复；重复 URL 忽略；每项作为新的一层追加在 torrent 自带 tracker 之后）
+    #[arg(long = "tracker", value_name = "URL")]
+    trackers: Vec<String>,
     /// 启用 DHT（BEP 5）的 UDP 监听端口（0 表示由系统分配随机端口）
     #[arg(long)]
     dht_port: Option<u16>,
@@ -328,7 +331,7 @@ fn cmd_download(args: &DownloadArgs) -> Result<()> {
         .context("创建异步运行时失败")?;
     let input = args.path.to_string_lossy();
     let input = input.trim();
-    let metainfo: Metainfo = if input.to_ascii_lowercase().starts_with("magnet:") {
+    let mut metainfo: Metainfo = if input.to_ascii_lowercase().starts_with("magnet:") {
         // M9：magnet 链接 —— 先获取并校验 metadata，再重建 .torrent 并保存。
         let link = magnet::parse_magnet(input)?;
         let mut options = MagnetOptions::new(tracker::generate_peer_id());
@@ -352,6 +355,13 @@ fn cmd_download(args: &DownloadArgs) -> Result<()> {
         let bytes = read_torrent_file(&args.path)?;
         metainfo::from_bytes(&bytes)?
     };
+    // M16：`--tracker` 追加的 tracker 各自作为新层追加在末尾（重复 URL 忽略）。
+    for url in &args.trackers {
+        if !metainfo.trackers.iter().any(|existing| existing == url) {
+            metainfo.trackers.push(url.clone());
+            metainfo.tracker_tiers.push(vec![url.clone()]);
+        }
+    }
     let seeding = args.seed;
     // 给出 --dht-port 或 --dht-bootstrap 任一即启用 DHT（BEP 5，M10）。
     let dht = if args.dht_port.is_some() || !args.dht_bootstrap.is_empty() {

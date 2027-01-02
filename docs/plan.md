@@ -71,7 +71,7 @@
 | M9 | magnet（BEP 9/10） | 2–3 天 | 仅验收标准 |
 | M10 | DHT + UDP tracker + PEX | 4–6 天 | 仅验收标准 |
 
-> 实现状态（2027-01-01）：M0–M10 已全部实现并通过 v0.5 验收（`cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`、`web` 的 `vue-tsc --noEmit` + `npm run build`、ignored 的 rqbit 互通测试 6 项全部通过）；2027-01-01 M11（pause/resume）、M12（守护进程做种，含 `--no-seed`）、M13（文件选择/优先级/顺序下载）、M14（限速）、M15（队列与并发上限）已完成并通过验收（同上命令 + rqbit 互通 7 项；v0.6 进行中）；后续规划见 §9 路线图（v0.6–v1.0）。
+> 实现状态（2027-01-01）：M0–M10 已全部实现并通过 v0.5 验收（`cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`、`web` 的 `vue-tsc --noEmit` + `npm run build`、ignored 的 rqbit 互通测试 6 项全部通过）；2027-01-01 M11（pause/resume）、M12（守护进程做种，含 `--no-seed`）、M13（文件选择/优先级/顺序下载）、M14（限速）、M15（队列与并发上限）、M16（多 tracker tier）已完成并通过验收（同上命令 + rqbit 互通 7 项；v0.6 进行中）；后续规划见 §9 路线图（v0.6–v1.0）。
 
 估算假设：熟悉 Rust、每天 4–6 小时、含测试；仅作相对参考。
 
@@ -591,6 +591,14 @@ Have: 0-1
 - 测试（serve 集成）：下载槽 =1 时后续任务 queued，任务完成/暂停/删除释放槽位后自动提升进入 seeding；做种槽 =1 时第二个完成任务排队做种、暂停/删除做种者后提升、恢复已暂停做种者遇满槽重新 queued、调大上限立即提升；PATCH session 部分更新与校验；默认 0=不限全部既有测试不回归。
 - 验收命令：`cargo fmt --all --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo test --workspace`；`cd web && npm ci && npm run typecheck && npm run build`；`cargo test -p btd --test rqbit_interop -- --ignored --test-threads=1`。
 
+### M16 任务单：多 tracker tier（BEP 12，v0.6）
+
+- 元数据：`Metainfo` 保留 `tracker_tiers: Vec<Vec<String>>`（外层按尝试顺序、内层为同层轮换列表；`announce` 总在第一层最前；同一 URL 只保留首次出现的层；空层忽略）；展平列表 `trackers` 保持原顺序与去重语义兼容。
+- 引擎 tracker 任务：按层顺序展平后尝试（层内按顺序轮换）；当前 tracker 负责周期 announce（间隔取其返回的 interval，`announce_interval_override` 仅测试用），失败时按「层内下一位 → 后续层 → 回绕」切换；每个 tracker 独立指数退避（`EngineConfig.tracker_retry_initial` 默认 30s、`tracker_retry_max` 默认 30min，成功后清零）；`started`/`completed`/`stopped` 控制事件优先当前 tracker，失败时忽略退避轮询其它 tracker（每个至多试一次、不记退避）；首轮全部 tracker 失败仍上报 `AllFailed`（保留「无候选且无 tracker 立即 NoPeers」）；周期阶段全部 tracker 在退避或本轮失败时不退出，等到最早退避结束再试（可恢复）。
+- CLI：`btd download --tracker <URL>`（可重复）：追加到 `tracker_tiers` 末尾，每个作为新层；与已有 URL 重复则忽略。
+- 测试：metainfo tier 解析；engine mock tracker：首层全失败切次层成功下载、同层 A 失败轮换到 B、A 退避到期后恢复；既有单 tracker started/completed/stopped、周期 announce、全失败 NoPeers 不回归；CLI `--help` 列出 `--tracker`。
+- 验收命令：`cargo fmt --all --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo test --workspace`；`cd web && npm ci && npm run typecheck && npm run build`；`cargo test -p btd --test rqbit_interop -- --ignored --test-threads=1`。
+
 ## 7. 主要风险
 
 - `info_hash` 取错字节 → M1 固定向量 + 独立实现交叉核对。
@@ -644,7 +652,7 @@ Have: 0-1
 - **M15 队列与并发上限**（2–3 天，2027-01-01 已完成）
   - 范围：Session 级最大同时下载/做种数（`--max-active-downloads`/`--max-active-seeds`），超出进入 `queued`；任务完成/暂停/删除后自动提升下一个；API/Web 可调；与 `paused` 交互明确定义。
   - 验收：N+1 个任务时第 N+1 个 `queued`，释放后自动开始；并发上限单测；重启不保留（M27 持久化）。
-- **M16 多 tracker tier（BEP 12）**（2–3 天）
+- **M16 多 tracker tier（BEP 12）**（2–3 天，2027-01-01 已完成）
   - 范围：`Metainfo` 保留 `announce-list` tier 结构；层内随机/轮换、层间顺序尝试、失败切换、每 tracker 独立退避与 interval；`--tracker` 追加 tracker。
   - 验收：mock tracker 多 tier 测试（首层全失败切次层、层内轮换、退避恢复）；单 tracker 行为不回归。
 - **M17 断点缓存（fastresume）**（2–3 天）

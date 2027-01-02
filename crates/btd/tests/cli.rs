@@ -1013,6 +1013,16 @@ fn download_help_lists_sequential() {
 }
 
 #[test]
+fn download_help_lists_tracker_flag() {
+    let (code, stdout, _) = run(&["download", "--help"]);
+    assert_eq!(code, Some(0), "download --help 应退出 0");
+    assert!(
+        stdout.contains("--tracker"),
+        "download --help 应列出 --tracker：\n{stdout}"
+    );
+}
+
+#[test]
 fn download_help_lists_rate_limit_flags() {
     let (code, stdout, _) = run(&["download", "--help"]);
     assert_eq!(code, Some(0), "download --help 应退出 0");

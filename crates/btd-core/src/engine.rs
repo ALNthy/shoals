@@ -106,6 +106,10 @@ pub struct EngineConfig {
     pub announce_timeout: Duration,
     /// 覆盖 tracker 返回的 announce 间隔（仅用于测试缩短周期）。
     pub announce_interval_override: Option<Duration>,
+    /// tracker 失败后的初始退避（M16，默认 30 秒）。
+    pub tracker_retry_initial: Duration,
+    /// tracker 失败退避上限（M16，默认 30 分钟）。
+    pub tracker_retry_max: Duration,
     /// DHT（BEP 5，M10）配置；`None` 表示不启用 DHT。
     pub dht: Option<crate::dht::DhtConfig>,
     /// 是否启用 PEX（BEP 11 `ut_pex`，M10）：出站连接声明并收发 PEX，主循环周期分享已知 peer。
@@ -149,6 +153,8 @@ impl Default for EngineConfig {
             max_backoff: MAX_BACKOFF,
             announce_timeout: tracker::DEFAULT_ANNOUNCE_TIMEOUT,
             announce_interval_override: None,
+            tracker_retry_initial: Duration::from_secs(30),
+            tracker_retry_max: Duration::from_secs(1800),
             dht: None,
             pex_enabled: true,
             pex_interval: Duration::from_secs(60),
@@ -815,9 +821,15 @@ impl TorrentEngine {
             self.config.seed_after_complete,
         ));
 
-        // tracker 任务（有 tracker 时才启动）。
-        let trackers = self.metainfo.trackers.clone();
-        let mut tracker_alive = !trackers.is_empty();
+        // tracker 任务（有 tracker 时才启动；M16 使用保留的 BEP 12 tier 结构）。
+        let tracker_tiers = if !self.metainfo.tracker_tiers.is_empty() {
+            self.metainfo.tracker_tiers.clone()
+        } else if !self.metainfo.trackers.is_empty() {
+            vec![self.metainfo.trackers.clone()]
+        } else {
+            Vec::new()
+        };
+        let mut tracker_alive = !tracker_tiers.is_empty();
         let mut tracker_cmd_tx: Option<mpsc::Sender<TrackerCommand>> = None;
         let mut tracker_handle: Option<tokio::task::JoinHandle<()>> = None;
         if tracker_alive {
@@ -832,10 +844,12 @@ impl TorrentEngine {
             params.port = claimed_port;
             params.numwant = self.config.numwant;
             let handle = tokio::spawn(tracker_task(
-                trackers,
+                tracker_tiers,
                 params,
                 self.config.announce_timeout,
                 self.config.announce_interval_override,
+                self.config.tracker_retry_initial,
+                self.config.tracker_retry_max,
                 cmd_rx,
                 tracker_event_tx,
             ));
@@ -1399,56 +1413,172 @@ async fn piece_actor(
     }
 }
 
-/// 对全部 tracker 并发 announce 一轮，返回（去重后的 peers、是否有 tracker 成功、最小 interval）。
-async fn announce_round(
-    client: &reqwest::Client,
-    trackers: &[String],
-    params: &AnnounceParams,
-    timeout: Duration,
-) -> (Vec<SocketAddr>, bool, Option<u64>) {
-    let mut set = tokio::task::JoinSet::new();
-    for url in trackers {
-        let url = url.clone();
-        let params = params.clone();
-        if crate::udp_tracker::is_udp_scheme(&url) {
-            // BEP 15：UDP tracker 走 connect + announce。
-            set.spawn(async move { crate::udp_tracker::announce(&url, &params, timeout).await });
-        } else {
-            let client = client.clone();
-            set.spawn(async move { tracker::announce(&client, &url, &params, timeout).await });
+/// 单个 tracker 的失败退避状态（M16）。
+#[derive(Debug, Clone, Copy)]
+struct TrackerBackoff {
+    /// 连续失败次数。
+    fails: u32,
+    /// 退避结束、允许再次尝试的时刻。
+    next_allowed: Instant,
+}
+
+/// 计算第 `fails` 次连续失败后的退避时长：初始值指数增长，封顶 `max`。
+fn tracker_backoff_delay(fails: u32, initial: Duration, max: Duration) -> Duration {
+    let shift = fails.saturating_sub(1).min(30);
+    let factor = 1u32.checked_shl(shift).unwrap_or(u32::MAX);
+    initial.saturating_mul(factor).min(max)
+}
+
+/// tracker 池（M16，BEP 12）：按层顺序与层内轮换尝试 tracker，并记录每个 tracker 的退避。
+struct TrackerPool {
+    client: reqwest::Client,
+    /// 按 tier 顺序展平、层内按原顺序排列的 tracker URL（同 URL 已在解析阶段去重）。
+    urls: Vec<String>,
+    /// 每个 tracker 的失败退避（成功后移除）。
+    backoff: HashMap<String, TrackerBackoff>,
+    /// 当前 tracker 下标（周期 announce 与 completed/stopped 优先使用它）。
+    current: usize,
+    announce_timeout: Duration,
+    interval_override: Option<Duration>,
+    retry_initial: Duration,
+    retry_max: Duration,
+}
+
+impl TrackerPool {
+    fn new(
+        client: reqwest::Client,
+        tiers: Vec<Vec<String>>,
+        announce_timeout: Duration,
+        interval_override: Option<Duration>,
+        retry_initial: Duration,
+        retry_max: Duration,
+    ) -> Self {
+        let urls = tiers.into_iter().flatten().collect();
+        Self {
+            client,
+            urls,
+            backoff: HashMap::new(),
+            current: 0,
+            announce_timeout,
+            interval_override,
+            retry_initial,
+            retry_max,
         }
     }
-    let mut peers: Vec<SocketAddr> = Vec::new();
-    let mut seen: HashSet<SocketAddr> = HashSet::new();
-    let mut any_ok = false;
-    let mut min_interval: Option<u64> = None;
-    while let Some(joined) = set.join_next().await {
-        match joined {
-            Ok(Ok(response)) => {
-                any_ok = true;
-                min_interval = Some(match min_interval {
-                    Some(current) => current.min(response.interval),
-                    None => response.interval,
-                });
-                for peer in response.peers {
-                    if seen.insert(peer) {
-                        peers.push(peer);
+
+    /// 向单个 tracker 发起一次 announce（HTTP(S) 或 UDP）。
+    async fn announce_one(
+        &self,
+        url: &str,
+        params: &AnnounceParams,
+    ) -> Result<crate::tracker::AnnounceResponse, ()> {
+        if crate::udp_tracker::is_udp_scheme(url) {
+            crate::udp_tracker::announce(url, params, self.announce_timeout)
+                .await
+                .map_err(|_| ())
+        } else {
+            tracker::announce(&self.client, url, params, self.announce_timeout)
+                .await
+                .map_err(|_| ())
+        }
+    }
+
+    /// 记录一次失败并按连续失败次数计算退避。
+    fn record_failure(&mut self, url: &str, now: Instant) {
+        let fails = self
+            .backoff
+            .get(url)
+            .map_or(1, |state| state.fails.saturating_add(1));
+        let delay = tracker_backoff_delay(fails, self.retry_initial, self.retry_max);
+        self.backoff.insert(
+            url.to_string(),
+            TrackerBackoff {
+                fails,
+                next_allowed: now + delay,
+            },
+        );
+        tracing::debug!(
+            tracker = %url,
+            fails,
+            delay_ms = delay.as_millis() as u64,
+            "tracker 失败，进入退避"
+        );
+    }
+
+    /// 从 `start` 起按层顺序 + 层内轮换寻找可用的 tracker 发起一次 announce。
+    ///
+    /// - `respect_backoff = true`（started/周期 announce）：跳过仍在退避期的 tracker，
+    ///   失败时记录退避；全部不可用返回 `None`；
+    /// - `respect_backoff = false`（completed/stopped 控制事件）：忽略退避、每个 tracker 至多试一次，
+    ///   不记录退避。
+    ///
+    /// 成功时把 `current` 更新为该 tracker（下次周期 announce 继续用它，直到失败再轮换）。
+    async fn try_announce(
+        &mut self,
+        start: usize,
+        params: &AnnounceParams,
+        respect_backoff: bool,
+    ) -> Option<(usize, crate::tracker::AnnounceResponse)> {
+        let count = self.urls.len();
+        if count == 0 {
+            return None;
+        }
+        for offset in 0..count {
+            let index = (start + offset) % count;
+            let url = self.urls[index].clone();
+            let now = Instant::now();
+            if respect_backoff {
+                if let Some(state) = self.backoff.get(&url) {
+                    if now < state.next_allowed {
+                        continue;
                     }
                 }
             }
-            Ok(Err(err)) => tracing::debug!(error = %err, "tracker announce 失败"),
-            Err(err) => tracing::debug!(error = %err, "tracker announce 任务异常终止"),
+            match self.announce_one(&url, params).await {
+                Ok(response) => {
+                    // 成功即清除该 tracker 的退避记录。
+                    self.backoff.remove(&url);
+                    self.current = index;
+                    return Some((index, response));
+                }
+                Err(()) => {
+                    if respect_backoff {
+                        self.record_failure(&url, now);
+                    } else {
+                        tracing::debug!(tracker = %url, "tracker 控制 announce 失败");
+                    }
+                }
+            }
         }
+        None
     }
-    (peers, any_ok, min_interval)
+
+    /// 全部 tracker 中最早结束退避的时刻（用于全在退避期时等待）。
+    fn earliest_retry(&self) -> Option<Instant> {
+        self.backoff.values().map(|state| state.next_allowed).min()
+    }
+
+    /// 由响应 interval 与覆盖设置得到下次 announce 间隔。
+    fn interval_of(&self, response: &crate::tracker::AnnounceResponse) -> Duration {
+        self.interval_override
+            .unwrap_or_else(|| Duration::from_secs(response.interval))
+    }
 }
 
 /// tracker 任务：started → 周期 announce →（可选）completed → stopped。
+///
+/// M16（BEP 12）：按 `tiers` 层顺序尝试 tracker，层内轮换；失败的 tracker 独立指数退避并
+/// 切换到下一个可用的 tracker/层。首轮全部失败时上报 [`TrackerEvent::AllFailed`]（保持
+/// 「无候选且无 tracker」立即失败的行为）；周期阶段全部 tracker 暂时不可用时等待最早退避
+/// 结束再试、不退出（退避后可恢复）。
+#[allow(clippy::too_many_arguments)]
 async fn tracker_task(
-    trackers: Vec<String>,
+    tiers: Vec<Vec<String>>,
     mut params: AnnounceParams,
     announce_timeout: Duration,
     interval_override: Option<Duration>,
+    retry_initial: Duration,
+    retry_max: Duration,
     mut cmd_rx: mpsc::Receiver<TrackerCommand>,
     event_tx: mpsc::UnboundedSender<TrackerEvent>,
 ) {
@@ -1456,23 +1586,30 @@ async fn tracker_task(
         let _ = event_tx.send(TrackerEvent::AllFailed);
         return;
     };
+    let mut pool = TrackerPool::new(
+        client,
+        tiers,
+        announce_timeout,
+        interval_override,
+        retry_initial,
+        retry_max,
+    );
 
-    // 首轮：event=started。
+    // 首轮：event=started；按层顺序尝试直到某个 tracker 成功，全部失败则上报 AllFailed。
     params.event = Some(AnnounceEvent::Started);
-    let (peers, any_ok, min_interval) =
-        announce_round(&client, &trackers, &params, announce_timeout).await;
-    let _ = event_tx.send(TrackerEvent::Peers(peers));
-    if !any_ok {
+    let Some((_, response)) = pool.try_announce(0, &params, true).await else {
+        let _ = event_tx.send(TrackerEvent::Peers(Vec::new()));
         let _ = event_tx.send(TrackerEvent::AllFailed);
         return;
-    }
-    let interval = interval_override
-        .unwrap_or_else(|| Duration::from_secs(min_interval.unwrap_or(tracker::DEFAULT_INTERVAL)));
+    };
+    params.event = None;
+    let mut next_announce = Instant::now() + pool.interval_of(&response);
+    let _ = event_tx.send(TrackerEvent::Peers(response.peers));
 
     // 周期 announce（不带 event），直到收到 Stop。
     let mut completed = false;
     loop {
-        let sleep = tokio::time::sleep(interval);
+        let sleep = tokio::time::sleep_until(tokio::time::Instant::from_std(next_announce));
         tokio::pin!(sleep);
         tokio::select! {
             cmd = cmd_rx.recv() => {
@@ -1480,9 +1617,11 @@ async fn tracker_task(
                     Some(TrackerCommand::Completed) => {
                         // 做种模式：下载完成只发一次 completed，之后继续周期 announce。
                         params.event = Some(AnnounceEvent::Completed);
-                        let (peers, _, _) =
-                            announce_round(&client, &trackers, &params, announce_timeout).await;
-                        let _ = event_tx.send(TrackerEvent::Peers(peers));
+                        if let Some((_, response)) =
+                            pool.try_announce(pool.current, &params, false).await
+                        {
+                            let _ = event_tx.send(TrackerEvent::Peers(response.peers));
+                        }
                         params.event = None;
                     }
                     Some(TrackerCommand::Stop { completed: done }) => {
@@ -1494,12 +1633,18 @@ async fn tracker_task(
             }
             _ = &mut sleep => {
                 params.event = None;
-                let (peers, any_ok, _) =
-                    announce_round(&client, &trackers, &params, announce_timeout).await;
-                let _ = event_tx.send(TrackerEvent::Peers(peers));
-                if !any_ok {
-                    let _ = event_tx.send(TrackerEvent::AllFailed);
-                    return;
+                match pool.try_announce(pool.current, &params, true).await {
+                    Some((_, response)) => {
+                        next_announce = Instant::now() + pool.interval_of(&response);
+                        let _ = event_tx.send(TrackerEvent::Peers(response.peers));
+                    }
+                    None => {
+                        // 周期阶段当前 tracker 不可用且其余 tracker 均在退避：等待最早可重试时刻，
+                        // 不退出（退避结束后自动恢复）。
+                        let now = Instant::now();
+                        let earliest = pool.earliest_retry().unwrap_or(now + pool.retry_initial);
+                        next_announce = earliest.max(now + Duration::from_millis(1));
+                    }
                 }
             }
         }
@@ -1508,10 +1653,10 @@ async fn tracker_task(
     // 收尾：完成时先 completed，再 stopped（尽力而为，不向主循环报错）。
     if completed {
         params.event = Some(AnnounceEvent::Completed);
-        let _ = announce_round(&client, &trackers, &params, announce_timeout).await;
+        let _ = pool.try_announce(pool.current, &params, false).await;
     }
     params.event = Some(AnnounceEvent::Stopped);
-    let _ = announce_round(&client, &trackers, &params, announce_timeout).await;
+    let _ = pool.try_announce(pool.current, &params, false).await;
 }
 
 #[cfg(test)]
@@ -1555,6 +1700,7 @@ mod tests {
                 offset: 0,
             }],
             trackers: Vec::new(),
+            tracker_tiers: Vec::new(),
             private: false,
         }
     }
@@ -1591,6 +1737,7 @@ mod tests {
                 },
             ],
             trackers: Vec::new(),
+            tracker_tiers: Vec::new(),
             private: false,
         }
     }
@@ -1896,6 +2043,8 @@ mod tests {
             initial_backoff: Duration::from_millis(20),
             max_backoff: Duration::from_millis(100),
             announce_timeout: Duration::from_secs(2),
+            tracker_retry_initial: Duration::from_millis(50),
+            tracker_retry_max: Duration::from_millis(200),
             ..EngineConfig::default()
         }
     }
@@ -3117,6 +3266,7 @@ mod tests {
                 },
             ],
             trackers: Vec::new(),
+            tracker_tiers: Vec::new(),
             private: false,
         }
     }
@@ -3150,6 +3300,7 @@ mod tests {
                 },
             ],
             trackers: Vec::new(),
+            tracker_tiers: Vec::new(),
             private: false,
         }
     }
@@ -3414,5 +3565,205 @@ mod tests {
             .expect("做种退出超时")
             .expect("任务不应 panic")
             .expect("做种被取消应返回 Ok");
+    }
+
+    // ---------- M16 多 tracker tier（BEP 12） ----------
+
+    /// 可切换成功/失败的 mock tracker：`fail` 为 true 时返回 HTTP 500。
+    async fn spawn_switchable_tracker(
+        peers: Vec<SocketAddr>,
+        interval: i64,
+    ) -> (
+        String,
+        Arc<Mutex<Vec<String>>>,
+        Arc<std::sync::atomic::AtomicBool>,
+    ) {
+        let mut compact: Vec<u8> = Vec::new();
+        for peer in peers {
+            if let SocketAddr::V4(v4) = peer {
+                compact.extend_from_slice(&v4.ip().octets());
+                compact.extend_from_slice(&v4.port().to_be_bytes());
+            }
+        }
+        let body = Node::dict(vec![
+            ("interval", Node::integer(interval)),
+            ("peers", Node::bytes(compact)),
+        ])
+        .encode();
+        let recorded: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let fail = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let handler_recorded = Arc::clone(&recorded);
+        let handler_fail = Arc::clone(&fail);
+        let app = axum::Router::new().route(
+            "/announce",
+            axum::routing::get(move |uri: axum::http::Uri| {
+                let recorded = Arc::clone(&handler_recorded);
+                let fail = Arc::clone(&handler_fail);
+                let body = body.clone();
+                async move {
+                    if let Ok(mut guard) = recorded.lock() {
+                        guard.push(uri.query().unwrap_or("").to_string());
+                    }
+                    if fail.load(std::sync::atomic::Ordering::Relaxed) {
+                        return Err(axum::http::StatusCode::INTERNAL_SERVER_ERROR);
+                    }
+                    Ok(body)
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("绑定 switchable tracker 失败");
+        let addr = listener.local_addr().expect("获取地址失败");
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (format!("http://{addr}/announce"), recorded, fail)
+    }
+
+    /// 始终返回 HTTP 500 的 mock tracker（用于首层失败）。
+    async fn spawn_http_error_tracker() -> (String, Arc<Mutex<Vec<String>>>) {
+        let (url, recorded, fail) = spawn_switchable_tracker(Vec::new(), 1800).await;
+        fail.store(true, std::sync::atomic::Ordering::Relaxed);
+        (url, recorded)
+    }
+
+    /// 轮询等待条件成立（最多 `timeout`）。
+    async fn wait_until(mut cond: impl FnMut() -> bool, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if cond() {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn tracker_tiers_fall_back_to_next_tier_when_first_fails() {
+        let data = sample_data(1000);
+        let mut meta = make_metainfo(16384, &data);
+        let (seeder_addr, _seeder_stats) = spawn_mock_seeder(
+            meta.clone(),
+            Arc::new(data.clone()),
+            MockBehavior::default(),
+        )
+        .await;
+        let (ok_url, ok_recorded) = spawn_mock_tracker(vec![seeder_addr], 1800).await;
+        let (bad_url, bad_recorded) = spawn_http_error_tracker().await;
+        meta.trackers = vec![bad_url.clone(), ok_url.clone()];
+        meta.tracker_tiers = vec![vec![bad_url], vec![ok_url]];
+
+        let dir = tempfile::tempdir().expect("创建临时目录失败");
+        let stats = run_engine(meta, dir.path(), test_config(Vec::new()))
+            .await
+            .expect("首层失败后应切换次层成功下载");
+        assert_eq!(stats.downloaded_pieces, 1);
+        assert_eq!(
+            std::fs::read(dir.path().join("file.bin")).expect("读回文件失败"),
+            data
+        );
+        assert!(
+            bad_recorded
+                .lock()
+                .expect("锁")
+                .iter()
+                .any(|q| event_of(q).as_deref() == Some("started")),
+            "首层 tracker 应先被尝试"
+        );
+        let ok_queries = ok_recorded.lock().expect("锁").clone();
+        assert!(
+            ok_queries
+                .iter()
+                .any(|q| event_of(q).as_deref() == Some("started")),
+            "次层 tracker 应接手 started：{ok_queries:?}"
+        );
+        assert!(
+            ok_queries
+                .iter()
+                .any(|q| { matches!(event_of(q).as_deref(), Some("completed") | Some("stopped")) }),
+            "后续控制事件应走次层 tracker：{ok_queries:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn tracker_rotates_within_tier_and_recovers_after_backoff() {
+        let data = sample_data(1000);
+        let mut meta = make_metainfo(16384, &data);
+        let (url_a, rec_a, fail_a) = spawn_switchable_tracker(Vec::new(), 1800).await;
+        let (url_b, rec_b, fail_b) = spawn_switchable_tracker(Vec::new(), 1800).await;
+        meta.trackers = vec![url_a.clone(), url_b.clone()];
+        meta.tracker_tiers = vec![vec![url_a, url_b]];
+        let dir = tempfile::tempdir().expect("创建临时目录失败");
+        let mut config = test_config(Vec::new());
+        config.announce_interval_override = Some(Duration::from_millis(30));
+        config.tracker_retry_initial = Duration::from_millis(80);
+        config.tracker_retry_max = Duration::from_millis(160);
+        let engine = TorrentEngine::new(meta, dir.path(), config)
+            .await
+            .expect("创建引擎失败");
+        let cancel = CancellationToken::new();
+        let run_cancel = cancel.clone();
+        let run_task = tokio::spawn(async move { engine.run(run_cancel).await });
+
+        // 首轮使用层内第一个 tracker A。
+        assert!(
+            wait_until(
+                || rec_a
+                    .lock()
+                    .expect("锁")
+                    .iter()
+                    .any(|q| event_of(q).as_deref() == Some("started")),
+                Duration::from_secs(2),
+            )
+            .await,
+            "A 应收到 started"
+        );
+
+        // A 失败 → 同层轮换到 B 成功。
+        fail_a.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(
+            wait_until(
+                || rec_b
+                    .lock()
+                    .expect("锁")
+                    .iter()
+                    .any(|q| event_of(q).is_none()),
+                Duration::from_secs(2),
+            )
+            .await,
+            "A 失败后应轮换到同层 B 做周期 announce"
+        );
+
+        // B 也失败、A 恢复：A 退避到期后应恢复被使用。
+        fail_b.store(true, std::sync::atomic::Ordering::Relaxed);
+        fail_a.store(false, std::sync::atomic::Ordering::Relaxed);
+        assert!(
+            wait_until(
+                || rec_a
+                    .lock()
+                    .expect("锁")
+                    .iter()
+                    .filter(|q| event_of(q).is_none())
+                    .count()
+                    >= 1,
+                Duration::from_secs(3),
+            )
+            .await,
+            "A 退避结束后应恢复周期 announce"
+        );
+
+        cancel.cancel();
+        let result = tokio::time::timeout(Duration::from_secs(5), run_task)
+            .await
+            .expect("取消后应尽快返回")
+            .expect("任务不应 panic");
+        assert!(
+            matches!(result, Err(EngineError::Cancelled)),
+            "实际：{result:?}"
+        );
     }
 }

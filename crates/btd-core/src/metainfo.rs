@@ -76,6 +76,10 @@ pub struct Metainfo {
     pub files: Vec<FileEntry>,
     /// 展平、去重、保留首次出现顺序的 tracker URL 列表；可为空。
     pub trackers: Vec<String>,
+    /// 保留 BEP 12 的 `announce-list` 层级结构（M16）：外层按尝试顺序，内层为同层轮换的
+    /// tracker 列表；`announce` 总位于第一层最前，同一 URL 只保留首次出现的层。
+    /// 无 tracker 时为空。
+    pub tracker_tiers: Vec<Vec<String>>,
     /// 是否私有 torrent（`info.private == 1`）。
     pub private: bool,
 }
@@ -264,7 +268,7 @@ pub fn from_bytes(input: &[u8]) -> crate::Result<Metainfo> {
         }
         .into());
     }
-    let trackers = parse_trackers(&root)?;
+    let (trackers, tracker_tiers) = parse_trackers(&root)?;
     // 仅当 info.private 是整数 1 时视为私有；其它取值（含缺失、非整数）一律为 false。
     let private = matches!(info.get(b"private"), Some(node) if node.as_integer() == Some(1));
 
@@ -278,6 +282,7 @@ pub fn from_bytes(input: &[u8]) -> crate::Result<Metainfo> {
         is_single_file,
         files,
         trackers,
+        tracker_tiers,
         private,
     })
 }
@@ -499,28 +504,54 @@ fn parse_layout(info: &Node, name: &str) -> Result<(bool, Vec<FileEntry>, u64), 
     }
 }
 
-/// 展平、去重并保留首次出现顺序地解析 tracker 列表（`announce` 在前，随后是 `announce-list`）。
-fn parse_trackers(root: &Node) -> Result<Vec<String>, Error> {
+/// 解析 tracker：返回（展平去重的列表，BEP 12 保留层级的 `tracker_tiers`）。
+///
+/// 展平列表保持原顺序（`announce` 在前，随后是 `announce-list`）；层级结构外层按尝试顺序，
+/// 内层为同层列表，同一 URL 只保留首次出现的层；`announce` 总在第一层最前（M16）。
+fn parse_trackers(root: &Node) -> Result<(Vec<String>, Vec<Vec<String>>), Error> {
     let mut trackers: Vec<String> = Vec::new();
+    let mut tiers: Vec<Vec<String>> = Vec::new();
+    let mut seen_in_tiers: HashSet<String> = HashSet::new();
+    let mut announce: Option<String> = None;
     if let Some(node) = root.get(b"announce") {
         let url = tracker_string(node)?;
+        announce = Some(url.to_string());
         push_unique(&mut trackers, url);
     }
     if let Some(node) = root.get(b"announce-list") {
-        let tiers = node.as_list().ok_or(Error::InvalidTracker {
+        let list = node.as_list().ok_or(Error::InvalidTracker {
             reason: "announce-list 必须是列表",
         })?;
-        for tier in tiers {
-            let tier = tier.as_list().ok_or(Error::InvalidTracker {
+        for tier_node in list {
+            let tier = tier_node.as_list().ok_or(Error::InvalidTracker {
                 reason: "announce-list 的每一项必须是列表",
             })?;
-            for node in tier {
-                let url = tracker_string(node)?;
+            let mut tier_urls = Vec::new();
+            for item in tier {
+                let url = tracker_string(item)?;
                 push_unique(&mut trackers, url);
+                if seen_in_tiers.insert(url.to_string()) {
+                    tier_urls.push(url.to_string());
+                }
+            }
+            if !tier_urls.is_empty() {
+                tiers.push(tier_urls);
             }
         }
     }
-    Ok(trackers)
+    // `announce` 作为第一层的第一项（若已在其它层则移到第一层最前）。
+    if let Some(announce) = announce {
+        for tier in &mut tiers {
+            tier.retain(|url| *url != announce);
+        }
+        tiers.retain(|tier| !tier.is_empty());
+        if let Some(first) = tiers.first_mut() {
+            first.insert(0, announce);
+        } else {
+            tiers.push(vec![announce]);
+        }
+    }
+    Ok((trackers, tiers))
 }
 
 /// 校验单个 tracker 节点：必须是合法 UTF-8 的非空字节串。
@@ -1379,6 +1410,56 @@ mod tests {
                 "http://b.invalid/announce".to_string(),
                 "http://c.invalid/announce".to_string(),
             ]
+        );
+    }
+
+    #[test]
+    fn tracker_tiers_preserve_announce_list_structure() {
+        let root = Node::dict(vec![
+            ("announce", Node::bytes("http://a.invalid/announce")),
+            (
+                "announce-list",
+                Node::list(vec![
+                    Node::list(vec![
+                        Node::bytes("http://b.invalid/announce"),
+                        Node::bytes("http://c.invalid/announce"),
+                    ]),
+                    Node::list(vec![
+                        Node::bytes("http://a.invalid/announce"),
+                        Node::bytes("http://b.invalid/announce"),
+                        Node::bytes("http://d.invalid/announce"),
+                    ]),
+                ]),
+            ),
+            ("info", single_info("a.bin", 1000, 16384, 1)),
+        ]);
+        let m = from_bytes(&root.encode()).expect("应解析成功");
+        // announce 移到第一层最前；同 URL 只保留首次出现的层；空层忽略。
+        assert_eq!(
+            m.tracker_tiers,
+            vec![
+                vec![
+                    "http://a.invalid/announce".to_string(),
+                    "http://b.invalid/announce".to_string(),
+                    "http://c.invalid/announce".to_string(),
+                ],
+                vec!["http://d.invalid/announce".to_string()],
+            ]
+        );
+        let single = Node::dict(vec![
+            ("announce", Node::bytes("http://x.invalid/announce")),
+            ("info", single_info("a.bin", 1000, 16384, 1)),
+        ]);
+        assert_eq!(
+            from_bytes(&single.encode()).expect("解析").tracker_tiers,
+            vec![vec!["http://x.invalid/announce".to_string()]]
+        );
+        let none = Node::dict(vec![("info", single_info("a.bin", 1000, 16384, 1))]);
+        assert!(
+            from_bytes(&none.encode())
+                .expect("解析")
+                .tracker_tiers
+                .is_empty()
         );
     }
 

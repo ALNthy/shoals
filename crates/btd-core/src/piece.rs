@@ -795,6 +795,7 @@ mod tests {
                 offset: 0,
             }],
             trackers: Vec::new(),
+            tracker_tiers: Vec::new(),
             private: false,
         }
     }
