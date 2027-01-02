@@ -2,7 +2,7 @@
 
 > 状态：定稿（2027-01-01）。后续所有实现（人工或 AI）以本文件为准。
 > 规范有歧义时：先列问题，不要自行假设。
-> 变更记录：2027-01-01 初版（M0–M3 详细任务单；M4+ 先列验收标准）；2027-01-01 项目名定为 shoals（同步目录树根名）；2027-01-01 v0.5 验收：M0–M10 全部实现并通过验收（fmt/clippy/test/前端类型检查与构建/rqbit 互通 6 项）；2027-01-01 新增 §9 后续路线图（v0.6–v1.0，M11–M35，规划）；2027-01-02 补 M26 详细任务单（磁盘批处理/读缓存、SHA-1 移出主循环、消息解析减拷贝、criterion 基准与 soak，新增 dev 依赖 criterion）；2027-01-02 M26 完成（基准对比与 soak 记录见 docs/benchmarks.md）；2027-01-02 补 M27 详细任务单（serve 状态目录、可选 TOML 配置文件、重启恢复与 fastresume 统一到状态目录，新增 toml 依赖）；2027-01-02 M27 完成；2027-01-02 补 M28 详细任务单（qBittorrent 风格 Web UI、深色主题、zh/en i18n、Playwright E2E 与详情 peers/trackers DTO 扩展；按用户要求放开前端 UI 组件库/状态管理库约束，选用 naive-ui + pinia；新增 dev 依赖 @playwright/test）；2027-01-02 M28 完成；2027-01-02 M28 适配：新版「海雾浅滩」UI（侧栏品牌/连接状态、传输总览 TransferSummary、文件类型徽标）与全局传输统计 API（`GET /api/v1/transfer` + SSE `transfer` 事件）；2027-01-02 M28 适配：网页添加 BT 链接（`POST /api/v1/torrents` JSON `{"link"}` 支持 magnet 与 http(s) `.torrent`、添加对话框；`btd` 新增直接依赖 `reqwest`（同版本，无新 crate））；2027-01-02 M28 适配：magnet 元数据获取支持 `udp://` tracker 与 DHT（`dht::lookup_peers`、`MagnetOptions.dht`），`btd serve` 默认启用 DHT（`--no-dht`/`--dht-bootstrap`、配置 `dht`/`dht_bootstrap`、每个 torrent 接入 `EngineConfig.dht`），CLI magnet 启用 DHT 时同样使用；2027-01-02 补 M29 详细任务单（远程访问 `--bind`、访问令牌鉴权（API/SSE/静态资源）、Origin/CSRF、每 IP 限流与安全文档；不新增依赖）；2027-01-02 M29 完成；2027-01-02 M28 适配：DHT 并行迭代查找与早退收集、magnet 元数据并发拉取（最多 16 peer，单 peer 连接/握手 5 s/请求 10 s）、serve DHT 请求超时 1 s；2027-01-02 补 M30 详细任务单（fuzz 目标、威胁用例、cargo audit CI、资源上限审计文档；主 workspace 不新增依赖，新增独立 fuzz/ crate 与 CI audit/fuzz job）；2027-01-02 M30 完成；2027-01-02 补 M31 详细任务单（`--json` 覆盖 probe/download/doctor、`btd doctor` 诊断、download `--skip`/`--high` 与帮助分组、输出约定统一；无新增依赖）；2027-01-02 M31 完成。
+> 变更记录：2027-01-01 初版（M0–M3 详细任务单；M4+ 先列验收标准）；2027-01-01 项目名定为 shoals（同步目录树根名）；2027-01-01 v0.5 验收：M0–M10 全部实现并通过验收（fmt/clippy/test/前端类型检查与构建/rqbit 互通 6 项）；2027-01-01 新增 §9 后续路线图（v0.6–v1.0，M11–M35，规划）；2027-01-02 补 M26 详细任务单（磁盘批处理/读缓存、SHA-1 移出主循环、消息解析减拷贝、criterion 基准与 soak，新增 dev 依赖 criterion）；2027-01-02 M26 完成（基准对比与 soak 记录见 docs/benchmarks.md）；2027-01-02 补 M27 详细任务单（serve 状态目录、可选 TOML 配置文件、重启恢复与 fastresume 统一到状态目录，新增 toml 依赖）；2027-01-02 M27 完成；2027-01-02 补 M28 详细任务单（qBittorrent 风格 Web UI、深色主题、zh/en i18n、Playwright E2E 与详情 peers/trackers DTO 扩展；按用户要求放开前端 UI 组件库/状态管理库约束，选用 naive-ui + pinia；新增 dev 依赖 @playwright/test）；2027-01-02 M28 完成；2027-01-02 M28 适配：新版「海雾浅滩」UI（侧栏品牌/连接状态、传输总览 TransferSummary、文件类型徽标）与全局传输统计 API（`GET /api/v1/transfer` + SSE `transfer` 事件）；2027-01-02 M28 适配：网页添加 BT 链接（`POST /api/v1/torrents` JSON `{"link"}` 支持 magnet 与 http(s) `.torrent`、添加对话框；`btd` 新增直接依赖 `reqwest`（同版本，无新 crate））；2027-01-02 M28 适配：magnet 元数据获取支持 `udp://` tracker 与 DHT（`dht::lookup_peers`、`MagnetOptions.dht`），`btd serve` 默认启用 DHT（`--no-dht`/`--dht-bootstrap`、配置 `dht`/`dht_bootstrap`、每个 torrent 接入 `EngineConfig.dht`），CLI magnet 启用 DHT 时同样使用；2027-01-02 补 M29 详细任务单（远程访问 `--bind`、访问令牌鉴权（API/SSE/静态资源）、Origin/CSRF、每 IP 限流与安全文档；不新增依赖）；2027-01-02 M29 完成；2027-01-02 M28 适配：DHT 并行迭代查找与早退收集、magnet 元数据并发拉取（最多 16 peer，单 peer 连接/握手 5 s/请求 10 s）、serve DHT 请求超时 1 s；2027-01-02 补 M30 详细任务单（fuzz 目标、威胁用例、cargo audit CI、资源上限审计文档；主 workspace 不新增依赖，新增独立 fuzz/ crate 与 CI audit/fuzz job）；2027-01-02 M30 完成；2027-01-02 补 M31 详细任务单（`--json` 覆盖 probe/download/doctor、`btd doctor` 诊断、download `--skip`/`--high` 与帮助分组、输出约定统一；无新增依赖）；2027-01-02 M31 完成；2027-01-02 补 M32 详细任务单（`/api/v1` 定稿：DTO/SSE/错误码表、版本化与弃用策略、CLI 输出与 JSON 稳定承诺、契约测试；无新增依赖）；2027-01-02 M32 完成。
 
 ## 0. 一页概览
 
@@ -71,7 +71,7 @@
 | M9 | magnet（BEP 9/10） | 2–3 天 | 仅验收标准 |
 | M10 | DHT + UDP tracker + PEX | 4–6 天 | 仅验收标准 |
 
-> 实现状态（2027-01-02）：M0–M10 已全部实现并通过 v0.5 验收（`cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`、`web` 的 `vue-tsc --noEmit` + `npm run build`、ignored 的 rqbit 互通测试 6 项全部通过）；2027-01-01 M11（pause/resume）、M12（守护进程做种，含 `--no-seed`）、M13（文件选择/优先级/顺序下载）、M14（限速）、M15（队列与并发上限）、M16（多 tracker tier）、M17（断点缓存 fastresume）、M18（IPv6 与通告地址）、M19（Fast 扩展）、M20（LSD 与端口映射）、M21（web seed）、2027-01-02 M22（SOCKS5 代理）、M23（BEP 52 v2/hybrid）、M24（MSE 加密）、M25（uTP）、M26（性能与磁盘 I/O）、2027-01-02 M27（配置与会话持久化）、M28（Web UI 完善：qBittorrent 风格、naive-ui + pinia、深色主题、中文/English i18n、Playwright E2E）、2027-01-02 M29（远程访问与鉴权：`--bind`、访问令牌、Origin/CSRF、每 IP 限流与安全文档）已完成并通过验收（同上命令 + rqbit 互通 8 项 + M26 基准对比记录于 `docs/benchmarks.md` 与 ignored 大种/并发/soak 压测 + `web` 的 `npm run e2e`；v0.6、v0.7 与 v0.8 已完成，2027-01-02 M30（安全加固与 fuzz：storage 符号链接防护、serve 入站并发上限 256 与有界入站队列 64、威胁用例与 `fuzz_smoke`、fuzz/ 7 个目标、CI audit/fuzz job、docs/security.md）已完成并通过验收（同上命令 + 本地 cargo audit 因网络无法访问 github.com 拉取 advisory-db 未执行、由 CI audit job 覆盖；2027-01-02 M31（CLI 完善与诊断：`probe`/`download`/`doctor` 的 `--json`、`btd doctor` 环境/端口/网络诊断、`download` `--skip`/`--high` 文件选择与 `--help` 分组、输出约定统一）已完成并通过验收（同上命令）；v0.9 已完成（M27–M31））；后续规划见 §9 路线图（v0.6–v1.0）。
+> 实现状态（2027-01-02）：M0–M10 已全部实现并通过 v0.5 验收（`cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`、`web` 的 `vue-tsc --noEmit` + `npm run build`、ignored 的 rqbit 互通测试 6 项全部通过）；2027-01-01 M11（pause/resume）、M12（守护进程做种，含 `--no-seed`）、M13（文件选择/优先级/顺序下载）、M14（限速）、M15（队列与并发上限）、M16（多 tracker tier）、M17（断点缓存 fastresume）、M18（IPv6 与通告地址）、M19（Fast 扩展）、M20（LSD 与端口映射）、M21（web seed）、2027-01-02 M22（SOCKS5 代理）、M23（BEP 52 v2/hybrid）、M24（MSE 加密）、M25（uTP）、M26（性能与磁盘 I/O）、2027-01-02 M27（配置与会话持久化）、M28（Web UI 完善：qBittorrent 风格、naive-ui + pinia、深色主题、中文/English i18n、Playwright E2E）、2027-01-02 M29（远程访问与鉴权：`--bind`、访问令牌、Origin/CSRF、每 IP 限流与安全文档）已完成并通过验收（同上命令 + rqbit 互通 8 项 + M26 基准对比记录于 `docs/benchmarks.md` 与 ignored 大种/并发/soak 压测 + `web` 的 `npm run e2e`；v0.6、v0.7 与 v0.8 已完成，2027-01-02 M30（安全加固与 fuzz：storage 符号链接防护、serve 入站并发上限 256 与有界入站队列 64、威胁用例与 `fuzz_smoke`、fuzz/ 7 个目标、CI audit/fuzz job、docs/security.md）已完成并通过验收（同上命令 + 本地 cargo audit 因网络无法访问 github.com 拉取 advisory-db 未执行、由 CI audit job 覆盖；2027-01-02 M31（CLI 完善与诊断：`probe`/`download`/`doctor` 的 `--json`、`btd doctor` 环境/端口/网络诊断、`download` `--skip`/`--high` 文件选择与 `--help` 分组、输出约定统一）已完成并通过验收（同上命令）；2027-01-02 M32（API 与输出稳定：`docs/api.md` 定稿 `/api/v1` DTO/SSE/错误码/版本化与弃用策略、CLI 输出与 JSON 稳定承诺、字段集合快照与文档一致性契约测试）已完成并通过验收（含 `web` 的 `npm run e2e` 6/6）；v0.9 已完成（M27–M31），v1.0 进行中（M32 已完成））；后续规划见 §9 路线图（v0.6–v1.0）。
 
 估算假设：熟悉 Rust、每天 4–6 小时、含测试；仅作相对参考。
 
@@ -884,6 +884,22 @@ Have: 0-1
 - 已知限制（权威记录）：`doctor` 的 DHT 探测为尽力而为（仅 IPv4、任意合法 KRPC 响应视为可达、1.5 s 超时、默认 bootstrap 需外网）；`--out` 不存在时仅检查最近已存在祖先目录（不创建目录）；`web_dist` 相对当前工作目录检查（与 `btd serve` 默认一致）；`btd serve` 无 `--json`；`download` 路径匹配只认 `/` 连接的相对路径（不支持 torrent 目录名前缀或通配符）；`--sequential` 下 `--high` 不影响请求顺序（`--skip` 仍生效）；`doctor` 的端口测试与实际 `btd serve` 绑定地址在 IPv6/双栈场景可能不同（doctor 用 IPv4 0.0.0.0/127.0.0.1）；`--json` 的精确 schema 稳定性承诺与契约快照在 M32 定稿。
 - 验收命令：`cargo fmt --all --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo test --workspace`；`cd web && npm run typecheck && npm run build`；`cargo test -p btd --test rqbit_interop -- --ignored --test-threads=1`。
 
+### M32 任务单：API 与输出稳定（v1.0）
+
+- 依赖：不新增 Rust crate 或 npm 依赖。
+- 歧义点与裁决：
+  - **API 版本化与弃用策略**：主版本体现在路径前缀 `/api/v1`；`SessionInfo.version` 为软件 SemVer 版本（非 API 版本）。兼容变更（不升主版本）：新增可选字段/新增响应字段、新增错误码、新增 SSE 事件、新增 `state` 枚举值、放宽校验；破坏性变更（删除/重命名字段、改变字段类型或语义、改变错误码含义/状态码）：发布 `/api/v2`，`/api/v1` 至少再保留一个 minor 版本周期并在 `docs/api.md` 标注 `deprecated`，同步 CHANGELOG 与 `docs/api.md` 变更记录。客户端契约：忽略未知 JSON 字段、未知 SSE 事件、未知 `state` 值（前端对未知状态按通用态显示）。当前无已弃用端点/字段。
+  - **错误响应**：统一 `{code, message}`（`message` 为人类可读中文说明，不保证逐字稳定；`code` 为稳定契约）。错误码表（11 个）：`unauthorized`(401)、`forbidden`(403)、`rate_limited`(429)、`invalid_request`(400)、`invalid_torrent`(400)、`torrent_too_large`(413)、`duplicate_info_hash`(409)、`not_found`(404)、`invalid_state`(409)、`metadata_failed`(502/504)、`torrent_fetch_failed`(502/504)。
+  - **CLI 输出稳定承诺**：所有子命令的退出码（0 成功 / 1 可处理失败且 stderr 以 `error:` 开头 / 2 用法错误）与 stdout/stderr 分工为稳定契约；人类可读输出（`info` 快照、`peers` 文本、`probe` 文本、`download` 完成行 `Downloaded <name> (<bytes> bytes, <pieces> pieces) to <out>`、`doctor` 行 `[ok|warn|fail] <name>: <detail>`）由快照测试保护；`--json` schema（`info`/`peers`/`probe`/`download`/`doctor`）为稳定契约，兼容变更遵循与 HTTP API 相同的规则；`btd serve` 无 `--json`。字段清单与示例写入 `docs/api.md`「CLI 输出契约」。
+  - **契约测试（schema 快照）**：`serve::tests::api_contract_dto_field_sets_match_documented_schema` 对真实服务器的 `GET /session`、`GET /transfer`、`POST /torrents`/`GET /torrents`（摘要）、`GET /torrents/{id}`（详情与 `files` 项）及 404 错误体断言精确字段集合（排序后与内联快照相等）；`serve::tests::contract_docs_cover_dto_fields_error_codes_events_and_cli_json` 用 `include_str!("../../../docs/api.md")` 断言全部 DTO 字段名、错误码、SSE 事件名、CLI 子命令名与 CLI `--json` 字段名都在文档中（文档与实现一致），文档不得缺失；既有 CLI 快照测试保持人类可读输出。
+- 模块与接口：
+  - `docs/api.md`（新增）：概述（基址、鉴权、限流、Origin/Host、Content-Type）、版本化与弃用策略、端点表、DTO schema 表（`TorrentSummary` / `TorrentDetail` + `FileDto`/`TrackerDto`/`PeerDto` / `SessionInfo` / `TransferInfo` + `TorrentCounts` / 请求体）、错误响应与错误码表、SSE 事件表（`snapshot`/`transfer`/`added`/`completed`/`error`/`removed`/`paused`/`resumed` 与载荷）、CLI 输出契约（退出码、人类可读格式、`--json` 字段表与示例）、文档变更记录。
+  - `crates/btd/src/serve.rs`（tests 追加契约测试，无生产代码改动）。
+  - `README.md`：链接 `docs/api.md`（API 与输出契约）。
+- 测试：上述两项契约测试；既有测试与快照全部不回归；`vue-tsc`/build/E2E 不受影响（无前端改动，但 README 提到契约）。
+- 已知限制（权威记录）：`message` 文本与人类可读输出的具体措辞不作为机器解析契约（仅结构/前缀/字段与退出码稳定）；错误码 `message` 为中文；`docs/api.md` 记录的是当前实现的完整契约，未定义 OpenAPI/JSON Schema 机器可读文件（契约测试以字段集合快照 + 文档关键字检查代替）；`/api/v1` 与静态资源/SSE 共用鉴权与限流；前端对未知 `state` 值的通用显示尚未专门测试。
+- 验收命令：`cargo fmt --all --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo test --workspace`；`cd web && npm run typecheck && npm run build && npm run e2e`；`cargo test -p btd --test rqbit_interop -- --ignored --test-threads=1`。
+
 ## 7. 主要风险
 
 - `info_hash` 取错字节 → M1 固定向量 + 独立实现交叉核对。
@@ -998,7 +1014,7 @@ Have: 0-1
 
 #### v1.0 稳定与发布（M32–M35，约 8–13 天）
 
-- **M32 API 与输出稳定**（1–2 天）
+- **M32 API 与输出稳定**（1–2 天，2027-01-02 已完成）
   - 范围：`/api/v1` 定稿（DTO/SSE schema、错误码表、版本化与弃用策略）；CLI 人类可读输出与 JSON 稳定承诺。
   - 验收：契约测试（schema 快照）；文档与实现一致。
 - **M33 发布工程**（2–3 天）

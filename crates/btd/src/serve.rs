@@ -8159,4 +8159,281 @@ mod tests {
         assert_eq!(response.status(), 200);
         server.stop().await;
     }
+
+    // ---------- M32：API 与 CLI 输出契约（schema 快照 + 文档一致性） ----------
+
+    /// 收集 JSON 对象的字段名（排序）。
+    fn sorted_keys(value: &serde_json::Value) -> Vec<String> {
+        let mut keys: Vec<String> = value
+            .as_object()
+            .expect("应为 JSON 对象")
+            .keys()
+            .cloned()
+            .collect();
+        keys.sort();
+        keys
+    }
+
+    #[tokio::test]
+    async fn api_contract_dto_field_sets_match_documented_schema() {
+        let server = start_test_server().await;
+        let client = reqwest::Client::new();
+        // 预置完整数据并上传一个 torrent，使摘要/详情字段齐全。
+        let data = sample_data(1000, 91);
+        std::fs::write(server.out_dir.path().join("contract.bin"), &data).expect("写入失败");
+        let torrent = build_torrent("contract.bin", &data, 16384);
+        let created: serde_json::Value = upload(&client, &server.base, &torrent)
+            .await
+            .json()
+            .await
+            .expect("JSON 解析失败");
+        let id = created["id"].as_u64().expect("应有 id");
+        assert_eq!(
+            wait_for_state(&client, &server.base, id, "seeding").await["state"],
+            "seeding"
+        );
+
+        let session: serde_json::Value = client
+            .get(format!("{}/api/v1/session", server.base))
+            .send()
+            .await
+            .expect("请求失败")
+            .json()
+            .await
+            .expect("JSON 解析失败");
+        assert_eq!(
+            sorted_keys(&session),
+            [
+                "default_out_dir",
+                "max_active_downloads",
+                "max_active_seeds",
+                "max_down_bps",
+                "max_up_bps",
+                "version"
+            ]
+        );
+
+        let transfer: serde_json::Value = client
+            .get(format!("{}/api/v1/transfer", server.base))
+            .send()
+            .await
+            .expect("请求失败")
+            .json()
+            .await
+            .expect("JSON 解析失败");
+        assert_eq!(
+            sorted_keys(&transfer),
+            [
+                "connections",
+                "counts",
+                "down_bps",
+                "downloaded_bytes",
+                "max_active_downloads",
+                "max_active_seeds",
+                "max_down_bps",
+                "max_up_bps",
+                "up_bps",
+                "uploaded_bytes"
+            ]
+        );
+        assert_eq!(
+            sorted_keys(&transfer["counts"]),
+            [
+                "all",
+                "done",
+                "downloading",
+                "error",
+                "paused",
+                "queued",
+                "seeding",
+                "verifying"
+            ]
+        );
+
+        let summary_keys = [
+            "down_bps",
+            "downloaded_bytes",
+            "error",
+            "id",
+            "info_hash",
+            "name",
+            "peers",
+            "progress",
+            "state",
+            "total_bytes",
+            "up_bps",
+        ];
+        assert_eq!(sorted_keys(&created), summary_keys);
+        let list: serde_json::Value = client
+            .get(format!("{}/api/v1/torrents", server.base))
+            .send()
+            .await
+            .expect("请求失败")
+            .json()
+            .await
+            .expect("JSON 解析失败");
+        let first = &list.as_array().expect("应为数组")[0];
+        assert_eq!(sorted_keys(first), summary_keys);
+
+        let detail: serde_json::Value = client
+            .get(format!("{}/api/v1/torrents/{id}", server.base))
+            .send()
+            .await
+            .expect("请求失败")
+            .json()
+            .await
+            .expect("JSON 解析失败");
+        let mut detail_keys: Vec<String> = summary_keys.iter().map(|k| k.to_string()).collect();
+        detail_keys.extend(
+            [
+                "files",
+                "max_down_bps",
+                "max_up_bps",
+                "out_dir",
+                "peer_list",
+                "trackers",
+            ]
+            .iter()
+            .map(|k| k.to_string()),
+        );
+        detail_keys.sort();
+        assert_eq!(sorted_keys(&detail), detail_keys);
+        let file = &detail["files"][0];
+        assert_eq!(sorted_keys(file), ["length", "path", "priority"]);
+
+        // 错误响应统一为 {code, message}。
+        let response = client
+            .get(format!("{}/api/v1/torrents/999999", server.base))
+            .send()
+            .await
+            .expect("请求失败");
+        assert_eq!(response.status(), 404);
+        let body: serde_json::Value = response.json().await.expect("JSON 解析失败");
+        assert_eq!(sorted_keys(&body), ["code", "message"]);
+        assert_eq!(body["code"], "not_found");
+        server.stop().await;
+    }
+
+    #[test]
+    fn contract_docs_cover_dto_fields_error_codes_events_and_cli_json() {
+        let docs = include_str!("../../../docs/api.md");
+        // DTO 字段（文档以反引号列出字段名）。
+        for field in [
+            // TorrentSummary
+            "id",
+            "name",
+            "info_hash",
+            "state",
+            "total_bytes",
+            "downloaded_bytes",
+            "progress",
+            "down_bps",
+            "up_bps",
+            "peers",
+            "error",
+            // TorrentDetail 额外字段与子 DTO
+            "files",
+            "max_down_bps",
+            "max_up_bps",
+            "out_dir",
+            "trackers",
+            "peer_list",
+            "path",
+            "length",
+            "priority",
+            "url",
+            "tier",
+            "addr",
+            "direction",
+            "transport",
+            "encrypted",
+            "down_bytes",
+            "up_bytes",
+            // SessionInfo / TransferInfo / TorrentCounts
+            "version",
+            "default_out_dir",
+            "max_active_downloads",
+            "max_active_seeds",
+            "connections",
+            "counts",
+            "uploaded_bytes",
+            "all",
+            "queued",
+            "verifying",
+            "downloading",
+            "paused",
+            "done",
+            "seeding",
+            // 请求体
+            "link",
+            "priorities",
+            "delete_files",
+            // CLI JSON
+            "single_file",
+            "piece_length",
+            "piece_count",
+            "private",
+            "interval",
+            "ok",
+            "peer_id",
+            "reserved",
+            "extensions",
+            "extended",
+            "dht",
+            "fast",
+            "pieces",
+            "have",
+            "total",
+            "resumed_pieces",
+            "downloaded_pieces",
+            "peers_used",
+            "checks",
+            "status",
+            "detail",
+        ] {
+            assert!(
+                docs.contains(&format!("`{field}`")),
+                "docs/api.md 应记录字段 `{field}`"
+            );
+        }
+        // 错误码。
+        for code in [
+            "unauthorized",
+            "forbidden",
+            "rate_limited",
+            "invalid_request",
+            "invalid_torrent",
+            "torrent_too_large",
+            "duplicate_info_hash",
+            "not_found",
+            "invalid_state",
+            "metadata_failed",
+            "torrent_fetch_failed",
+        ] {
+            assert!(docs.contains(code), "docs/api.md 应记录错误码 {code}");
+        }
+        // SSE 事件名。
+        for event in [
+            "snapshot",
+            "transfer",
+            "added",
+            "completed",
+            "error",
+            "removed",
+            "paused",
+            "resumed",
+        ] {
+            assert!(
+                docs.contains(&format!("`{event}`")),
+                "docs/api.md 应记录 SSE 事件 `{event}`"
+            );
+        }
+        // CLI 子命令与 --json 覆盖。
+        for sub in ["info", "peers", "probe", "download", "doctor", "serve"] {
+            assert!(
+                docs.contains(&format!("`{sub}`")),
+                "docs/api.md 应记录子命令 `{sub}`"
+            );
+        }
+    }
 }

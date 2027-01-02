@@ -74,6 +74,7 @@ cargo run -p btd -- doctor [--json] [--port 3030] [--listen-port 6881] [--dht-bo
 
 ## 输出约定（M31）
 
+- 完整契约（端点、DTO 字段、错误码、SSE 事件、版本化与弃用策略）见 [`docs/api.md`](docs/api.md)。
 - 所有子命令结果写 stdout；`download` 进度行（每秒 `progress: <done>/<total> pieces, <bytes>/<total> bytes, peers=<n>`）、tracing 日志与错误（`error: ...`）写 stderr；退出码 0 成功 / 1 可处理失败 / 2 用法错误。
 - `--json` 覆盖 `info`、`peers`、`probe`、`download`、`doctor`（`btd serve` 是长驻进程，不提供 `--json`）：启用时 stdout 只输出一个合法 JSON 文档（`info`/`doctor` 为 pretty；`peers`/`probe`/`download` 为单行 compact），不混入进度或日志。
   - `probe --json`：`{addr, peer_id, reserved, extensions:{extended, dht, fast}, pieces:{have, total}|null, have:[u32]}`。
