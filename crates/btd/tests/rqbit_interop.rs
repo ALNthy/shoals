@@ -439,6 +439,89 @@ fn btd_seeder_to_rqbit_download() {
     );
 }
 
+#[test]
+#[ignore = "需要本机安装 rqbit（RQBIT_BIN 或 PATH）"]
+fn btd_seeder_multi_file_to_rqbit_download() {
+    let Some(rqbit) = rqbit_binary() else {
+        eprintln!("跳过：未找到 rqbit（可设置 RQBIT_BIN）");
+        return;
+    };
+    // M34：btd 多文件做种 → rqbit 完整下载（含空文件、子目录、非 ASCII 文件名）。
+    let a = sample_data(2100);
+    let b = sample_data(50000);
+    let c = "非 ASCII 文件名内容\n".as_bytes().to_vec();
+    let torrent = build_multi_torrent(
+        "bundle",
+        &[
+            ("a.txt", &a),
+            ("sub/b.bin", &b),
+            ("empty.txt", &[]),
+            ("中文名.txt", &c),
+        ],
+        16384,
+    );
+    let dir = tempfile::tempdir().expect("创建临时目录失败");
+    // btd 多文件布局：<out>/bundle/<path>；预置完整数据使 btd 校验后做种。
+    let seed_root = dir.path().join("seed").join("bundle");
+    fs::create_dir_all(seed_root.join("sub")).expect("创建种子目录失败");
+    fs::write(seed_root.join("a.txt"), &a).expect("写入 a.txt 失败");
+    fs::write(seed_root.join("sub").join("b.bin"), &b).expect("写入 b.bin 失败");
+    fs::write(seed_root.join("empty.txt"), []).expect("写入 empty.txt 失败");
+    fs::write(seed_root.join("中文名.txt"), &c).expect("写入中文名.txt 失败");
+    let torrent_path = write_torrent(dir.path(), "bundle.torrent", &torrent);
+
+    let port = free_port();
+    let mut cmd = Command::new(btd_bin());
+    hide_console(&mut cmd);
+    cmd.arg("download")
+        .arg(&torrent_path)
+        .arg("--out")
+        .arg(dir.path().join("seed"))
+        .args(["--port", &port.to_string(), "--seed"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let _seeder = ChildGuard(cmd.spawn().expect("启动 btd 做种进程失败"));
+    wait_port(port, Duration::from_secs(30));
+
+    let out_dir = dir.path().join("out");
+    fs::create_dir_all(&out_dir).expect("创建下载目录失败");
+    let mut rq = rqbit_command(&rqbit);
+    rq.args([
+        "--listen-port",
+        &free_port().to_string(),
+        "--listen-ip",
+        "127.0.0.1",
+    ])
+    .arg("download")
+    .arg("-o")
+    .arg(&out_dir)
+    .arg("--disable-http-api")
+    .arg("-e")
+    .args(["--initial-peers", &format!("127.0.0.1:{port}")])
+    .arg(&torrent_path);
+    let output = run_with_timeout(rq, Duration::from_secs(120));
+    assert_success(&output);
+    // rqbit 多文件输出布局：<out>/bundle/<path>。
+    let out_root = out_dir.join("bundle");
+    assert_eq!(
+        fs::read(out_root.join("a.txt")).expect("读回 a.txt 失败"),
+        a
+    );
+    assert_eq!(
+        fs::read(out_root.join("sub").join("b.bin")).expect("读回 sub/b.bin 失败"),
+        b
+    );
+    assert!(
+        fs::read(out_root.join("empty.txt"))
+            .expect("读回 empty.txt 失败")
+            .is_empty()
+    );
+    assert_eq!(
+        fs::read(out_root.join("中文名.txt")).expect("读回 中文名.txt 失败"),
+        c
+    );
+}
+
 /// 向 `127.0.0.1:port` 发送一个简单 HTTP/1.1 请求并返回（状态码，响应体）。
 fn http_request(
     port: u16,

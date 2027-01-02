@@ -74,3 +74,62 @@ cargo test -p btd-core --release soak -- --ignored --nocapture --test-threads=1
 | 120 s | 1547 轮（3094 个会话） | 8.0 → 9.8 MiB | 单独运行；前 30 s 升至 8.7 MiB，后 90 s 缓升 1.1 MiB 并趋稳，通过 |
 
 > 说明：soak 最初版本未清空 mock 做种端的统计 Vec（请求/have 记录随连接无限追加），180 s 时 RSS 从 7.9 MiB 升至 17.1 MiB；定位为测试夹具累积后清空统计，修正后的 30 s/120 s 曲线如上（增长 < 2 MiB 并趋于平台），确认引擎无明显泄漏。
+
+## M34（v1.0）压测与基准复测（2027-01-02）
+
+环境：Windows 10 x64，Rust stable 1.101.0，release 构建。快速参数仅作 v1.0 现状记录（正式 v0.5 对比数据见上文 M26 节）。
+
+命令：
+
+```text
+cargo bench -p btd-core --bench core -- --warm-up-time 0.5 --measurement-time 1
+cargo bench -p btd-core --bench io -- --warm-up-time 0.5 --measurement-time 1
+```
+
+核心基准（中位数）：
+
+| 基准 | 时间 |
+|---|---|
+| `message/read_have_frame` | 43.8 ns |
+| `message/read_piece_frame_16k` | 676.7 ns |
+| `storage/write_piece_16k` | 132.9 µs |
+| `storage/write_piece_x4` | 526.8 µs |
+| `storage/read_piece_16k` | 33.1 µs |
+| `piece/assemble_one_piece` | 4.32 µs |
+
+IO 基准（中位数）：
+
+| 基准 | 时间 |
+|---|---|
+| `message_reader/stream_haves_100` | 5.83 µs |
+| `message_reader/piece_frame_16k` | 1.39 µs |
+| `message_reader/piece_stream_10` | 10.10 µs |
+| `storage/write_pieces_batch4` | 143.3 µs |
+| `storage/read_piece_cached_hit` | 29.4 ns |
+| `storage/verify_pieces_4mib` | 7.57 ms |
+| `storage/verify_read_piece_loop_4mib` | 8.54 ms |
+| `piece/hash_piece_64k` | 94.0 µs |
+| `piece/complete_piece_two_phase` | 4.49 µs |
+
+短时 soak（30 s；`BTD_SOAK_SECONDS=30 cargo test -p btd-core --release --lib -- --ignored soak --nocapture --test-threads=1`）：
+
+```text
+soak_large_torrent_download: 32 MiB / 2048 piece，请求 2048 次，耗时 1.01s，31.6 MiB/s
+soak_many_peers_concurrent_download: 16 MiB / 1024 piece / 8 peers，使用 8 个做种端，请求 1052 次，耗时 0.69s
+soak_repeated_sessions_bounded_memory: 时长 30s，完成 358 轮（每轮 2 个并发会话），RSS 采样 13 次
+  t=0.4s RSS=17.0 MiB
+  t=2.8s RSS=17.1 MiB
+  t=5.2s RSS=17.2 MiB
+  t=7.5s RSS=17.2 MiB
+  t=9.9s RSS=17.2 MiB
+  t=12.3s RSS=17.3 MiB
+  t=14.6s RSS=17.3 MiB
+  t=16.9s RSS=17.3 MiB
+  t=19.2s RSS=17.3 MiB
+  t=21.5s RSS=17.4 MiB
+  t=23.8s RSS=17.7 MiB
+  t=26.2s RSS=18.2 MiB
+  t=28.6s RSS=18.1 MiB
+```
+
+24 小时 soak：`scripts/soak-24h.sh`（默认 86400 s，release，日志写 `logs/`）；本环境未运行 24h，需在专用环境手动执行（见 `docs/interop.md` §5）。
