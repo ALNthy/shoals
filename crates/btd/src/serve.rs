@@ -1535,6 +1535,10 @@ impl Session {
                     match tokio::net::lookup_host(&entry).await {
                         Ok(addrs) => {
                             for addr in addrs {
+                                // DHT 简化实现仅 IPv4：域名可能同时解析出 AAAA，IPv6 地址忽略。
+                                if !addr.is_ipv4() {
+                                    continue;
+                                }
                                 if !bootstrap.contains(&addr) {
                                     bootstrap.push(addr);
                                 }
