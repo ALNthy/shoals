@@ -242,7 +242,7 @@ async function saveLimits(): Promise<void> {
       <template v-else-if="live">
         <TabsBar v-model:active="activeTab" :tabs="tabs" />
         <div v-if="activeTab === 'overview'" class="tab-pane" role="tabpanel">
-            <NDescriptions :column="1" label-placement="left" size="small" bordered>
+            <NDescriptions :column="1" label-placement="left" size="small">
               <NDescriptionsItem :label="t('detail.overview.name')">
                 {{ live.name }}
               </NDescriptionsItem>

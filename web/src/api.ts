@@ -72,6 +72,42 @@ export interface TorrentDetail extends TorrentSummary {
   peer_list: PeerInfo[]
 }
 
+/** 各状态 torrent 数量（全局传输统计；M28 适配新版传输总览）。 */
+export interface TorrentCounts {
+  all: number
+  queued: number
+  verifying: number
+  downloading: number
+  paused: number
+  done: number
+  seeding: number
+  error: number
+}
+
+/** 全局传输统计（`GET /api/v1/transfer` 与 SSE `transfer` 事件；M28 适配新版传输总览）。 */
+export interface TransferInfo {
+  /** 全局下载速率（字节/秒）。 */
+  down_bps: number
+  /** 全局上传速率（字节/秒）。 */
+  up_bps: number
+  /** 已连接 peer 数（暂停任务计 0）。 */
+  connections: number
+  /** 累计已下载字节（全部 torrent 之和）。 */
+  downloaded_bytes: number
+  /** 累计已上传字节（全部 torrent 之和）。 */
+  uploaded_bytes: number
+  /** 各状态数量。 */
+  counts: TorrentCounts
+  /** 全局下载限速（字节/秒；0 = 不限）。 */
+  max_down_bps: number
+  /** 全局上传限速（字节/秒；0 = 不限）。 */
+  max_up_bps: number
+  /** 最大同时下载任务数（0 = 不限）。 */
+  max_active_downloads: number
+  /** 最大同时做种任务数（0 = 不限）。 */
+  max_active_seeds: number
+}
+
 /** `GET /api/v1/session` 响应。 */
 export interface SessionInfo {
   version: string
@@ -175,6 +211,11 @@ export function getSession(): Promise<SessionInfo> {
   return request<SessionInfo>('/api/v1/session')
 }
 
+/** 查询全局传输统计（M28 适配：全局速度、连接数、状态计数与限速/队列上限）。 */
+export function getTransfer(): Promise<TransferInfo> {
+  return request<TransferInfo>('/api/v1/transfer')
+}
+
 /** 获取全部 torrent 摘要（也用于 SSE 断线期间的轮询回退）。 */
 export function listTorrents(): Promise<TorrentSummary[]> {
   return request<TorrentSummary[]>('/api/v1/torrents')
@@ -257,6 +298,8 @@ export type ConnectionState = 'connecting' | 'connected' | 'disconnected'
 export interface EventHandlers {
   /** 1 Hz 全部摘要快照。 */
   onSnapshot(torrents: TorrentSummary[]): void
+  /** 1 Hz 全局传输统计（`transfer` 事件；M28 适配传输总览）。 */
+  onTransfer(transfer: TransferInfo): void
   /** 新添加的 torrent。 */
   onAdded(torrent: TorrentSummary): void
   /** 下载完成。 */
@@ -336,6 +379,12 @@ export function subscribeEvents(handlers: EventHandlers): () => void {
           .map(asSummary)
           .filter((item): item is TorrentSummary => item !== null)
         handlers.onSnapshot(list)
+      }
+    })
+    es.addEventListener('transfer', (event) => {
+      const data = parseJson((event as MessageEvent).data)
+      if (isRecord(data) && typeof data.down_bps === 'number' && isRecord(data.counts)) {
+        handlers.onTransfer(data as unknown as TransferInfo)
       }
     })
     es.addEventListener('added', (event) => {

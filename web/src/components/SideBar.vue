@@ -1,8 +1,10 @@
 <script setup lang="ts">
-// 左侧状态筛选栏（M28，qBittorrent 风格）：全部 + 各状态计数，点击筛选主列表；
-// 底部显示当前全局限速设置（来自 `/api/v1/session`）。
+// 左侧导航（海雾浅滩主题）：品牌、状态筛选（全部 + 各状态计数）、底部连接状态与全局限速。
+// 筛选行为与原 M28 一致，仅调整了信息层级：连接状态从顶栏移到侧栏底部状态区。
 
 import { computed } from 'vue'
+import { NTooltip } from 'naive-ui'
+import Icon from './Icon.vue'
 import { useTorrentsStore, type StatusFilter } from '../stores/torrents'
 import { useSessionStore } from '../stores/session'
 import { t } from '../i18n'
@@ -32,10 +34,27 @@ const globalLimitText = computed(() => {
   const up = info.max_up_bps > 0 ? formatSpeed(info.max_up_bps) : '∞'
   return `${t('sidebar.globalLimit')} ↓ ${down} ↑ ${up}`
 })
+
+/** 后端连接状态文案（连接点与提示共用）。 */
+const connectionText = computed(() => {
+  if (torrents.connection === 'connected') return t('conn.connected')
+  if (torrents.connection === 'connecting') return t('conn.connecting')
+  return t('conn.disconnected')
+})
 </script>
 
 <template>
   <aside class="sidebar" aria-label="filters">
+    <div class="brand">
+      <span class="brand-mark" aria-hidden="true">
+        <Icon name="waves" :size="23" />
+      </span>
+      <span class="brand-copy">
+        <span class="brand-name">shoals</span>
+        <span class="brand-sub">{{ t('app.subtitle') }}</span>
+      </span>
+    </div>
+
     <h2 class="sidebar-title">{{ t('sidebar.title') }}</h2>
     <nav class="side-filters" role="navigation" :aria-label="t('sidebar.title')">
       <button
@@ -59,8 +78,29 @@ const globalLimitText = computed(() => {
         </span>
       </button>
     </nav>
-    <div v-if="globalLimitText" class="sidebar-footer" data-testid="global-limit">
-      {{ globalLimitText }}
+
+    <div class="sidebar-foot">
+      <NTooltip>
+        <template #trigger>
+          <span
+            class="conn-line"
+            role="status"
+            :aria-label="connectionText"
+            data-testid="conn-status"
+          >
+            <span
+              class="conn-dot"
+              :class="`conn-${torrents.connection}`"
+              aria-hidden="true"
+            />
+            <span class="conn-text">{{ connectionText }}</span>
+          </span>
+        </template>
+        {{ connectionText }}
+      </NTooltip>
+      <div v-if="globalLimitText" class="sidebar-footer" data-testid="global-limit">
+        {{ globalLimitText }}
+      </div>
     </div>
   </aside>
 </template>

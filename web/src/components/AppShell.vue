@@ -7,6 +7,7 @@ import { onBeforeUnmount, onMounted, ref } from 'vue'
 import { useMessage } from 'naive-ui'
 import TopBar from './TopBar.vue'
 import SideBar from './SideBar.vue'
+import TransferSummary from './TransferSummary.vue'
 import TorrentTable from './TorrentTable.vue'
 import DetailDrawer from './DetailDrawer.vue'
 import SettingsModal from './SettingsModal.vue'
@@ -95,10 +96,11 @@ onBeforeUnmount(() => {
     @dragleave="onDragLeave"
     @drop="onDrop"
   >
-    <TopBar :uploading="uploading" @add="chooseFile" />
-    <div class="main">
-      <SideBar />
+    <SideBar />
+    <div class="workspace">
+      <TopBar :uploading="uploading" @add="chooseFile" />
       <main class="content">
+        <TransferSummary />
         <TorrentTable @add="chooseFile" />
       </main>
     </div>

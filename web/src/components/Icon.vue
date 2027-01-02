@@ -53,6 +53,7 @@ const ICON_PATHS: Record<string, string[]> = {
   waves: ['M2 9c2.5-2 5-2 7.5 0s5 2 7.5 0', 'M2 15c2.5-2 5-2 7.5 0s5 2 7.5 0'],
   close: ['M18 6 6 18', 'M6 6l12 12'],
   info: ['M12 2a10 10 0 1 0 0 20a10 10 0 1 0 0-20', 'M12 16v-4', 'M12 8h.01'],
+  chevron: ['M9 6l6 6-6 6'],
 }
 
 const paths = computed(() => ICON_PATHS[props.name] ?? [])

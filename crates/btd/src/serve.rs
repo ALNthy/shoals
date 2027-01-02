@@ -605,6 +605,53 @@ struct SessionInfo {
     max_active_seeds: u64,
 }
 
+/// 各状态的 torrent 数量（全局传输统计；M28 适配 `/api/v1/transfer` 与 SSE `transfer` 事件）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+struct TorrentCounts {
+    /// 全部 torrent 数。
+    all: u64,
+    /// 排队中。
+    queued: u64,
+    /// 校验中。
+    verifying: u64,
+    /// 下载中。
+    downloading: u64,
+    /// 已暂停。
+    paused: u64,
+    /// 已完成（`done`）。
+    done: u64,
+    /// 做种中。
+    seeding: u64,
+    /// 出错。
+    error: u64,
+}
+
+/// 全局传输统计（M28 适配新版 Web UI 的传输总览）：
+/// `GET /api/v1/transfer` 与 SSE `transfer` 事件共用。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+struct TransferInfo {
+    /// 全局下载速率（所有 torrent 当前 `down_bps` 之和，字节/秒）。
+    down_bps: u64,
+    /// 全局上传速率（所有 torrent 当前 `up_bps` 之和，字节/秒）。
+    up_bps: u64,
+    /// 已连接 peer 数（所有 torrent 当前连接数之和；暂停任务计 0）。
+    connections: u64,
+    /// 累计已下载字节（所有 torrent 当前 `downloaded_bytes` 之和）。
+    downloaded_bytes: u64,
+    /// 累计已上传字节（所有 torrent 当前 `uploaded_bytes` 之和）。
+    uploaded_bytes: u64,
+    /// 各状态 torrent 数量。
+    counts: TorrentCounts,
+    /// 全局下载限速（字节/秒；0 = 不限）。
+    max_down_bps: u64,
+    /// 全局上传限速（字节/秒；0 = 不限）。
+    max_up_bps: u64,
+    /// 最大同时下载任务数（0 = 不限）。
+    max_active_downloads: u64,
+    /// 最大同时做种任务数（0 = 不限）。
+    max_active_seeds: u64,
+}
+
 /// 单个 torrent 的共享句柄（Session 与后台下载任务共同持有）。
 struct TorrentHandle {
     id: u64,
@@ -1017,6 +1064,10 @@ enum SessionCommand {
     Detail {
         id: u64,
         reply: oneshot::Sender<Option<TorrentDetail>>,
+    },
+    /// 查询全局传输统计（M28 适配：`GET /api/v1/transfer`）。
+    Transfer {
+        reply: oneshot::Sender<TransferInfo>,
     },
     Shutdown {
         reply: oneshot::Sender<()>,
@@ -1647,6 +1698,20 @@ impl Session {
         }
     }
 
+    /// 查询全局传输统计（M28 适配：`GET /api/v1/transfer`）。
+    async fn transfer(&self) -> TransferInfo {
+        let (reply, rx) = oneshot::channel();
+        if self
+            .cmd_tx
+            .send(SessionCommand::Transfer { reply })
+            .await
+            .is_err()
+        {
+            return TransferInfo::default();
+        }
+        rx.await.unwrap_or_default()
+    }
+
     /// 全部 torrent 摘要（按 id 升序）。
     async fn list(&self) -> Vec<TorrentSummary> {
         let (reply, rx) = oneshot::channel();
@@ -1890,6 +1955,45 @@ fn snapshot_persisted(
             })
             .collect(),
     }
+}
+
+/// 汇总当前会话的全局传输统计（M28 适配：`GET /api/v1/transfer` 与 SSE `transfer` 事件共用）。
+fn transfer_info(
+    entries: &BTreeMap<u64, Entry>,
+    global_download: &RateLimiter,
+    global_upload: &RateLimiter,
+    queue_limits: &QueueLimits,
+) -> TransferInfo {
+    let mut info = TransferInfo {
+        max_down_bps: global_download.rate(),
+        max_up_bps: global_upload.rate(),
+        max_active_downloads: queue_limits.max_active_downloads(),
+        max_active_seeds: queue_limits.max_active_seeds(),
+        ..TransferInfo::default()
+    };
+    for entry in entries.values() {
+        let summary = entry.handle.summary();
+        info.down_bps = info.down_bps.saturating_add(summary.down_bps);
+        info.up_bps = info.up_bps.saturating_add(summary.up_bps);
+        info.connections = info.connections.saturating_add(summary.peers as u64);
+        info.downloaded_bytes = info
+            .downloaded_bytes
+            .saturating_add(summary.downloaded_bytes);
+        info.uploaded_bytes = info
+            .uploaded_bytes
+            .saturating_add(entry.handle.uploaded_bytes());
+        info.counts.all += 1;
+        match entry.handle.state() {
+            TorrentState::Queued => info.counts.queued += 1,
+            TorrentState::Verifying => info.counts.verifying += 1,
+            TorrentState::Downloading => info.counts.downloading += 1,
+            TorrentState::Paused => info.counts.paused += 1,
+            TorrentState::Done => info.counts.done += 1,
+            TorrentState::Seeding => info.counts.seeding += 1,
+            TorrentState::Error => info.counts.error += 1,
+        }
+    }
+    info
 }
 
 /// 把当前会话状态原子写入状态目录（M27）；未启用状态目录时为无操作，写失败仅记录 warn。
@@ -2358,6 +2462,15 @@ async fn session_actor(
                         );
                         let _ = reply.send(());
                     }
+                    SessionCommand::Transfer { reply } => {
+                        let info = transfer_info(
+                            &entries,
+                            &global_download,
+                            &global_upload,
+                            &queue_limits,
+                        );
+                        let _ = reply.send(info);
+                    }
                     SessionCommand::List { reply } => {
                         let list: Vec<TorrentSummary> =
                             entries.values().map(|entry| entry.handle.summary()).collect();
@@ -2495,6 +2608,14 @@ async fn session_actor(
                 let summaries: Vec<TorrentSummary> =
                     entries.values().map(|entry| entry.handle.summary()).collect();
                 let _ = events.send(SessionEvent::json("snapshot", &summaries));
+                // M28 适配：每秒同时广播全局传输统计（新版 Web UI 的传输总览）。
+                let transfer = transfer_info(
+                    &entries,
+                    &global_download,
+                    &global_upload,
+                    &queue_limits,
+                );
+                let _ = events.send(SessionEvent::json("transfer", &transfer));
             }
         }
     }
@@ -2703,6 +2824,11 @@ fn multipart_error(status: StatusCode, detail: impl Into<String>) -> ApiError {
 /// `GET /api/v1/session`
 async fn get_session(State(state): State<AppState>) -> Json<SessionInfo> {
     Json(state.session.info())
+}
+
+/// `GET /api/v1/transfer`（M28 适配新版 Web UI 传输总览）：全局速率/连接数/状态计数/限速与队列上限。
+async fn get_transfer(State(state): State<AppState>) -> Json<TransferInfo> {
+    Json(state.session.transfer().await)
 }
 
 /// `PATCH /api/v1/session` 与 `PATCH /api/v1/torrents/{id}/limits` 的请求体（M14）。
@@ -3390,6 +3516,7 @@ fn cookie_value<'a>(cookies: &'a str, name: &str) -> Option<&'a str> {
 fn build_router(session: Session, web_dir: PathBuf, security: SecurityConfig) -> Router {
     let api = Router::new()
         .route("/session", get(get_session).patch(patch_session))
+        .route("/transfer", get(get_transfer))
         .route(
             "/torrents",
             get(list_torrents)
@@ -5574,6 +5701,7 @@ mod tests {
             text.contains("event: added")
                 && text.contains("event: snapshot")
                 && text.contains("event: completed")
+                && text.contains("event: transfer")
         })
         .await;
 
@@ -5594,7 +5722,7 @@ mod tests {
 
         let events = parse_sse_events(&buffer);
         let names: Vec<&str> = events.iter().map(|(name, _)| name.as_str()).collect();
-        for expected in ["added", "snapshot", "completed", "removed"] {
+        for expected in ["added", "snapshot", "completed", "transfer", "removed"] {
             assert!(
                 names.contains(&expected),
                 "应包含 {expected} 事件：{names:?}"
@@ -5613,6 +5741,20 @@ mod tests {
                 })
             });
         assert!(snapshot_has_torrent, "snapshot 应包含该 torrent：{buffer}");
+        // transfer 事件（M28 适配）：data 为全局传输统计 JSON，应反映该 torrent 的计数。
+        let transfer_has_torrent = events
+            .iter()
+            .filter(|(name, _)| name == "transfer")
+            .filter_map(|(_, data)| serde_json::from_str::<serde_json::Value>(data).ok())
+            .any(|value| {
+                value["counts"]["all"].as_u64().unwrap_or(0) >= 1
+                    && value["down_bps"].is_u64()
+                    && value["connections"].is_u64()
+            });
+        assert!(
+            transfer_has_torrent,
+            "transfer 事件应包含 torrent 计数与全局字段：{buffer}"
+        );
         // removed 的 data 为 {"id": id}。
         let removed = events
             .iter()
@@ -7078,6 +7220,118 @@ mod tests {
         );
         let body: serde_json::Value = response.json().await.expect("JSON 解析失败");
         assert_eq!(body["code"], "rate_limited");
+        server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn transfer_api_reports_global_stats() {
+        let server = start_test_server().await;
+        let client = reqwest::Client::new();
+        // 初始：全部为 0，限速/队列字段与 session 初值一致。
+        let initial: serde_json::Value = client
+            .get(format!("{}/api/v1/transfer", server.base))
+            .send()
+            .await
+            .expect("请求失败")
+            .json()
+            .await
+            .expect("JSON 解析失败");
+        assert_eq!(initial["down_bps"], 0);
+        assert_eq!(initial["up_bps"], 0);
+        assert_eq!(initial["connections"], 0);
+        assert_eq!(initial["downloaded_bytes"], 0);
+        assert_eq!(initial["uploaded_bytes"], 0);
+        assert_eq!(initial["counts"]["all"], 0);
+        assert_eq!(initial["counts"]["seeding"], 0);
+        assert_eq!(initial["max_down_bps"], 0);
+        assert_eq!(initial["max_active_downloads"], 0);
+
+        // 上传两个数据完整的 torrent → 都进入 seeding。
+        let data_a = sample_data(30_000, 71);
+        let data_b = sample_data(20_000, 72);
+        std::fs::write(server.out_dir.path().join("ta.bin"), &data_a).expect("写入失败");
+        std::fs::write(server.out_dir.path().join("tb.bin"), &data_b).expect("写入失败");
+        let torrent_a = build_torrent("ta.bin", &data_a, 16384);
+        let torrent_b = build_torrent("tb.bin", &data_b, 16384);
+        let created_a: serde_json::Value = upload(&client, &server.base, &torrent_a)
+            .await
+            .json()
+            .await
+            .expect("JSON 解析失败");
+        let id_a = created_a["id"].as_u64().expect("应有 id");
+        let created_b: serde_json::Value = upload(&client, &server.base, &torrent_b)
+            .await
+            .json()
+            .await
+            .expect("JSON 解析失败");
+        let id_b = created_b["id"].as_u64().expect("应有 id");
+        assert_eq!(
+            wait_for_state(&client, &server.base, id_a, "seeding").await["state"],
+            "seeding"
+        );
+        assert_eq!(
+            wait_for_state(&client, &server.base, id_b, "seeding").await["state"],
+            "seeding"
+        );
+
+        // 修改全局限速与队列上限后，transfer 反映最新值。
+        let response = client
+            .patch(format!("{}/api/v1/session", server.base))
+            .json(&serde_json::json!({
+                "max_down_bps": 2048,
+                "max_up_bps": 4096,
+                "max_active_downloads": 3,
+                "max_active_seeds": 5,
+            }))
+            .send()
+            .await
+            .expect("PATCH session 失败");
+        assert_eq!(response.status(), 200);
+
+        let info: serde_json::Value = client
+            .get(format!("{}/api/v1/transfer", server.base))
+            .send()
+            .await
+            .expect("请求失败")
+            .json()
+            .await
+            .expect("JSON 解析失败");
+        assert_eq!(info["counts"]["all"], 2);
+        assert_eq!(info["counts"]["seeding"], 2);
+        assert_eq!(info["counts"]["downloading"], 0);
+        assert_eq!(info["counts"]["paused"], 0);
+        assert_eq!(info["connections"], 0);
+        // 瞬时速率在进入 seeding 的过渡 tick 可能非 0：只校验字段类型。
+        assert!(info["down_bps"].is_u64());
+        assert!(info["up_bps"].is_u64());
+        assert_eq!(info["downloaded_bytes"], 50_000);
+        assert_eq!(info["max_down_bps"], 2048);
+        assert_eq!(info["max_up_bps"], 4096);
+        assert_eq!(info["max_active_downloads"], 3);
+        assert_eq!(info["max_active_seeds"], 5);
+
+        // 暂停一个：seeding 1 / paused 1。
+        let response = client
+            .post(format!("{}/api/v1/torrents/{id_a}/pause", server.base))
+            .send()
+            .await
+            .expect("pause 失败");
+        assert_eq!(response.status(), 200);
+        assert_eq!(
+            wait_for_state(&client, &server.base, id_a, "paused").await["state"],
+            "paused"
+        );
+        let info: serde_json::Value = client
+            .get(format!("{}/api/v1/transfer", server.base))
+            .send()
+            .await
+            .expect("请求失败")
+            .json()
+            .await
+            .expect("JSON 解析失败");
+        assert_eq!(info["counts"]["all"], 2);
+        assert_eq!(info["counts"]["paused"], 1);
+        assert_eq!(info["counts"]["seeding"], 1);
         server.stop().await;
     }
 }

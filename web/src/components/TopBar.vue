@@ -1,14 +1,14 @@
 <script setup lang="ts">
-// 顶部工具栏（M28，qBittorrent 风格）：品牌、连接状态、全局速度摘要、添加/暂停/恢复/删除/设置/
+// 工作区顶栏（海雾浅滩主题）：左侧为当前筛选视图标题，右侧为添加/暂停/恢复/删除/设置/
 // 主题与语言切换。批量暂停/恢复/删除作用于当前多选集合；删除经确认对话框（DeleteModal）。
+// 全局速度已迁到内容区的 TransferSummary；连接状态在 SideBar 底部。
 
 import { computed } from 'vue'
-import { NButton, NDropdown, NTooltip, useMessage, type DropdownOption } from 'naive-ui'
+import { NButton, NDropdown, useMessage, type DropdownOption } from 'naive-ui'
 import Icon from './Icon.vue'
 import { useTorrentsStore } from '../stores/torrents'
 import { useUiStore, type ThemeMode } from '../stores/ui'
 import { locale, setLocale, t, type Locale } from '../i18n'
-import { formatSpeed } from '../format'
 
 defineProps<{
   /** 是否正在上传 `.torrent`（AppShell 维护，用于按钮加载态）。 */
@@ -26,8 +26,11 @@ const message = useMessage()
 
 const selectedIds = computed(() => [...torrents.selectedIds])
 const hasSelection = computed(() => selectedIds.value.length > 0)
-const totalDown = computed(() => torrents.all.reduce((sum, item) => sum + item.down_bps, 0))
-const totalUp = computed(() => torrents.all.reduce((sum, item) => sum + item.up_bps, 0))
+
+/** 顶栏视图标题：全部视图用专属文案，其余复用状态名。 */
+const viewTitle = computed(() =>
+  torrents.statusFilter === 'all' ? t('view.all') : t(`state.${torrents.statusFilter}`),
+)
 
 /** 当前主题图标（按模式显示 sun / moon / monitor）。 */
 const themeIcon = computed(() => {
@@ -46,12 +49,6 @@ const languageOptions = computed<DropdownOption[]>(() => [
   { label: t('lang.zh'), key: 'zh' },
   { label: t('lang.en'), key: 'en' },
 ])
-
-const connectionText = computed(() => {
-  if (torrents.connection === 'connected') return t('conn.connected')
-  if (torrents.connection === 'connecting') return t('conn.connecting')
-  return t('conn.disconnected')
-})
 
 function onThemeSelect(key: string): void {
   ui.setThemeMode(key as ThemeMode)
@@ -84,34 +81,12 @@ function deleteSelected(): void {
 
 <template>
   <header class="topbar" role="banner">
-    <div class="brand">
-      <Icon name="waves" :size="22" class="brand-icon" />
-      <span class="brand-name">shoals</span>
-      <span class="brand-sub">{{ t('app.subtitle') }}</span>
+    <div class="view-heading">
+      <span class="view-kicker">{{ t('view.kicker') }}</span>
+      <h1 class="view-title">{{ viewTitle }}</h1>
     </div>
 
-    <div class="topbar-spacer" />
-
-    <div class="topbar-stats">
-      <span class="global-speed" data-testid="global-speed" :title="t('col.down') + ' / ' + t('col.up')">
-        <span class="speed-down">↓ {{ formatSpeed(totalDown) }}</span>
-        <span class="speed-up">↑ {{ formatSpeed(totalUp) }}</span>
-      </span>
-      <NTooltip>
-        <template #trigger>
-          <span
-            class="conn-dot"
-            :class="`conn-${torrents.connection}`"
-            role="status"
-            :aria-label="connectionText"
-            data-testid="conn-status"
-          />
-        </template>
-        {{ connectionText }}
-      </NTooltip>
-    </div>
-
-    <div class="topbar-actions" role="toolbar" :aria-label="'toolbar'">
+    <div class="topbar-actions" role="toolbar" aria-label="toolbar">
       <NButton
         type="primary"
         size="small"

@@ -11,6 +11,7 @@ import {
   ApiError,
   deleteTorrent,
   getTorrent,
+  getTransfer,
   listTorrents,
   pauseTorrent,
   resumeTorrent,
@@ -22,6 +23,7 @@ import {
   type TorrentDetail,
   type TorrentState,
   type TorrentSummary,
+  type TransferInfo,
 } from '../api'
 import { t } from '../i18n'
 import { useUiStore } from './ui'
@@ -94,6 +96,9 @@ export const useTorrentsStore = defineStore('torrents', () => {
   const sortOrder = ref<SortOrder>('asc')
   /** 多选集合（工具栏批量操作使用）。 */
   const selectedIds = ref<Set<number>>(new Set())
+
+  /** 全局传输统计（`/api/v1/transfer` 与 SSE `transfer` 事件；M28 适配传输总览）。 */
+  const transfer = ref<TransferInfo | null>(null)
 
   /** 详情抽屉数据（null 表示未加载/已关闭）。 */
   const detail = ref<TorrentDetail | null>(null)
@@ -213,10 +218,15 @@ export const useTorrentsStore = defineStore('torrents', () => {
     pruneSelection()
   }
 
-  /** 拉取列表（初始加载与断线轮询回退共用；失败时静默，等待 SSE 重连）。 */
+  /** 拉取列表与全局传输统计（初始加载与断线轮询回退共用；失败时静默，等待 SSE 重连）。 */
   async function refresh(): Promise<void> {
     try {
-      replaceAll(await listTorrents())
+      const [list, info] = await Promise.all([
+        listTorrents(),
+        getTransfer().catch(() => null),
+      ])
+      replaceAll(list)
+      if (info) transfer.value = info
     } catch {
       // 后端暂不可用：保留现有状态，UI 由连接状态提示
     }
@@ -253,6 +263,9 @@ export const useTorrentsStore = defineStore('torrents', () => {
     if (unsubscribe !== null) return
     unsubscribe = subscribeEvents({
       onSnapshot: replaceAll,
+      onTransfer: (info) => {
+        transfer.value = info
+      },
       onAdded: upsert,
       onCompleted: upsert,
       onError: upsert,
@@ -475,6 +488,7 @@ export const useTorrentsStore = defineStore('torrents', () => {
     selectedIds,
     allVisibleSelected,
     someVisibleSelected,
+    transfer,
     detail,
     detailLoading,
     detailError,

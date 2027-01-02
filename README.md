@@ -72,12 +72,13 @@ cargo run -p btd -- serve --port 3030 --bind 127.0.0.1 --listen-port 6881 --out 
 - `--listen-port`（M12，绑定 `0.0.0.0`，默认 6881，`0` 随机）：共享 BT 监听端口。accept 后窥视对端 68 字节握手按 `info_hash` 路由到对应 torrent 的入站队列；未知/已释放的 `info_hash`、非法握手或握手超时立即关闭；多个 torrent 共享同一端口互不干扰。
 - API（前缀 `/api/v1`）：
   - `GET /session`：版本、默认下载目录、全局限速（`max_down_bps`/`max_up_bps`，字节/秒，0 = 不限）与队列并发上限（`max_active_downloads`/`max_active_seeds`，0 = 不限）；`PATCH /session`（M14/M15）：请求字段均可选（`max_down_bps`/`max_up_bps`/`max_active_downloads`/`max_active_seeds`，缺省保持原值），动态更新并返回会话信息；`--max-down/--max-up/--max-active-downloads/--max-active-seeds` 为对应初值；
+  - `GET /transfer`（M28 适配新版 Web UI 传输总览）：全局传输统计——全局下载/上传速率 `down_bps`/`up_bps`（所有 torrent 之和）、已连接 peer 数 `connections`（暂停任务计 0）、累计 `downloaded_bytes`/`uploaded_bytes`、各状态计数 `counts{all,queued,verifying,downloading,paused,done,seeding,error}`、全局限速与队列并发上限（字段同 `GET /session`）；
   - `GET /torrents`：摘要列表；`POST /torrents`：multipart 上传 `.torrent`（字段 `file`，≤ 10 MiB）；
   - `GET /torrents/{id}`：详情（摘要 + 文件列表，文件项含 `priority`：`skip`/`normal`/`high`；含每 torrent 限速 `max_down_bps`/`max_up_bps`）；`DELETE /torrents/{id}?delete_files=false`：移除；
   - `POST /torrents/{id}/pause`：暂停（M11：取消任务、断开 peer、尽力 announce `stopped`、保留已落盘数据；对已暂停幂等）；`POST /torrents/{id}/resume`：恢复（重新启动并重校验已有数据；仅 `paused` 允许）；成功均返回 200 + 详情 DTO，不存在 404，状态不合法 409 `invalid_state`；未启用 `--state-dir` 时重启 serve 不保留 `paused`（M27 启用后恢复）；
   - `PATCH /torrents/{id}/files`（M13）：更新文件选择/优先级，请求体 `{"priorities":["normal","skip",...]}`（长度 = 文件数且至少一个非 `skip`）；成功 200 + 详情，非法参数 400 `invalid_request`，不存在 404，`error` 状态 409 `invalid_state`；`paused` 只保存待恢复生效，其余状态以新选择重启任务并重校验。进度 `progress` 以选中（needed）piece 覆盖字节数为分母，`total_bytes` 仍为 torrent 总长度；
   - `PATCH /torrents/{id}/limits`（M14）：动态更新每 torrent 限速，请求体 `{"max_down_bps": u64, "max_up_bps": u64}`（字节/秒，0 = 不单独限制、仅受全局限制）；成功 200 + 详情，不重启任务、不改变状态；不存在 404，非法请求体 400；详情 DTO 含 `max_down_bps`/`max_up_bps`；
-  - `GET /events`：SSE（1 Hz `snapshot` + 即时 `added`/`completed`/`error`/`removed`/`paused`/`resumed`），`state` 含 `paused`（M11）与 `seeding`（M12）。
+  - `GET /events`：SSE（1 Hz `snapshot`（全部摘要）与 `transfer`（全局传输统计，字段同 `GET /transfer`）+ 即时 `added`/`completed`/`error`/`removed`/`paused`/`resumed`），`state` 含 `paused`（M11）与 `seeding`（M12）。
 - 文件选择（M13）：`skip` 文件不请求、不校验、不写盘；只含纯 `skip` piece 的文件不创建。跨文件 piece 边界规则：需要下载的 piece 若同时覆盖选中文件与 `skip` 文件，仍整块下载并校验，`skip` 文件的边界部分字节也会写入（仅按需惰性创建，保持整 piece 可续传重校验）；重启重校验只覆盖 needed piece。
 - 做种（M12）：所有 torrent 下载/校验完成后进入 `seeding` 并保持做种（未完成时也可向入站 peer 提供已校验 piece）；`seeding` 可暂停/恢复；删除或暂停时注销路由并断开入站连接；`up_bps` 由入站上传字节计算。`--no-seed` 可关闭做种：完成后停在 `done`（仍广播 `completed`），入站连接关闭，`done` 状态不可暂停/恢复。
 - 队列与并发（M15）：超过 `max_active_downloads`（校验/下载中）或 `max_active_seeds`（做种中或已完成任务重校验中）的任务进入 `queued`（不启动引擎、不注册入站路由）；槽位释放（完成、暂停、删除、出错、调大上限）后按 id 升序自动提升；下载完成遇做种槽已满时取消引擎并排队等待做种槽（`completed` 在真正进入 seeding 时广播）；`queued` 可暂停，`resume` 遇满槽重新排队。
@@ -117,10 +118,11 @@ npm run dev   # Vite 把 /api（含 SSE）代理到 127.0.0.1:3030
 
 - 构建与校验：`cd web && npm ci && npm run typecheck && npm run build`（产物在 `web/dist`，已 gitignore）；生产环境由 `btd serve` 托管 `web/dist`（SPA 回退 `index.html`；`/assets/` 下 hash 资源长缓存，HTML `no-cache`）。
 - E2E（Playwright + Chromium，离线）：先 `cargo build -p btd`，再 `cd web && npm run build && npx playwright install chromium && npm run e2e`；测试 fixture 为每个用例启动真实 `btd serve`（随机端口、独立 `--out` 目录）并生成真实 `.torrent`/预置数据；CI 有独立 `e2e` job。
-- 功能（M28，qBittorrent 风格）：
-  - 顶部工具栏：添加 Torrent（文件选择 / 全窗口拖拽 `.torrent`）、对选中项的暂停/恢复/删除（支持多选）、设置、主题切换（浅色/深色/跟随系统）、语言切换（中文/English）、连接状态点与全局上/下行速度摘要；
-  - 左侧状态筛选（全部/下载中/做种中/校验中/排队中/已暂停/已完成/出错，带计数）与全局限速摘要；
-  - 主表格：搜索（名称/info_hash 大小写不敏感）、点击列头排序（`aria-sort`）、表头全选与行多选；列含大小、进度条+百分比、状态、peer 数、下载/上传速度、已下载、行内暂停/恢复/删除；空/加载/无匹配状态；
+- 功能（M28，qBittorrent 风格；M28 适配「海雾浅滩」主题与新版布局）：
+  - 左侧栏（墨青侧栏）：品牌标识、状态筛选（全部/下载中/做种中/校验中/排队中/已暂停/已完成/出错，带计数）、底部后端连接状态点与全局限速摘要；
+  - 工作区顶栏：当前筛选视图标题 + 添加 Torrent（文件选择 / 全窗口拖拽 `.torrent`）、对选中项的暂停/恢复/删除（支持多选）、设置、主题切换（浅色/深色/跟随系统）、语言切换（中文/English）；
+  - 传输总览（内容区上方）：全局实时下载/上传速度大数字与下载中/做种中/连接数/已完成计数，数据来自 `GET /api/v1/transfer` 与 SSE `transfer` 事件（每秒刷新；未收到数据时显示 0）；
+  - 主表格：搜索（名称/info_hash 大小写不敏感）、点击列头排序（`aria-sort`）、表头全选与行多选；列含文件类型徽标（按扩展名着色）、大小、进度条+百分比、状态、peer 数、下载/上传速度、已下载、行内暂停/恢复/删除；空/加载/无匹配状态（含空态插图与行提示）；
   - 详情抽屉（点击行或键盘 Enter/Space 打开，hash 路由 `#/torrent/<id>`，Esc 关闭）：概览（名称、info_hash、状态、进度、大小、速度、peers、保存路径 `out_dir`、限速、错误）、文件（优先级 `skip`/`normal`/`high` 下拉即提交）、Peers（地址/方向/传输/加密/上下行速率与字节，打开时每秒刷新）、Trackers（层级/URL）、限速（每 torrent KB/s）；头部有暂停/恢复/删除；
   - 设置对话框：默认下载目录（只读）、全局限速、队列并发上限、外观（浅色/深色/跟随系统）与语言（中文/English）；主题与语言立即生效并持久化 `localStorage`（`shoals.theme`/`shoals.locale`），主题写入 `<html data-theme>`；
   - 删除确认（可选同时删除已下载文件）；1 Hz SSE 快照实时更新；断线提示并以指数退避自动重连（期间回退轮询）；基础可访问性（图标按钮 `aria-label`、标签栏 `role=tab`、键盘可打开详情与操作控件、`prefers-reduced-motion` 关闭过渡）。

@@ -45,6 +45,11 @@ test('uploads a torrent and shows live row state via SSE', async ({ page, app })
   await expect(row.getByTestId('row-state')).toHaveText('做种中', { timeout: 10000 })
   await expect(row).toContainText('100%')
   await expect(page.getByTestId('filter-count-seeding')).toHaveText('1')
+  // 传输总览来自 GET /api/v1/transfer 与 SSE transfer 事件：做种中计数 1、无连接。
+  await expect(page.getByTestId('tide-fact-seeding').locator('dd')).toHaveText('1', {
+    timeout: 5000,
+  })
+  await expect(page.getByTestId('tide-connections')).toHaveText('0')
 })
 
 test('detail drawer shows overview/files/peers/trackers and edits priority and limits', async ({

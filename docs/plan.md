@@ -2,7 +2,7 @@
 
 > 状态：定稿（2027-01-01）。后续所有实现（人工或 AI）以本文件为准。
 > 规范有歧义时：先列问题，不要自行假设。
-> 变更记录：2027-01-01 初版（M0–M3 详细任务单；M4+ 先列验收标准）；2027-01-01 项目名定为 shoals（同步目录树根名）；2027-01-01 v0.5 验收：M0–M10 全部实现并通过验收（fmt/clippy/test/前端类型检查与构建/rqbit 互通 6 项）；2027-01-01 新增 §9 后续路线图（v0.6–v1.0，M11–M35，规划）；2027-01-02 补 M26 详细任务单（磁盘批处理/读缓存、SHA-1 移出主循环、消息解析减拷贝、criterion 基准与 soak，新增 dev 依赖 criterion）；2027-01-02 M26 完成（基准对比与 soak 记录见 docs/benchmarks.md）；2027-01-02 补 M27 详细任务单（serve 状态目录、可选 TOML 配置文件、重启恢复与 fastresume 统一到状态目录，新增 toml 依赖）；2027-01-02 M27 完成；2027-01-02 补 M28 详细任务单（qBittorrent 风格 Web UI、深色主题、zh/en i18n、Playwright E2E 与详情 peers/trackers DTO 扩展；按用户要求放开前端 UI 组件库/状态管理库约束，选用 naive-ui + pinia；新增 dev 依赖 @playwright/test）；2027-01-02 M28 完成；2027-01-02 补 M29 详细任务单（远程访问 `--bind`、访问令牌鉴权（API/SSE/静态资源）、Origin/CSRF、每 IP 限流与安全文档；不新增依赖）；2027-01-02 M29 完成。
+> 变更记录：2027-01-01 初版（M0–M3 详细任务单；M4+ 先列验收标准）；2027-01-01 项目名定为 shoals（同步目录树根名）；2027-01-01 v0.5 验收：M0–M10 全部实现并通过验收（fmt/clippy/test/前端类型检查与构建/rqbit 互通 6 项）；2027-01-01 新增 §9 后续路线图（v0.6–v1.0，M11–M35，规划）；2027-01-02 补 M26 详细任务单（磁盘批处理/读缓存、SHA-1 移出主循环、消息解析减拷贝、criterion 基准与 soak，新增 dev 依赖 criterion）；2027-01-02 M26 完成（基准对比与 soak 记录见 docs/benchmarks.md）；2027-01-02 补 M27 详细任务单（serve 状态目录、可选 TOML 配置文件、重启恢复与 fastresume 统一到状态目录，新增 toml 依赖）；2027-01-02 M27 完成；2027-01-02 补 M28 详细任务单（qBittorrent 风格 Web UI、深色主题、zh/en i18n、Playwright E2E 与详情 peers/trackers DTO 扩展；按用户要求放开前端 UI 组件库/状态管理库约束，选用 naive-ui + pinia；新增 dev 依赖 @playwright/test）；2027-01-02 M28 完成；2027-01-02 M28 适配：新版「海雾浅滩」UI（侧栏品牌/连接状态、传输总览 TransferSummary、文件类型徽标）与全局传输统计 API（`GET /api/v1/transfer` + SSE `transfer` 事件）；2027-01-02 补 M29 详细任务单（远程访问 `--bind`、访问令牌鉴权（API/SSE/静态资源）、Origin/CSRF、每 IP 限流与安全文档；不新增依赖）；2027-01-02 M29 完成。
 
 ## 0. 一页概览
 
@@ -158,14 +158,15 @@ shoals/
 | `POST /api/v1/torrents/{id}/resume` | 恢复（M11）：重新启动并重校验已有数据；仅 `paused` 允许 |
 | `PATCH /api/v1/torrents/{id}/files` | 更新文件选择/优先级（M13）：JSON `{"priorities":[...]}`；成功返回详情 |
 | `PATCH /api/v1/torrents/{id}/limits` | 动态更新每 torrent 限速（M14）：JSON `{"max_down_bps": u64, "max_up_bps": u64}`；不重启任务，返回详情 |
-| `GET /api/v1/events` | SSE 事件流 |
+| `GET /api/v1/transfer` | 全局传输统计（M28 适配新版 Web UI 传输总览：全局速率/连接数/累计字节/状态计数/限速与队列上限） |
+| `GET /api/v1/events` | SSE 事件流（1 Hz `snapshot` 与 `transfer` + 状态变化事件） |
 
 - pause/resume（M11）：成功返回 200 + 详情 DTO；不存在 404；状态不合法（暂停 `done`/`error`、恢复非 `paused`）409 `invalid_state`（`seeding` 可暂停与恢复）；暂停中再次 pause 幂等成功；重启 serve 不保留 `paused`（M27 持久化）。
 - 文件选择/优先级（M13）：`files` 每项含 `priority`（`skip`/`normal`/`high`，默认 `normal`）。`PATCH /api/v1/torrents/{id}/files` 的 `priorities` 长度必须等于文件数且至少一个非 `skip`（否则 400 `invalid_request`）；不存在 404；`error` 状态 409 `invalid_state`；`paused` 只保存待恢复生效，其余状态取消当前任务后以新选择重启（重校验 needed piece，状态回到 `verifying`）。跨文件边界规则与进度口径见 §6 M13 任务单：`progress` 以 needed piece 覆盖字节数（`Progress::target_bytes`）为分母，`total_bytes` 仍为 torrent 总长度。
 - 限速（M14）：令牌桶（字节/秒，`0` = 不限）；每 torrent 桶（详情 `max_down_bps`/`max_up_bps`，0 = 不单独限制）+ 全局限速桶（SessionInfo 字段）两级同时生效，有效速率取较慢者。下载在出站 peer 读到 `Piece` 块后按块字节数申请配额，上传在入站做种发出 `Piece` 前申请（跨连接/跨 torrent 聚合）；`PATCH /api/v1/session` 与 `PATCH /api/v1/torrents/{id}/limits` 动态改速率，不重启任务、不改变状态、不新增 SSE 事件；非法 JSON/负数 400，不存在 404。
 - 限速（M14）：令牌桶（字节/秒，`0` = 不限）；每 torrent 桶（详情 `max_down_bps`/`max_up_bps`，0 = 不单独限制）+ 全局限速桶（SessionInfo 字段）两级同时生效，有效速率取较慢者。下载在出站 peer 读到 `Piece` 块后按块字节数申请配额，上传在入站做种发出 `Piece` 前申请（跨连接/跨 torrent 聚合）；`PATCH /api/v1/session` 与 `PATCH /api/v1/torrents/{id}/limits` 动态改速率，不重启任务、不改变状态、不新增 SSE 事件；非法 JSON/负数 400，不存在 404。
 - 队列与并发上限（M15）：下载槽 = 处于校验/下载且未完成过的任务；做种槽 = 做种中或已完成任务重校验中。添加/恢复/选择变更时槽位已满 → `queued`（不启动引擎、不注册入站路由）；槽位释放（完成、暂停、删除、出错、调大上限）后按 id 升序自动提升，1 Hz ticker 兜底；下载完成时做种槽满且开启做种 → 取消引擎、标记已完成并 `queued` 等待做种槽（`completed` 在真正进入 seeding 时广播）；`queued` 可 pause，`resume` 遇满槽重新 `queued`。`PATCH /api/v1/session` 的队列字段可动态调整并立即重排。
-- 事件：1 Hz `snapshot`（全部摘要）+ 状态变化即时事件（added/completed/error/removed/paused/resumed）；断线重连；失败回退轮询。
+- 事件：1 Hz `snapshot`（全部摘要）与 `transfer`（全局传输统计，M28 适配）+ 状态变化即时事件（added/completed/error/removed/paused/resumed）；断线重连；失败回退轮询。
 - DTO 摘要：`{id: u64, name, info_hash(hex), state, total_bytes, downloaded_bytes, progress, down_bps, up_bps, peers, error}`；`state`：`queued | verifying | downloading | paused | seeding | done | error`（`paused` M11、`seeding` M12 加入；serve 下载完成进入 `seeding`，`done` 保留定义但正常不再进入）。详情另含 `files[{path, length, priority}]`（`priority` M13 加入）与 `max_down_bps`/`max_up_bps`（M14 加入，每 torrent 限速）。
 - 并发：`Session` 持有 `HashMap<u64, Arc<TorrentHandle>>`；API 处理经 mpsc 发命令给 Session；SSE 用 `broadcast`；快照用原子计数。Ctrl-C 统一取消。
 - 安全：只绑 loopback；校验 `Host`/`Origin`（防 DNS rebinding）；上传大小上限；错误统一 JSON `{code, message}`；静态资源用 `ServeDir`。
@@ -785,6 +786,7 @@ Have: 0-1
     - `out_dir: String`（保存路径）；
     - `trackers: [{url, tier}]`（来自 metainfo `tracker_tiers`/`trackers`，`tier` 从 1 开始；无实时 announce 状态）；
     - `peer_list: [{addr, direction, transport, encrypted, down_bytes, up_bytes, down_bps, up_bps}]`（字段名用 `peer_list`：摘要已有 `peers`（连接数），flatten 后不能重名；`direction` 为 `inbound`/`outbound`；`transport` 为 `tcp`/`utp`；`encrypted` 为 MSE/RC4 消息流）。
+    - 全局传输统计（M28 适配「海雾浅滩」新版 UI 的传输总览）：新增 `GET /api/v1/transfer` 与 SSE `transfer` 事件（每秒随 `snapshot` 广播），字段 `{down_bps, up_bps, connections, downloaded_bytes, uploaded_bytes, counts{all,queued,verifying,downloading,paused,done,seeding,error}, max_down_bps, max_up_bps, max_active_downloads, max_active_seeds}`；由 actor 汇总各条目（`summary` 速率/peer/已下载、`uploaded_bytes`、状态计数）与共享限速/队列上限；前端 `TransferSummary` 使用之（不再由列表聚合）。
   - **core peer 统计**：新增 `btd-core/src/peer/stats.rs`：`PeerRegistry`（共享计数注册表：`register(addr, direction, transport, encrypted)` 返回 RAII `PeerHandle`，drop 注销；`add_down`/`add_up` 累加接受的块字节；`snapshots()`）；`Progress` 内嵌 registry 并新增 `pub fn peer_snapshots(&self)`。出站 `run_peer_session` 握手成功后注册（transport 由 `PeerIo::is_utp()`、encrypted 由 `Negotiated.mode == CryptoMode::Rc4`；收到被接受的 `Piece` 块时 `add_down`）；入站 `run_inbound_task` 握手成功后注册（发出 `Piece` 时 `add_up`）。
   - **serve peers 速率**：`TorrentHandle` 保存 `trackers`（构造时从 metainfo 计算）与 `peers: Mutex<Vec<PeerInfo>>`；Session 1 Hz ticker 对每个条目用 `progress.peer_snapshots()` 与上次累计字节差分计算每 peer 速率（新出现的 peer 首秒速率为 0；对端消失后从列表移除）。
   - **多选批量操作**：前端对选中项按顺序逐项调用既有单条 pause/resume/delete API，汇总错误（后端不新增批量端点）。
@@ -792,12 +794,12 @@ Have: 0-1
   - **CI**：新增 `e2e` job（ubuntu-latest：`cargo build -p btd`、Node 22、`npm ci`、`npx playwright install --with-deps chromium`、`npm run build`、`npm run e2e`）；`web` job 保持 `npm ci && npm run typecheck && npm run build`。
 - 模块与接口：
   - `btd-core/src/peer/stats.rs`（新）：`PeerRegistry`/`PeerHandle`/`PeerDirection`/`PeerTransport`/`PeerSnapshot`；`peer/mod.rs` 导出；`engine.rs` `Progress` 增加 registry 与 `peer_snapshots()`、conn 任务传入 registry；`conn.rs` 出/入站注册与块字节累加、`PeerIo::is_utp()`。
-  - `btd/src/serve.rs`：`TorrentDetail` 新增 `out_dir`/`trackers`/`peer_list` 与 `PeerDto`/`TrackerDto`；`TorrentHandle` 保存 trackers/peers；`session_actor` ticker 更新 peers 与速率。
+  - `btd/src/serve.rs`：`TorrentDetail` 新增 `out_dir`/`trackers`/`peer_list` 与 `PeerDto`/`TrackerDto`；`TorrentHandle` 保存 trackers/peers；`session_actor` ticker 更新 peers 与速率；新增 `TransferInfo`/`TorrentCounts`、`SessionCommand::Transfer`、`Session::transfer`、`GET /api/v1/transfer` 与 SSE `transfer` 事件（`transfer_info` 汇总）。
   - `web/`：`package.json`（`naive-ui`、`pinia`、dev `@playwright/test`、`scripts.e2e`）；`src/api.ts`（新增类型与字段）、`src/format.ts`、`src/i18n/index.ts`、`src/stores/{session,torrents,ui}.ts`、`src/components/{TopBar,SideBar,TorrentTable,DetailDrawer,SettingsModal,DeleteModal,AppShell,TabsBar,Icon}.vue`、`src/App.vue`、`src/style.css`、`src/main.ts`、`playwright.config.ts`、`e2e/*.spec.ts`、`e2e/fixtures.ts`、`e2e/torrent.ts`。
   - 文档：`CLAUDE.md`、`docs/plan.md`（§1/§3.6/§9.2/§9.4 约束更新与本任务单）、`README.md` Web 章节与已知限制。
 - 测试：
   - core：`peer::stats` 单测（注册/drop 注销/累加/快照/多克隆共享）；`Progress::peer_snapshots`；engine 测试：出站下载快照出现 outbound（tcp、down_bytes > 0）、入站做种快照出现 inbound（up_bytes > 0）、MSE 加密连接 `encrypted == true`、uTP 连接 `transport == utp`、连接断开后快照清空。
-  - serve：详情 JSON 含 `out_dir`/`trackers`（tier 从 1 起）/`peer_list`；做种接受 leecher 请求后 detail 的 `peer_list` 出现 inbound 条目且 `up_bytes > 0`、加密连接 `encrypted == true`、持续上传时 `up_bps > 0`、断开后清空；既有详情断言不回归。
+  - serve：`GET /api/v1/transfer` 初始全 0、上传后 counts/累计字节/限速与队列上限正确、暂停后计数更新；SSE `transfer` 事件随 `snapshot` 广播；详情 JSON 含 `out_dir`/`trackers`（tier 从 1 起）/`peer_list`；做种接受 leecher 请求后 detail 的 `peer_list` 出现 inbound 条目且 `up_bytes > 0`、加密连接 `encrypted == true`、持续上传时 `up_bps > 0`、断开后清空；既有详情断言不回归。
   - web：`vue-tsc --noEmit`、`npm run build`、`npm run e2e` 全绿。
   - 回归：既有 serve/CLI/core 测试与 rqbit 互通。
 - 已知限制（权威记录）：为 qBittorrent Web UI 的**功能形态参考**而非像素级复刻；不支持按 URL/magnet 添加（沿用 `.torrent` 文件上传与拖拽）；文件表不显示每文件进度（后端无每文件进度）；peers 表不显示客户端名/版本与扩展状态（后端未暴露）；trackers 表仅列出配置的 tracker（URL/层级），不显示实时 announce 状态/消息/peers 数；每 peer 速率按 1 Hz 采样、首次出现的 peer 首秒速率为 0；`encrypted` 仅表示 MSE/RC4 消息流（MSE 明文选择不算加密）；多选批量操作为前端逐项串行调用既有单条 API（非原子批处理）；E2E 仅 Chromium 单机离线，不覆盖 SSE 断线重连弱网场景与移动端；无图标库（内联 SVG）；移动端仅基本响应式（抽屉全屏、侧栏可收起），未做触控专门优化。

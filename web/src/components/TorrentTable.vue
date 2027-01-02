@@ -64,6 +64,28 @@ function shortHash(hash: string): string {
   return hash.length > 12 ? `${hash.slice(0, 12)}…` : hash
 }
 
+/** 文件名扩展名（小写，无扩展名时为空串）。 */
+function fileExt(name: string): string {
+  const dot = name.lastIndexOf('.')
+  return dot > 0 && dot < name.length - 1 ? name.slice(dot + 1).toLowerCase() : ''
+}
+
+/** 文件类型色调（纯视觉，用于名称前的类型徽标）：安装包/镜像、压缩包、程序包、视频、其他。 */
+function fileKind(name: string): string {
+  const ext = fileExt(name)
+  if (['iso', 'img', 'dmg', 'vhd', 'vhdx'].includes(ext)) return 'iso'
+  if (['zip', 'rar', '7z', 'tar', 'gz', 'bz2', 'xz'].includes(ext)) return 'archive'
+  if (['msi', 'exe', 'deb', 'rpm', 'apk', 'pkg', 'appimage'].includes(ext)) return 'pkg'
+  if (['mkv', 'mp4', 'avi', 'mov', 'webm', 'm4v', 'ts', 'flv', 'wmv'].includes(ext)) return 'video'
+  return 'file'
+}
+
+/** 徽标文字：扩展名前 4 位大写（如 ISO / ZIP / MKV），无扩展名显示 FILE。 */
+function fileGlyph(name: string): string {
+  const ext = fileExt(name)
+  return ext ? ext.slice(0, 4).toUpperCase() : 'FILE'
+}
+
 function openRow(id: number): void {
   ui.openDetail(id)
 }
@@ -94,7 +116,7 @@ const selectedCount = computed(() => torrents.selectedIds.size)
       <div class="search-box" data-testid="search-box">
         <NInput
           v-model:value="torrents.search"
-          size="small"
+          size="medium"
           clearable
           :placeholder="t('search.placeholder')"
           :input-props="{ 'aria-label': t('search.aria') }"
@@ -108,22 +130,37 @@ const selectedCount = computed(() => torrents.selectedIds.size)
       <span v-if="selectedCount > 0" class="muted selected-count">
         {{ selectedCount }}
       </span>
+      <span class="list-hint">
+        <Icon name="info" :size="13" />
+        {{ t('list.openHint') }}
+      </span>
     </div>
 
-    <div v-if="torrents.loading && torrents.all.length === 0" class="empty" data-testid="loading-state">
+    <div v-if="torrents.loading && torrents.all.length === 0" class="empty empty-plain" data-testid="loading-state">
       {{ t('list.loading') }}
     </div>
 
     <div v-else-if="torrents.all.length === 0" class="empty" data-testid="empty-state">
+      <div class="empty-art" aria-hidden="true">
+        <span class="empty-ring ring-c" />
+        <span class="empty-ring ring-a" />
+        <span class="empty-ring ring-b" />
+        <span class="empty-art-icon"><Icon name="waves" :size="30" /></span>
+      </div>
       <p class="empty-title">{{ t('list.emptyTitle') }}</p>
       <p class="muted">{{ t('list.emptyHint') }}</p>
-      <NButton type="primary" size="small" data-testid="empty-add" @click="emit('add')">
+      <NButton type="primary" size="medium" data-testid="empty-add" @click="emit('add')">
         <template #icon><Icon name="plus" /></template>
         {{ t('toolbar.add') }}
       </NButton>
     </div>
 
-    <div v-else-if="torrents.visible.length === 0" class="empty" data-testid="no-match">
+    <div v-else-if="torrents.visible.length === 0" class="empty empty-plain" data-testid="no-match">
+      <div class="empty-art empty-art-sm" aria-hidden="true">
+        <span class="empty-ring ring-a" />
+        <span class="empty-ring ring-b" />
+        <span class="empty-art-icon"><Icon name="search" :size="21" /></span>
+      </div>
       <p class="empty-title">{{ t('list.noMatch') }}</p>
       <p class="muted">{{ t('list.noMatchHint') }}</p>
     </div>
@@ -173,7 +210,7 @@ const selectedCount = computed(() => torrents.selectedIds.size)
             :aria-label="t('row.open', { name: item.name })"
             :aria-selected="torrents.selectedIds.has(item.id)"
             @click="openRow(item.id)"
-            @keydown.enter.self="openRow(item.id)"
+              @keydown.enter.prevent.self="openRow(item.id)"
             @keydown.space.prevent.self="openRow(item.id)"
           >
             <td class="col-check" @click.stop>
@@ -184,9 +221,15 @@ const selectedCount = computed(() => torrents.selectedIds.size)
               />
             </td>
             <td class="col-name">
-              <div class="name-cell">
-                <span class="name-text" :title="item.name">{{ item.name }}</span>
-                <span class="hash-text" :title="item.info_hash">{{ shortHash(item.info_hash) }}</span>
+              <div class="name-row">
+                <span class="file-badge" :class="`file-${fileKind(item.name)}`" aria-hidden="true">
+                  {{ fileGlyph(item.name) }}
+                </span>
+                <div class="name-cell">
+                  <span class="name-text" :title="item.name">{{ item.name }}</span>
+                  <span class="hash-text" :title="item.info_hash">{{ shortHash(item.info_hash) }}</span>
+                </div>
+                <span class="row-chevron" aria-hidden="true"><Icon name="chevron" :size="15" /></span>
               </div>
               <div v-if="item.error" class="row-error" :title="item.error">{{ item.error }}</div>
             </td>
@@ -198,7 +241,7 @@ const selectedCount = computed(() => torrents.selectedIds.size)
                   :percentage="Math.round(item.progress * 100)"
                   :show-indicator="false"
                   :status="progressStatus(item)"
-                  :height="8"
+                  :height="6"
                   :border-radius="3"
                 />
                 <span class="pct">{{ formatPercent(item.progress) }}</span>
