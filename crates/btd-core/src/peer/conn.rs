@@ -441,7 +441,7 @@ async fn run_peer_session(
     } = negotiated;
     let remote_fast = remote_handshake.supports_fast();
     let (read_half, write_half) = tokio::io::split(stream);
-    let mut reader = Rc4Reader::new(read_half, recv, leftover);
+    let reader = Rc4Reader::new(read_half, recv, leftover);
     let mut writer = Rc4Writer::new(write_half, send);
 
     // 2. 已连接：通知引擎，并向 PieceManager 注册（初始可用位图为空）。
@@ -467,12 +467,14 @@ async fn run_peer_session(
     }
 
     // 3. 读消息放进独立 reader 任务经 channel 转发，避免 select! 取消半读而损坏流。
+    // M26：使用持久 MessageReader（每连接一个读缓冲，跨消息复用、减少底层 read 调用）。
     let (msg_tx, mut msg_rx) = mpsc::channel::<Result<Message, MessageError>>(16);
     let download_limits = config.rate_limits.clone();
     let reader_cancel = cancel.clone();
     let reader_task = tokio::spawn(async move {
+        let mut messages = message::MessageReader::new(reader);
         loop {
-            let result = message::read_message(&mut reader).await;
+            let result = messages.read_message().await;
             // M14 下载限速：读到数据块后、转交主循环前按块字节数申请配额（暂停继续读
             // socket 形成反压）；被取消时不转发消息并退出。
             if let Ok(Message::Piece { block, .. }) = &result {
@@ -882,7 +884,7 @@ pub(crate) async fn run_inbound_task(
     } = negotiated;
     let remote_fast = remote_handshake.supports_fast();
     let (read_half, write_half) = tokio::io::split(stream);
-    let mut reader = Rc4Reader::new(read_half, recv, leftover);
+    let reader = Rc4Reader::new(read_half, recv, leftover);
     let mut writer = Rc4Writer::new(write_half, send);
 
     progress.peer_connected();
@@ -890,10 +892,12 @@ pub(crate) async fn run_inbound_task(
     let write_timeout = config.request_timeout;
 
     // 读消息放进独立 reader 任务，避免 select! 取消半读损坏流。
+    // M26：使用持久 MessageReader（每连接一个读缓冲，跨消息复用）。
     let (msg_tx, mut msg_rx) = mpsc::channel::<Result<Message, MessageError>>(16);
     let reader_task = tokio::spawn(async move {
+        let mut messages = message::MessageReader::new(reader);
         loop {
-            let result = message::read_message(&mut reader).await;
+            let result = messages.read_message().await;
             let failed = result.is_err();
             if msg_tx.send(result).await.is_err() {
                 break;
@@ -935,7 +939,8 @@ pub(crate) async fn run_inbound_task(
 
         // 先 choke 对方，收到 Unchoke 指令后才允许请求。
         let mut peer_choking = true;
-        let mut cached_piece: Option<(u32, Vec<u8>)> = None;
+        // 本连接最近读取的 piece（M26：由 Storage 共享读缓存返回的 Arc；命中共享缓存不读盘）。
+        let mut cached_piece: Option<(u32, Arc<Vec<u8>>)> = None;
         let mut last_received = Instant::now();
         let mut next_keepalive = last_received + config.keepalive_interval;
 
@@ -1013,7 +1018,7 @@ pub(crate) async fn run_inbound_task(
                             if need_read {
                                 let storage_handle = Arc::clone(&storage);
                                 let read = tokio::task::spawn_blocking(move || {
-                                    storage_handle.read_piece(index)
+                                    storage_handle.read_piece_cached(index)
                                 })
                                 .await;
                                 match read {

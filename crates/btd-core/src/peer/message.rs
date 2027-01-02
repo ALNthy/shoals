@@ -6,6 +6,16 @@
 //! - 长度上限 [`MAX_MESSAGE_SIZE`]（1 MiB）：读取时在读取/分配负载之前检查；
 //! - 未知 id：丢弃负载并返回 [`Message::Unknown`]（丢弃过程使用固定大小的栈缓冲，不分配负载缓冲）；
 //! - 已知消息的负载长度与结构不符时返回 [`MessageError::InvalidLength`]。
+//!
+//! M26 消息解析减拷贝（见 `docs/plan.md` §6 M26）：
+//! - [`MessageReader`] 持有每个连接一个持久读缓冲（初始 [`READ_BUFFER_INITIAL`]、上限
+//!   [`READ_BUFFER_SIZE`] 字节），一次 `read` 读入多条小消息/整帧，后续消息直接从缓冲切片解析，
+//!   大幅减少底层 `read` 调用；小消息不分配，`Piece`/`Bitfield`/`Extended` 只在构造消息时做一次
+//!   必要拷贝，未知消息分块丢弃不分配；超过缓冲上限的帧取缓冲前缀后直接读到目标缓冲；
+//! - 自由函数 [`read_message`] 保持「只读当前消息所需字节、不预读」的语义（兼容调用方继续使用同一
+//!   读取器），与小消息的共享解码逻辑一致；
+//! - `encode_message` 单次分配写入完整帧（输出字节与原先一致）；BEP 52 `Hashes` 负载只解析一次
+//!   bencode。
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
@@ -52,6 +62,11 @@ const ID_HASH_REJECT: u8 = 23;
 
 /// 丢弃未知消息负载时使用的栈缓冲大小（字节）。
 const DISCARD_BUFFER_SIZE: usize = 1024;
+
+/// [`MessageReader`] 读缓冲的初始容量（字节，M26）。
+pub const READ_BUFFER_INITIAL: usize = 8 * 1024;
+/// [`MessageReader`] 读缓冲的容量上限（字节，M26）：帧负载超过该值的走直接读取路径。
+pub const READ_BUFFER_SIZE: usize = 64 * 1024;
 
 /// BitTorrent 对等协议消息。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -235,19 +250,6 @@ fn check_length(length: usize) -> Result<(), MessageError> {
     }
 }
 
-/// 校验无负载消息的负载长度为 0。
-fn expect_empty(actual: usize, name: &'static str) -> Result<(), MessageError> {
-    if actual == 0 {
-        Ok(())
-    } else {
-        Err(MessageError::InvalidLength {
-            name,
-            expected: "0",
-            actual,
-        })
-    }
-}
-
 /// 校验定长消息的负载长度。
 fn expect_len(
     actual: usize,
@@ -282,11 +284,29 @@ async fn discard_payload<R: AsyncRead + Unpin>(
     Ok(())
 }
 
-/// 解析 BEP 52 hash 消息共有的 bencode 字段：`pieces root` 与四个 u32 字段。
+/// BEP 52 hash 消息负载解析结果（M26：单次 bencode 解析取出全部字段）。
+struct HashFields {
+    /// 文件 `pieces root`。
+    pieces_root: [u8; 32],
+    /// 起始层。
+    base_layer: u32,
+    /// 首个哈希下标。
+    index: u32,
+    /// 请求的哈希个数。
+    length: u32,
+    /// 证明层数。
+    proof_layers: u32,
+    /// 仅 `hashes` 消息（`want_hashes`）解析时填充。
+    hashes: Option<Vec<u8>>,
+}
+
+/// 解析 BEP 52 hash 消息的 bencode 负载：`pieces root` 与四个 u32 字段；`want_hashes` 时
+/// 同时取出 `hashes` 字节串（M26：`Hashes` 负载只解析一次，原先解析两次）。
 fn parse_hash_payload(
     payload: &[u8],
     name: &'static str,
-) -> Result<([u8; 32], u32, u32, u32, u32), MessageError> {
+    want_hashes: bool,
+) -> Result<HashFields, MessageError> {
     let invalid = |reason: String| MessageError::InvalidPayload { name, reason };
     let node =
         crate::bencode::parse(payload).map_err(|err| invalid(format!("bencode 错误：{err}")))?;
@@ -312,7 +332,23 @@ fn parse_hash_payload(
     let index = read_u32(b"index")?;
     let length = read_u32(b"length")?;
     let proof_layers = read_u32(b"proof layers")?;
-    Ok((pieces_root, base_layer, index, length, proof_layers))
+    let hashes = if want_hashes {
+        let bytes = node
+            .get(b"hashes")
+            .and_then(|value| value.as_bytes())
+            .ok_or_else(|| invalid("缺少 hashes 或不是字节串".to_string()))?;
+        Some(bytes.to_vec())
+    } else {
+        None
+    };
+    Ok(HashFields {
+        pieces_root,
+        base_layer,
+        index,
+        length,
+        proof_layers,
+        hashes,
+    })
 }
 
 /// 把 hash 消息字段编码为 bencode 字典负载。
@@ -346,9 +382,166 @@ fn encode_hash_payload(
     crate::bencode::Node::dict(entries).encode()
 }
 
-/// 读取一条消息。
+/// 已知消息 id 的固定长度信息：`(名称, 期望长度文本, 期望负载字节数)`；可变长度返回 `None`。
+fn fixed_message_info(id: u8) -> Option<(&'static str, &'static str, usize)> {
+    match id {
+        ID_CHOKE => Some(("choke", "0", 0)),
+        ID_UNCHOKE => Some(("unchoke", "0", 0)),
+        ID_INTERESTED => Some(("interested", "0", 0)),
+        ID_NOT_INTERESTED => Some(("not interested", "0", 0)),
+        ID_HAVE => Some(("have", "4", 4)),
+        ID_REQUEST => Some(("request", "12", 12)),
+        ID_CANCEL => Some(("cancel", "12", 12)),
+        ID_PORT => Some(("port", "2", 2)),
+        ID_SUGGEST_PIECE => Some(("suggest piece", "4", 4)),
+        ID_HAVE_ALL => Some(("have all", "0", 0)),
+        ID_HAVE_NONE => Some(("have none", "0", 0)),
+        ID_REJECT_REQUEST => Some(("reject request", "12", 12)),
+        ID_ALLOWED_FAST => Some(("allowed fast", "4", 4)),
+        _ => None,
+    }
+}
+
+/// 是否为已实现的已知消息 id（未知 id 的负载走丢弃路径，不分配）。
+fn is_known_id(id: u8) -> bool {
+    fixed_message_info(id).is_some()
+        || matches!(
+            id,
+            ID_BITFIELD | ID_PIECE | ID_EXTENDED | ID_HASH_REQUEST | ID_HASHES | ID_HASH_REJECT
+        )
+}
+
+/// 从已读出的负载字节解码消息（同步；[`read_message`] 与 [`MessageReader`] 共享）。
+///
+/// 固定长度消息校验长度后读取整数；可变长度消息按切片取一次必要拷贝
+/// （`Bitfield`/`Piece`/`Extended`）或做单次 bencode 解析（hash 消息）；
+/// 未知 id 返回 [`Message::Unknown`]（流式路径单独处理未知 id 的丢弃）。
+fn decode_payload(id: u8, payload: &[u8]) -> Result<Message, MessageError> {
+    // 仅在上方长度校验通过后调用；越界不可能发生（防御性返回 Unknown 而非 panic）。
+    let read_u32 = |offset: usize| -> Option<u32> {
+        let bytes = payload.get(offset..offset + 4)?;
+        let mut array = [0u8; 4];
+        array.copy_from_slice(bytes);
+        Some(u32::from_be_bytes(array))
+    };
+    if let Some((name, expected_text, expected)) = fixed_message_info(id) {
+        expect_len(payload.len(), expected, name, expected_text)?;
+        return Ok(match id {
+            ID_CHOKE => Message::Choke,
+            ID_UNCHOKE => Message::Unchoke,
+            ID_INTERESTED => Message::Interested,
+            ID_NOT_INTERESTED => Message::NotInterested,
+            ID_HAVE => Message::Have {
+                index: read_u32(0).unwrap_or(0),
+            },
+            ID_REQUEST => Message::Request {
+                index: read_u32(0).unwrap_or(0),
+                begin: read_u32(4).unwrap_or(0),
+                length: read_u32(8).unwrap_or(0),
+            },
+            ID_CANCEL => Message::Cancel {
+                index: read_u32(0).unwrap_or(0),
+                begin: read_u32(4).unwrap_or(0),
+                length: read_u32(8).unwrap_or(0),
+            },
+            ID_PORT => {
+                let port = payload
+                    .get(0..2)
+                    .and_then(|bytes| <[u8; 2]>::try_from(bytes).ok())
+                    .map(u16::from_be_bytes)
+                    .unwrap_or(0);
+                Message::Port { port }
+            }
+            ID_SUGGEST_PIECE => Message::SuggestPiece {
+                index: read_u32(0).unwrap_or(0),
+            },
+            ID_HAVE_ALL => Message::HaveAll,
+            ID_HAVE_NONE => Message::HaveNone,
+            ID_REJECT_REQUEST => Message::RejectRequest {
+                index: read_u32(0).unwrap_or(0),
+                begin: read_u32(4).unwrap_or(0),
+                length: read_u32(8).unwrap_or(0),
+            },
+            ID_ALLOWED_FAST => Message::AllowedFast {
+                index: read_u32(0).unwrap_or(0),
+            },
+            _ => Message::Unknown { id },
+        });
+    }
+    match id {
+        ID_BITFIELD => Ok(Message::Bitfield(payload.to_vec())),
+        ID_PIECE => {
+            // 负载 = index(4) + begin(4) + 块数据（≥ 8 字节），合计至少 16 字节。
+            if payload.len() < 16 {
+                return Err(MessageError::InvalidLength {
+                    name: "piece",
+                    expected: ">= 16",
+                    actual: payload.len(),
+                });
+            }
+            Ok(Message::Piece {
+                index: read_u32(0).unwrap_or(0),
+                begin: read_u32(4).unwrap_or(0),
+                block: payload.get(8..).unwrap_or_default().to_vec(),
+            })
+        }
+        ID_EXTENDED => {
+            // 扩展消息负载 = 1 字节扩展 id + 数据；至少 1 字节。
+            let Some((&ext_id, rest)) = payload.split_first() else {
+                return Err(MessageError::InvalidLength {
+                    name: "extended",
+                    expected: ">= 1",
+                    actual: 0,
+                });
+            };
+            Ok(Message::Extended {
+                id: ext_id,
+                payload: rest.to_vec(),
+            })
+        }
+        ID_HASH_REQUEST | ID_HASHES | ID_HASH_REJECT => decode_hash_payload(id, payload),
+        other => Ok(Message::Unknown { id: other }),
+    }
+}
+
+/// 解码 BEP 52 hash 消息（单次 bencode 解析）。
+fn decode_hash_payload(id: u8, payload: &[u8]) -> Result<Message, MessageError> {
+    let name = match id {
+        ID_HASH_REQUEST => "hash request",
+        ID_HASHES => "hashes",
+        _ => "hash reject",
+    };
+    let fields = parse_hash_payload(payload, name, id == ID_HASHES)?;
+    Ok(match id {
+        ID_HASH_REQUEST => Message::HashRequest {
+            pieces_root: fields.pieces_root,
+            base_layer: fields.base_layer,
+            index: fields.index,
+            length: fields.length,
+            proof_layers: fields.proof_layers,
+        },
+        ID_HASHES => Message::Hashes {
+            pieces_root: fields.pieces_root,
+            base_layer: fields.base_layer,
+            index: fields.index,
+            length: fields.length,
+            proof_layers: fields.proof_layers,
+            hashes: fields.hashes.unwrap_or_default(),
+        },
+        _ => Message::HashReject {
+            pieces_root: fields.pieces_root,
+            base_layer: fields.base_layer,
+            index: fields.index,
+            length: fields.length,
+            proof_layers: fields.proof_layers,
+        },
+    })
+}
+
+/// 读取一条消息（流式、不预读：只消费当前消息所需字节，调用方可继续使用同一读取器）。
 ///
 /// 帧格式：4 字节大端长度 L；L = 0 → keepalive；L ≥ 1 → 1 字节 id + (L−1) 字节负载。
+/// 热路径（每个 peer 连接的读任务）请改用 [`MessageReader`] 以复用读缓冲、减少底层 `read` 调用。
 ///
 /// # 错误
 /// - 在消息边界处对端正常关闭：[`MessageError::Eof`]；
@@ -373,44 +566,28 @@ pub async fn read_message<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Messag
 
     let id = reader.read_u8().await?;
     let payload_len = length - 1;
+    // 固定长度消息：先校验长度，再读入栈缓冲解码（不分配）。
+    if let Some((name, expected_text, expected)) = fixed_message_info(id) {
+        if payload_len != expected {
+            return Err(MessageError::InvalidLength {
+                name,
+                expected: expected_text,
+                actual: payload_len,
+            });
+        }
+        let mut small = [0u8; 12];
+        if expected > 0 {
+            reader.read_exact(&mut small[..expected]).await?;
+        }
+        return decode_payload(id, &small[..expected]);
+    }
     match id {
-        ID_CHOKE => {
-            expect_empty(payload_len, "choke")?;
-            Ok(Message::Choke)
-        }
-        ID_UNCHOKE => {
-            expect_empty(payload_len, "unchoke")?;
-            Ok(Message::Unchoke)
-        }
-        ID_INTERESTED => {
-            expect_empty(payload_len, "interested")?;
-            Ok(Message::Interested)
-        }
-        ID_NOT_INTERESTED => {
-            expect_empty(payload_len, "not interested")?;
-            Ok(Message::NotInterested)
-        }
-        ID_HAVE => {
-            expect_len(payload_len, 4, "have", "4")?;
-            Ok(Message::Have {
-                index: reader.read_u32().await?,
-            })
-        }
         ID_BITFIELD => {
             let mut bytes = vec![0u8; payload_len];
             reader.read_exact(&mut bytes).await?;
             Ok(Message::Bitfield(bytes))
         }
-        ID_REQUEST => {
-            expect_len(payload_len, 12, "request", "12")?;
-            Ok(Message::Request {
-                index: reader.read_u32().await?,
-                begin: reader.read_u32().await?,
-                length: reader.read_u32().await?,
-            })
-        }
         ID_PIECE => {
-            // 负载 = index(4) + begin(4) + 块数据（≥ 8 字节），合计至少 16 字节。
             if payload_len < 16 {
                 return Err(MessageError::InvalidLength {
                     name: "piece",
@@ -428,22 +605,7 @@ pub async fn read_message<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Messag
                 block,
             })
         }
-        ID_CANCEL => {
-            expect_len(payload_len, 12, "cancel", "12")?;
-            Ok(Message::Cancel {
-                index: reader.read_u32().await?,
-                begin: reader.read_u32().await?,
-                length: reader.read_u32().await?,
-            })
-        }
-        ID_PORT => {
-            expect_len(payload_len, 2, "port", "2")?;
-            Ok(Message::Port {
-                port: reader.read_u16().await?,
-            })
-        }
         ID_EXTENDED => {
-            // 扩展消息负载 = 1 字节扩展 id + 数据；至少 1 字节。
             if payload_len == 0 {
                 return Err(MessageError::InvalidLength {
                     name: "extended",
@@ -459,86 +621,10 @@ pub async fn read_message<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Messag
                 payload,
             })
         }
-        ID_SUGGEST_PIECE => {
-            expect_len(payload_len, 4, "suggest piece", "4")?;
-            Ok(Message::SuggestPiece {
-                index: reader.read_u32().await?,
-            })
-        }
-        ID_HAVE_ALL => {
-            expect_len(payload_len, 0, "have all", "0")?;
-            Ok(Message::HaveAll)
-        }
-        ID_HAVE_NONE => {
-            expect_len(payload_len, 0, "have none", "0")?;
-            Ok(Message::HaveNone)
-        }
-        ID_REJECT_REQUEST => {
-            expect_len(payload_len, 12, "reject request", "12")?;
-            Ok(Message::RejectRequest {
-                index: reader.read_u32().await?,
-                begin: reader.read_u32().await?,
-                length: reader.read_u32().await?,
-            })
-        }
-        ID_ALLOWED_FAST => {
-            expect_len(payload_len, 4, "allowed fast", "4")?;
-            Ok(Message::AllowedFast {
-                index: reader.read_u32().await?,
-            })
-        }
-        ID_HASH_REQUEST => {
+        ID_HASH_REQUEST | ID_HASHES | ID_HASH_REJECT => {
             let mut payload = vec![0u8; payload_len];
             reader.read_exact(&mut payload).await?;
-            let (pieces_root, base_layer, index, length, proof_layers) =
-                parse_hash_payload(&payload, "hash request")?;
-            Ok(Message::HashRequest {
-                pieces_root,
-                base_layer,
-                index,
-                length,
-                proof_layers,
-            })
-        }
-        ID_HASHES => {
-            let mut payload = vec![0u8; payload_len];
-            reader.read_exact(&mut payload).await?;
-            let (pieces_root, base_layer, index, length, proof_layers) =
-                parse_hash_payload(&payload, "hashes")?;
-            let node =
-                crate::bencode::parse(&payload).map_err(|err| MessageError::InvalidPayload {
-                    name: "hashes",
-                    reason: format!("bencode 错误：{err}"),
-                })?;
-            let hashes = node
-                .get(b"hashes")
-                .and_then(|value| value.as_bytes())
-                .ok_or_else(|| MessageError::InvalidPayload {
-                    name: "hashes",
-                    reason: "缺少 hashes 或不是字节串".to_string(),
-                })?
-                .to_vec();
-            Ok(Message::Hashes {
-                pieces_root,
-                base_layer,
-                index,
-                length,
-                proof_layers,
-                hashes,
-            })
-        }
-        ID_HASH_REJECT => {
-            let mut payload = vec![0u8; payload_len];
-            reader.read_exact(&mut payload).await?;
-            let (pieces_root, base_layer, index, length, proof_layers) =
-                parse_hash_payload(&payload, "hash reject")?;
-            Ok(Message::HashReject {
-                pieces_root,
-                base_layer,
-                index,
-                length,
-                proof_layers,
-            })
+            decode_payload(id, &payload)
         }
         other => {
             discard_payload(reader, payload_len).await?;
@@ -547,38 +633,208 @@ pub async fn read_message<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Messag
     }
 }
 
+/// 带持久读缓冲的消息读取器（M26）：每个连接一个实例，读缓冲跨消息复用。
+///
+/// 解码结果与错误语义与 [`read_message`] 完全一致，区别在读取策略：
+/// - 读缓冲按需增长（初始 [`READ_BUFFER_INITIAL`] 字节，上限 [`READ_BUFFER_SIZE`] 字节），
+///   一次 `read` 可读入多条小消息或整帧，后续消息直接从缓冲解析，大幅减少底层 `read` 调用；
+/// - 小消息直接从缓冲切片解析，不分配；`Piece`/`Bitfield`/`Extended` 只在构造 [`Message`] 时
+///   做一次必要拷贝；未知消息分块丢弃不分配；
+/// - 负载超过 [`READ_BUFFER_SIZE`] 的帧先取缓冲内已读前缀，其余字节直接 `read_exact` 到目标
+///   缓冲（不再经过内部读缓冲）。
+///
+/// 注意：`MessageReader` 会**预读**后续消息的字节进入缓冲。[`MessageReader::buffered`] 返回尚未
+/// 消费的字节；[`MessageReader::into_inner`] 取回底层读取器（缓冲中未消费字节被丢弃）。
+pub struct MessageReader<R> {
+    /// 底层读取器。
+    reader: R,
+    /// 读缓冲（长度为已分配的容量；有效未消费数据为 `buf[start..end]`）。
+    buf: Vec<u8>,
+    /// 已消费字节的起点。
+    start: usize,
+    /// 有效数据终点。
+    end: usize,
+}
+
+impl<R: AsyncRead + Unpin> MessageReader<R> {
+    /// 创建消息读取器（读缓冲在首次读取时惰性分配，初始 [`READ_BUFFER_INITIAL`] 字节）。
+    pub fn new(reader: R) -> Self {
+        Self {
+            reader,
+            buf: Vec::new(),
+            start: 0,
+            end: 0,
+        }
+    }
+
+    /// 已预读但尚未消费的字节（用于放弃本读取器时保留预读数据）。
+    pub fn buffered(&self) -> &[u8] {
+        &self.buf[self.start..self.end]
+    }
+
+    /// 取回底层读取器；缓冲中尚未消费的预读字节被丢弃（需要时先用 [`MessageReader::buffered`] 取回）。
+    pub fn into_inner(self) -> R {
+        self.reader
+    }
+
+    /// 当前缓冲中未消费的字节数。
+    fn available(&self) -> usize {
+        self.end - self.start
+    }
+
+    /// 确保缓冲内至少有 `needed`（≤ [`READ_BUFFER_SIZE`]）字节未消费数据。
+    ///
+    /// `boundary_eof` 为 `true`（仅消息边界的长度字段读取）时，缓冲为空且底层返回 EOF 报
+    /// [`MessageError::Eof`]；其余情况读到 EOF 报 [`MessageError::Io`]（消息被截断）。
+    async fn fill_until(&mut self, needed: usize, boundary_eof: bool) -> Result<(), MessageError> {
+        loop {
+            if self.available() >= needed {
+                return Ok(());
+            }
+            // 整理缓冲：把未消费数据移到开头，腾出尾部空间。
+            if self.start > 0 {
+                self.buf.copy_within(self.start..self.end, 0);
+                self.end -= self.start;
+                self.start = 0;
+            }
+            // 容量不足时按需增长（不超过 READ_BUFFER_SIZE）。
+            if self.buf.len() < needed {
+                let grown = needed
+                    .max(self.buf.len().saturating_mul(2))
+                    .clamp(READ_BUFFER_INITIAL, READ_BUFFER_SIZE);
+                self.buf.resize(grown, 0);
+            }
+            // 此时 end < needed ≤ buf.len()（compact 后 available == end，而 available < needed），
+            // 缓冲尾部必有可写空间。
+            let read = self.reader.read(&mut self.buf[self.end..]).await?;
+            if read == 0 {
+                return if boundary_eof && self.end == 0 {
+                    Err(MessageError::Eof)
+                } else {
+                    Err(MessageError::Io(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "读取消息时对端关闭连接",
+                    )))
+                };
+            }
+            self.end += read;
+        }
+    }
+
+    /// 丢弃 `length` 字节负载：先消耗缓冲内已读部分，余下从底层读取丢弃（固定栈缓冲，不分配）。
+    async fn discard_payload(&mut self, mut length: usize) -> Result<(), MessageError> {
+        let buffered = self.available().min(length);
+        self.start += buffered;
+        length -= buffered;
+        if self.available() == 0 {
+            self.start = 0;
+            self.end = 0;
+        }
+        if length > 0 {
+            discard_payload(&mut self.reader, length).await?;
+        }
+        Ok(())
+    }
+
+    /// 读取并消费一条消息（解码结果与错误语义同 [`read_message`]；会预读后续消息）。
+    ///
+    /// # 错误
+    /// 与 [`read_message`] 相同；在消息边界处对端正常关闭返回 [`MessageError::Eof`]。
+    pub async fn read_message(&mut self) -> Result<Message, MessageError> {
+        if self.available() == 0 {
+            self.fill_until(4, true).await?;
+        } else {
+            self.fill_until(4, false).await?;
+        }
+        let mut len_bytes = [0u8; 4];
+        len_bytes.copy_from_slice(&self.buf[self.start..self.start + 4]);
+        self.start += 4;
+        let length = u32::from_be_bytes(len_bytes) as usize;
+        if length == 0 {
+            if self.available() == 0 {
+                self.start = 0;
+                self.end = 0;
+            }
+            return Ok(Message::KeepAlive);
+        }
+        // 在任何分配/继续读取负载之前检查上限。
+        check_length(length)?;
+
+        self.fill_until(1, false).await?;
+        let id = self.buf[self.start];
+        self.start += 1;
+        let payload_len = length - 1;
+
+        if !is_known_id(id) {
+            // 未知 id：分块丢弃负载（不分配），保持流同步。
+            self.discard_payload(payload_len).await?;
+            return Ok(Message::Unknown { id });
+        }
+        if payload_len <= READ_BUFFER_SIZE {
+            // 常见路径：整段负载读入缓冲后从切片解码（一次必要拷贝）。
+            self.fill_until(payload_len, false).await?;
+            let message = decode_payload(id, &self.buf[self.start..self.start + payload_len])?;
+            self.start += payload_len;
+            if self.available() == 0 {
+                self.start = 0;
+                self.end = 0;
+            }
+            Ok(message)
+        } else {
+            // 大帧（> 64 KiB）：取缓冲中已读前缀，其余直接读入目标缓冲（不再经内部读缓冲）。
+            let prefix = self.available().min(payload_len);
+            let mut payload = vec![0u8; payload_len];
+            payload[..prefix].copy_from_slice(&self.buf[self.start..self.start + prefix]);
+            self.start += prefix;
+            let rest = payload_len - prefix;
+            if self.available() == 0 {
+                self.start = 0;
+                self.end = 0;
+            }
+            if rest > 0 {
+                self.reader.read_exact(&mut payload[prefix..]).await?;
+            }
+            decode_payload(id, &payload)
+        }
+    }
+}
+
 /// 把消息编码为完整帧（含 4 字节长度前缀）。
 ///
+/// M26：单次分配——先预留 4 字节长度前缀，直接在同一缓冲写入 id+负载后回填长度
+/// （原实现分配 body 与 frame 两个缓冲并拷贝两次）；输出字节完全不变。
 /// [`Message::Unknown`] 编码为 1 字节 id 的帧（id 不是已知的 0..=9 时读回仍是 `Unknown`）。
 /// 帧长度（含 id 字节）超过 [`MAX_MESSAGE_SIZE`] 或 piece 块数据不足 8 字节时返回错误。
 fn encode_message(message: &Message) -> Result<Vec<u8>, MessageError> {
-    // 先编码 id + 负载，再在最前面补 4 字节长度。
-    let mut body: Vec<u8> = Vec::new();
+    let mut frame: Vec<u8> = vec![0, 0, 0, 0];
     match message {
-        Message::KeepAlive => return Ok(vec![0, 0, 0, 0]),
-        Message::Choke => body.push(ID_CHOKE),
-        Message::Unchoke => body.push(ID_UNCHOKE),
-        Message::Interested => body.push(ID_INTERESTED),
-        Message::NotInterested => body.push(ID_NOT_INTERESTED),
+        Message::KeepAlive => return Ok(frame),
+        Message::Choke => frame.push(ID_CHOKE),
+        Message::Unchoke => frame.push(ID_UNCHOKE),
+        Message::Interested => frame.push(ID_INTERESTED),
+        Message::NotInterested => frame.push(ID_NOT_INTERESTED),
         Message::Have { index } => {
-            body.push(ID_HAVE);
-            body.extend_from_slice(&index.to_be_bytes());
+            frame.reserve(5);
+            frame.push(ID_HAVE);
+            frame.extend_from_slice(&index.to_be_bytes());
         }
         Message::Bitfield(bytes) => {
-            // 先检查上限，避免为大负载做无谓的拷贝。
+            // 先检查上限，避免为大负载做无谓的拷贝/分配。
             check_length(bytes.len() + 1)?;
-            body.push(ID_BITFIELD);
-            body.extend_from_slice(bytes);
+            frame.reserve(bytes.len() + 1);
+            frame.push(ID_BITFIELD);
+            frame.extend_from_slice(bytes);
         }
         Message::Request {
             index,
             begin,
             length,
         } => {
-            body.push(ID_REQUEST);
-            body.extend_from_slice(&index.to_be_bytes());
-            body.extend_from_slice(&begin.to_be_bytes());
-            body.extend_from_slice(&length.to_be_bytes());
+            frame.reserve(13);
+            frame.push(ID_REQUEST);
+            frame.extend_from_slice(&index.to_be_bytes());
+            frame.extend_from_slice(&begin.to_be_bytes());
+            frame.extend_from_slice(&length.to_be_bytes());
         }
         Message::Piece {
             index,
@@ -594,51 +850,58 @@ fn encode_message(message: &Message) -> Result<Vec<u8>, MessageError> {
                 });
             }
             check_length(block.len() + 9)?;
-            body.push(ID_PIECE);
-            body.extend_from_slice(&index.to_be_bytes());
-            body.extend_from_slice(&begin.to_be_bytes());
-            body.extend_from_slice(block);
+            frame.reserve(block.len() + 9);
+            frame.push(ID_PIECE);
+            frame.extend_from_slice(&index.to_be_bytes());
+            frame.extend_from_slice(&begin.to_be_bytes());
+            frame.extend_from_slice(block);
         }
         Message::Cancel {
             index,
             begin,
             length,
         } => {
-            body.push(ID_CANCEL);
-            body.extend_from_slice(&index.to_be_bytes());
-            body.extend_from_slice(&begin.to_be_bytes());
-            body.extend_from_slice(&length.to_be_bytes());
+            frame.reserve(13);
+            frame.push(ID_CANCEL);
+            frame.extend_from_slice(&index.to_be_bytes());
+            frame.extend_from_slice(&begin.to_be_bytes());
+            frame.extend_from_slice(&length.to_be_bytes());
         }
         Message::Port { port } => {
-            body.push(ID_PORT);
-            body.extend_from_slice(&port.to_be_bytes());
+            frame.reserve(3);
+            frame.push(ID_PORT);
+            frame.extend_from_slice(&port.to_be_bytes());
         }
         Message::SuggestPiece { index } => {
-            body.push(ID_SUGGEST_PIECE);
-            body.extend_from_slice(&index.to_be_bytes());
+            frame.reserve(5);
+            frame.push(ID_SUGGEST_PIECE);
+            frame.extend_from_slice(&index.to_be_bytes());
         }
-        Message::HaveAll => body.push(ID_HAVE_ALL),
-        Message::HaveNone => body.push(ID_HAVE_NONE),
+        Message::HaveAll => frame.push(ID_HAVE_ALL),
+        Message::HaveNone => frame.push(ID_HAVE_NONE),
         Message::RejectRequest {
             index,
             begin,
             length,
         } => {
-            body.push(ID_REJECT_REQUEST);
-            body.extend_from_slice(&index.to_be_bytes());
-            body.extend_from_slice(&begin.to_be_bytes());
-            body.extend_from_slice(&length.to_be_bytes());
+            frame.reserve(13);
+            frame.push(ID_REJECT_REQUEST);
+            frame.extend_from_slice(&index.to_be_bytes());
+            frame.extend_from_slice(&begin.to_be_bytes());
+            frame.extend_from_slice(&length.to_be_bytes());
         }
         Message::AllowedFast { index } => {
-            body.push(ID_ALLOWED_FAST);
-            body.extend_from_slice(&index.to_be_bytes());
+            frame.reserve(5);
+            frame.push(ID_ALLOWED_FAST);
+            frame.extend_from_slice(&index.to_be_bytes());
         }
         Message::Extended { id, payload } => {
             // 帧长度 L = 1（id 20）+ 1（扩展 id）+ payload。
             check_length(payload.len() + 2)?;
-            body.push(ID_EXTENDED);
-            body.push(*id);
-            body.extend_from_slice(payload);
+            frame.reserve(payload.len() + 2);
+            frame.push(ID_EXTENDED);
+            frame.push(*id);
+            frame.extend_from_slice(payload);
         }
         Message::HashRequest {
             pieces_root,
@@ -656,8 +919,9 @@ fn encode_message(message: &Message) -> Result<Vec<u8>, MessageError> {
                 None,
             );
             check_length(payload.len() + 1)?;
-            body.push(ID_HASH_REQUEST);
-            body.extend_from_slice(&payload);
+            frame.reserve(payload.len() + 1);
+            frame.push(ID_HASH_REQUEST);
+            frame.extend_from_slice(&payload);
         }
         Message::Hashes {
             pieces_root,
@@ -676,8 +940,9 @@ fn encode_message(message: &Message) -> Result<Vec<u8>, MessageError> {
                 Some(hashes),
             );
             check_length(payload.len() + 1)?;
-            body.push(ID_HASHES);
-            body.extend_from_slice(&payload);
+            frame.reserve(payload.len() + 1);
+            frame.push(ID_HASHES);
+            frame.extend_from_slice(&payload);
         }
         Message::HashReject {
             pieces_root,
@@ -695,17 +960,16 @@ fn encode_message(message: &Message) -> Result<Vec<u8>, MessageError> {
                 None,
             );
             check_length(payload.len() + 1)?;
-            body.push(ID_HASH_REJECT);
-            body.extend_from_slice(&payload);
+            frame.reserve(payload.len() + 1);
+            frame.push(ID_HASH_REJECT);
+            frame.extend_from_slice(&payload);
         }
-        Message::Unknown { id } => body.push(*id),
+        Message::Unknown { id } => frame.push(*id),
     }
 
-    let length = body.len();
+    let length = frame.len() - 4;
     check_length(length)?;
-    let mut frame = Vec::with_capacity(4 + length);
-    frame.extend_from_slice(&(length as u32).to_be_bytes());
-    frame.extend_from_slice(&body);
+    frame[..4].copy_from_slice(&(length as u32).to_be_bytes());
     Ok(frame)
 }
 
@@ -1203,5 +1467,380 @@ mod tests {
             read_from_bytes(&frame).await,
             Err(MessageError::InvalidPayload { name: "hashes", .. })
         ));
+    }
+
+    // ---------- M26：MessageReader 缓冲读取 ----------
+
+    use std::io;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+    use tokio::io::ReadBuf;
+
+    /// 每次 poll_read 至多返回 `chunk` 字节的测试读取器（模拟分片到达）。
+    struct ChunkedReader<'a> {
+        data: &'a [u8],
+        pos: usize,
+        chunk: usize,
+    }
+
+    impl AsyncRead for ChunkedReader<'_> {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            let remaining = &self.data[self.pos..];
+            let n = remaining.len().min(self.chunk).min(buf.remaining());
+            buf.put_slice(&remaining[..n]);
+            self.pos += n;
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    /// 统计底层 `read` 调用次数的测试读取器（每次至多返回 `chunk` 字节）。
+    struct CountingReader<'a> {
+        inner: &'a [u8],
+        reads: std::rc::Rc<std::cell::Cell<usize>>,
+        chunk: usize,
+    }
+
+    impl AsyncRead for CountingReader<'_> {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            self.reads.set(self.reads.get() + 1);
+            let n = self.inner.len().min(self.chunk).min(buf.remaining());
+            let (head, tail) = self.inner.split_at(n);
+            buf.put_slice(head);
+            self.inner = tail;
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn message_reader_decodes_all_types_like_read_message() {
+        let root = [0x33u8; 32];
+        let messages = vec![
+            Message::KeepAlive,
+            Message::Choke,
+            Message::Unchoke,
+            Message::Interested,
+            Message::NotInterested,
+            Message::Have { index: 7 },
+            Message::Bitfield(vec![0xAA, 0x55]),
+            Message::Request {
+                index: 1,
+                begin: 16_384,
+                length: 16_384,
+            },
+            Message::Piece {
+                index: 2,
+                begin: 16_384,
+                block: vec![0x5A; 16_384],
+            },
+            Message::Cancel {
+                index: 1,
+                begin: 2,
+                length: 3,
+            },
+            Message::Port { port: 6881 },
+            Message::SuggestPiece { index: 3 },
+            Message::HaveAll,
+            Message::HaveNone,
+            Message::RejectRequest {
+                index: 1,
+                begin: 16_384,
+                length: 16_384,
+            },
+            Message::AllowedFast { index: 7 },
+            Message::Extended {
+                id: 0,
+                payload: b"d1:md11:ut_metadatai1eee".to_vec(),
+            },
+            Message::Extended {
+                id: 3,
+                payload: b"payload".to_vec(),
+            },
+            Message::HashRequest {
+                pieces_root: root,
+                base_layer: 1,
+                index: 2,
+                length: 4,
+                proof_layers: 0,
+            },
+            Message::Hashes {
+                pieces_root: root,
+                base_layer: 1,
+                index: 2,
+                length: 4,
+                proof_layers: 0,
+                hashes: vec![0xAB; 128],
+            },
+            Message::HashReject {
+                pieces_root: root,
+                base_layer: 1,
+                index: 2,
+                length: 4,
+                proof_layers: 0,
+            },
+            Message::Unknown { id: 99 },
+        ];
+        let mut bytes = Vec::new();
+        for message in &messages {
+            bytes.extend_from_slice(&encode_message(message).expect("编码应成功"));
+        }
+        // 自由函数逐条读取且不预读：&[u8] 切片逐帧消费完。
+        let mut slice: &[u8] = &bytes;
+        for expected in &messages {
+            let decoded = read_message(&mut slice).await.expect("自由函数读取失败");
+            assert_eq!(&decoded, expected);
+        }
+        assert!(slice.is_empty());
+
+        // MessageReader 逐条读取：结果与自由函数一致，末尾读到 Eof。
+        let mut reader = MessageReader::new(&bytes[..]);
+        for expected in &messages {
+            let decoded = reader.read_message().await.expect("MessageReader 读取失败");
+            assert_eq!(&decoded, expected);
+        }
+        assert!(matches!(
+            reader.read_message().await,
+            Err(MessageError::Eof)
+        ));
+    }
+
+    #[tokio::test]
+    async fn message_reader_handles_fragmented_input() {
+        let messages = vec![
+            Message::Have { index: 1 },
+            Message::Piece {
+                index: 3,
+                begin: 16_384,
+                block: (0..16_384).map(|i| (i % 251) as u8).collect(),
+            },
+            Message::Request {
+                index: 2,
+                begin: 0,
+                length: 16_384,
+            },
+            Message::KeepAlive,
+        ];
+        let mut bytes = Vec::new();
+        for message in &messages {
+            bytes.extend_from_slice(&encode_message(message).expect("编码应成功"));
+        }
+        for chunk in [1usize, 7usize] {
+            let mut reader = MessageReader::new(ChunkedReader {
+                data: &bytes,
+                pos: 0,
+                chunk,
+            });
+            for expected in &messages {
+                let decoded = reader.read_message().await.expect("读取失败");
+                assert_eq!(&decoded, expected, "chunk={chunk}");
+            }
+            assert!(matches!(
+                reader.read_message().await,
+                Err(MessageError::Eof)
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn message_reader_handles_large_frames_beyond_buffer() {
+        // 大于 64 KiB 缓冲上限的帧：bitfield（100 KB）、piece（200 KB）、hashes（96 KB）。
+        let messages = vec![
+            Message::Have { index: 1 },
+            Message::Bitfield(vec![0x7E; 100_000]),
+            Message::Piece {
+                index: 4,
+                begin: 0,
+                block: vec![0xC3; 200_000],
+            },
+            Message::Hashes {
+                pieces_root: [0x11; 32],
+                base_layer: 0,
+                index: 0,
+                length: 3000,
+                proof_layers: 0,
+                hashes: vec![0x22; 96_000],
+            },
+            Message::Unchoke,
+        ];
+        let mut bytes = Vec::new();
+        for message in &messages {
+            bytes.extend_from_slice(&encode_message(message).expect("编码应成功"));
+        }
+        for chunk in [4096usize, 65_536usize] {
+            let mut reader = MessageReader::new(ChunkedReader {
+                data: &bytes,
+                pos: 0,
+                chunk,
+            });
+            for expected in &messages {
+                let decoded = reader.read_message().await.expect("读取失败");
+                assert_eq!(&decoded, expected, "chunk={chunk}");
+            }
+            assert!(matches!(
+                reader.read_message().await,
+                Err(MessageError::Eof)
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn message_reader_discards_large_unknown_payload_without_breaking_stream() {
+        let payload_len = 300_000usize;
+        let length = payload_len + 1;
+        let mut bytes = Vec::with_capacity(4 + length + 9);
+        bytes.extend_from_slice(&(length as u32).to_be_bytes());
+        bytes.push(210);
+        bytes.resize(4 + length, 0xAB);
+        bytes.extend_from_slice(&encode_message(&Message::Unchoke).expect("编码应成功"));
+        let mut reader = MessageReader::new(ChunkedReader {
+            data: &bytes,
+            pos: 0,
+            chunk: 1000,
+        });
+        assert_eq!(
+            reader.read_message().await.expect("读取失败"),
+            Message::Unknown { id: 210 }
+        );
+        assert_eq!(
+            reader.read_message().await.expect("读取失败"),
+            Message::Unchoke
+        );
+    }
+
+    #[tokio::test]
+    async fn message_reader_reuses_buffer_and_reduces_read_calls() {
+        let count = 200usize;
+        let messages: Vec<Message> = (0..count as u32)
+            .map(|index| Message::Have { index })
+            .collect();
+        let mut bytes = Vec::new();
+        for message in &messages {
+            bytes.extend_from_slice(&encode_message(message).expect("编码应成功"));
+        }
+        // 自由函数逐条读取：每条消息多次 read，且不预读（&[u8] 剩余字节可继续使用）。
+        let free_reads = std::rc::Rc::new(std::cell::Cell::new(0));
+        let mut free_reader = CountingReader {
+            inner: &bytes,
+            reads: std::rc::Rc::clone(&free_reads),
+            chunk: 4096,
+        };
+        for expected in &messages {
+            let decoded = read_message(&mut free_reader).await.expect("读取失败");
+            assert_eq!(&decoded, expected);
+        }
+        assert!(
+            free_reads.get() > count,
+            "自由函数每条消息都应多次调用底层 read（实际 {} 次）",
+            free_reads.get()
+        );
+        assert!(free_reader.inner.is_empty(), "自由函数应恰好读完帧字节");
+
+        // MessageReader：一次 read 读入多条消息，其余从缓冲解析，不再触发底层 read。
+        let shared = std::rc::Rc::new(std::cell::Cell::new(0));
+        let counting = CountingReader {
+            inner: &bytes,
+            reads: std::rc::Rc::clone(&shared),
+            chunk: 4096,
+        };
+        let mut reader = MessageReader::new(counting);
+        for expected in &messages {
+            let decoded = reader.read_message().await.expect("读取失败");
+            assert_eq!(&decoded, expected);
+        }
+        assert!(
+            shared.get() <= 2,
+            "{} 字节应一次 read 读入缓冲（实际 {} 次）",
+            bytes.len(),
+            shared.get()
+        );
+    }
+
+    #[tokio::test]
+    async fn message_reader_eof_truncation_and_length_errors_match() {
+        // 空输入：消息边界处 EOF。
+        let empty: &[u8] = &[];
+        let mut reader = MessageReader::new(empty);
+        assert!(matches!(
+            reader.read_message().await,
+            Err(MessageError::Eof)
+        ));
+        // 长度字段截断：Io。
+        let mut reader = MessageReader::new(&[0u8, 0][..]);
+        assert!(matches!(
+            reader.read_message().await,
+            Err(MessageError::Io(_))
+        ));
+        // have 负载截断：Io。
+        let mut reader = MessageReader::new(&[0, 0, 0, 5, 4, 0, 0][..]);
+        assert!(matches!(
+            reader.read_message().await,
+            Err(MessageError::Io(_))
+        ));
+        // 超长长度：在读负载前报错。
+        let header = (MAX_MESSAGE_SIZE as u32 + 1).to_be_bytes();
+        let mut reader = MessageReader::new(&header[..]);
+        assert!(matches!(
+            reader.read_message().await,
+            Err(MessageError::TooLarge { length, max })
+                if length == MAX_MESSAGE_SIZE + 1 && max == MAX_MESSAGE_SIZE
+        ));
+        // 负载长度错误与原实现一致。
+        let mut reader = MessageReader::new(&[0, 0, 0, 4, 4, 0, 0, 0][..]);
+        match reader.read_message().await {
+            Err(MessageError::InvalidLength {
+                name: "have",
+                expected: "4",
+                actual: 3,
+            }) => {}
+            other => panic!("期望 have 长度错误，实际：{other:?}"),
+        }
+        let mut piece_short = vec![0, 0, 0, 16, 7];
+        piece_short.extend_from_slice(&[0u8; 15]);
+        let mut reader = MessageReader::new(&piece_short[..]);
+        match reader.read_message().await {
+            Err(MessageError::InvalidLength {
+                name: "piece",
+                expected: ">= 16",
+                actual: 15,
+            }) => {}
+            other => panic!("期望 piece 长度错误，实际：{other:?}"),
+        }
+        // 畸形 hash 负载：InvalidPayload（与原实现相同）。
+        let frame = [0, 0, 0, 4, 21, b'i', b'1', b'e'];
+        let mut reader = MessageReader::new(&frame[..]);
+        match reader.read_message().await {
+            Err(MessageError::InvalidPayload {
+                name: "hash request",
+                ..
+            }) => {}
+            other => panic!("期望 hash request 负载错误，实际：{other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn message_reader_buffered_returns_prefetched_bytes_and_into_inner_roundtrips() {
+        let first = encode_message(&Message::Choke).expect("编码应成功");
+        let second = encode_message(&Message::Have { index: 9 }).expect("编码应成功");
+        let mut bytes = first.clone();
+        bytes.extend_from_slice(&second);
+        let mut reader = MessageReader::new(&bytes[..]);
+        assert_eq!(
+            reader.read_message().await.expect("读取失败"),
+            Message::Choke
+        );
+        // 第二条消息被一次 read 预读到缓冲区。
+        assert_eq!(reader.buffered(), &second[..]);
+        let mut combined = reader.buffered().to_vec();
+        let inner = reader.into_inner();
+        assert!(inner.is_empty(), "底层切片已被一次预读消费完");
+        combined.extend_from_slice(inner);
+        assert_eq!(combined, second);
     }
 }

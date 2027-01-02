@@ -10,10 +10,20 @@
 //! - 输出布局：单文件 torrent 写到 `<out_dir>/<name>`；多文件 torrent 按标准约定
 //!   （也是 `docs/plan.md` §6 M1「多文件的 `name`（目录名）」与 rqbit 的做法）写到
 //!   `<out_dir>/<name>/<path 组件...>`，便于与其它客户端互相使用下载/做种目录。
+//!
+//! M26 磁盘 I/O 优化（见 `docs/plan.md` §6 M26）：
+//! - [`Storage::write_pieces`] 批量写：按文件分组，每个涉及文件只打开一次（仍写完即关闭，不长期
+//!   持有句柄）；所有条目先校验再写入，参数错误不写任何数据。
+//! - [`Storage::verify_pieces`] 批量重校验：连续 needed piece 按 [`VERIFY_WINDOW_BYTES`] 划分窗口，
+//!   窗口内每个文件只打开一次；非 needed piece 不读不校验。
+//! - [`Storage::read_piece_cached`] 共享 LRU 读缓存（上限 [`READ_CACHE_MAX_BYTES`]），供入站做种
+//!   读取复用；写盘成功后失效对应 index。缓存只是优化，不影响正确性。
 
+use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 #[cfg(unix)]
 use std::os::unix::fs::FileExt as _;
@@ -21,6 +31,74 @@ use std::os::unix::fs::FileExt as _;
 use std::os::windows::fs::FileExt as _;
 
 use crate::metainfo::{FilePriority, Metainfo, TorrentVersion};
+use crate::peer::bitfield::Bitfield;
+
+/// 读缓存上限（字节，M26）：每个 [`Storage`] 实例内做种读取共享的 LRU 缓存上限；
+/// 超过上限时淘汰最久未使用的 piece，单 piece 大于上限则不缓存。
+pub const READ_CACHE_MAX_BYTES: usize = 8 * 1024 * 1024;
+
+/// 启动重校验的批量读窗口上限（字节，M26）：连续 needed piece 按该上限划分窗口
+/// （每窗口至少 1 个 piece），窗口内每个涉及的文件只打开一次。
+pub const VERIFY_WINDOW_BYTES: u64 = 4 * 1024 * 1024;
+
+/// 有界 LRU 读缓存（M26）：按字节上限淘汰最久未使用的条目。
+#[derive(Debug, Default)]
+struct ReadCache {
+    /// `(piece index, 数据)`：队首最久未用、队尾最近使用。
+    entries: VecDeque<(u32, Arc<Vec<u8>>)>,
+    /// 当前缓存数据的总字节数。
+    bytes: usize,
+}
+
+impl ReadCache {
+    /// 查询并标记为最近使用（命中时把条目移到队尾）。
+    fn get(&mut self, index: u32) -> Option<Arc<Vec<u8>>> {
+        let position = self.entries.iter().position(|(i, _)| *i == index)?;
+        let entry = self.entries.remove(position)?;
+        let data = Arc::clone(&entry.1);
+        self.entries.push_back(entry);
+        Some(data)
+    }
+
+    /// 插入（或替换）条目；超过字节上限时从队首淘汰最久未用的条目；
+    /// 单条数据大于上限时不缓存。
+    fn insert(&mut self, index: u32, data: Arc<Vec<u8>>) {
+        let len = data.len();
+        if len > READ_CACHE_MAX_BYTES {
+            return;
+        }
+        self.invalidate(index);
+        while self.bytes + len > READ_CACHE_MAX_BYTES {
+            let Some((_, old)) = self.entries.pop_front() else {
+                break;
+            };
+            self.bytes = self.bytes.saturating_sub(old.len());
+        }
+        self.entries.push_back((index, data));
+        self.bytes += len;
+    }
+
+    /// 移除指定 index 的缓存条目（不存在时为无操作）。
+    fn invalidate(&mut self, index: u32) {
+        if let Some(position) = self.entries.iter().position(|(i, _)| *i == index) {
+            if let Some((_, old)) = self.entries.remove(position) {
+                self.bytes = self.bytes.saturating_sub(old.len());
+            }
+        }
+    }
+}
+
+/// 校验窗口内的一次文件读取段（M26 批量重校验内部使用）。
+struct WindowRead {
+    /// 文件下标（[`Storage`] 内部文件表）。
+    file_index: usize,
+    /// 文件内起始偏移。
+    file_offset: u64,
+    /// 窗口缓冲内的起始偏移。
+    buf_offset: usize,
+    /// 读取字节数。
+    len: usize,
+}
 
 /// 存储层错误。
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -108,6 +186,8 @@ pub struct Storage {
     file_first_piece: Vec<u32>,
     /// 各输出文件（按 metainfo 中的顺序）。
     files: Vec<StoredFile>,
+    /// 做种读取共享 LRU 缓存（M26）；写盘成功后对应条目失效。
+    read_cache: Mutex<ReadCache>,
 }
 
 impl Storage {
@@ -220,7 +300,15 @@ impl Storage {
             piece_files,
             file_first_piece,
             files,
+            read_cache: Mutex::new(ReadCache::default()),
         })
+    }
+
+    /// 取得读缓存锁（std Mutex 中毒时取回内部数据，不 panic）。
+    fn lock_cache(&self) -> MutexGuard<'_, ReadCache> {
+        self.read_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     /// 写入第 `index` 个 piece 的完整数据（阻塞定位写；调用方用 `spawn_blocking` 包裹）。
@@ -229,19 +317,63 @@ impl Storage {
     /// 与每个文件的 `[offset, offset + length)` 求交，按文件顺序拆分写入；支持跨文件 piece。
     /// 每个涉及的文件按需打开、写完立即关闭（不长期持有句柄）。
     ///
+    /// 等价于单条目调用 [`Storage::write_pieces`]。
+    ///
     /// # 错误
     /// - `index >= piece_count`：[`StorageError::PieceOutOfRange`]；
     /// - `data.len()` 不等于该 piece 的期望长度：[`StorageError::PieceLength`]；
     /// - 打开或写入失败：[`StorageError::WriteFile`]。
     pub fn write_piece(&self, index: u32, data: &[u8]) -> Result<(), StorageError> {
-        if index >= self.piece_count {
-            return Err(StorageError::PieceOutOfRange {
-                index,
-                piece_count: self.piece_count,
-            });
+        self.write_pieces(&[(index, data)])
+    }
+
+    /// 批量写入多个 piece 的完整数据（阻塞定位写；M26，调用方用 `spawn_blocking` 包裹）。
+    ///
+    /// 与逐个调用 [`Storage::write_piece`] 等价，但按文件分组：每个涉及的文件只打开一次
+    /// （写完立即关闭，仍不长期持有句柄，`docs/plan.md` §3.7）。
+    /// 所有条目在任何写入之前完成越界与长度校验——参数错误不会写入任何字节；
+    /// 任一条目的 I/O 失败即返回错误（已写入的片段不回滚，调用方按 fatal 处理）。
+    /// 写盘成功后失效读缓存中对应的 index。
+    ///
+    /// # 错误
+    /// - 任一 `index >= piece_count`：[`StorageError::PieceOutOfRange`]；
+    /// - 任一数据长度与该 piece 的期望长度不符：[`StorageError::PieceLength`]；
+    /// - 打开或写入失败：[`StorageError::WriteFile`]（lazy 文件创建目录失败为 CreateDir）。
+    pub fn write_pieces(&self, pieces: &[(u32, &[u8])]) -> Result<(), StorageError> {
+        // 第一遍：校验全部条目并生成 (文件下标, 文件内偏移, 数据片段) 写入计划；
+        // 此阶段不打开任何文件，参数错误不会产生部分写入。
+        struct PlannedWrite<'a> {
+            file_index: usize,
+            file_offset: u64,
+            data: &'a [u8],
         }
-        if self.v2 {
-            let (file, file_offset, expected_len) = self.v2_piece_location(index)?;
+        let mut planned: Vec<PlannedWrite<'_>> = Vec::new();
+        for &(index, data) in pieces {
+            if index >= self.piece_count {
+                return Err(StorageError::PieceOutOfRange {
+                    index,
+                    piece_count: self.piece_count,
+                });
+            }
+            if self.v2 {
+                let (file_index, file_offset, expected_len) = self.v2_piece_location(index)?;
+                if data.len() != expected_len {
+                    return Err(StorageError::PieceLength {
+                        index,
+                        expected: expected_len,
+                        actual: data.len(),
+                    });
+                }
+                planned.push(PlannedWrite {
+                    file_index,
+                    file_offset,
+                    data,
+                });
+                continue;
+            }
+            let start = u64::from(index) * u64::from(self.piece_length);
+            let end = (start + u64::from(self.piece_length)).min(self.total_length);
+            let expected_len = (end - start) as usize;
             if data.len() != expected_len {
                 return Err(StorageError::PieceLength {
                     index,
@@ -249,36 +381,65 @@ impl Storage {
                     actual: data.len(),
                 });
             }
-            return self.write_file_range(file, file_offset, data);
-        }
-        let start = u64::from(index) * u64::from(self.piece_length);
-        let end = (start + u64::from(self.piece_length)).min(self.total_length);
-        let expected_len = (end - start) as usize;
-        if data.len() != expected_len {
-            return Err(StorageError::PieceLength {
-                index,
-                expected: expected_len,
-                actual: data.len(),
-            });
+            for (file_index, file) in self.files.iter().enumerate() {
+                let file_end = file.offset + file.length;
+                let overlap_start = start.max(file.offset);
+                let overlap_end = end.min(file_end);
+                if overlap_start >= overlap_end {
+                    continue;
+                }
+                let file_offset = overlap_start - file.offset;
+                let data_start = (overlap_start - start) as usize;
+                let data_end = (overlap_end - start) as usize;
+                planned.push(PlannedWrite {
+                    file_index,
+                    file_offset,
+                    data: &data[data_start..data_end],
+                });
+            }
         }
 
-        for file in &self.files {
-            let file_end = file.offset + file.length;
-            let overlap_start = start.max(file.offset);
-            let overlap_end = end.min(file_end);
-            if overlap_start >= overlap_end {
-                continue;
+        // 第二遍：按文件分组写入（文件顺序，同文件内按偏移升序），每文件只打开一次。
+        planned.sort_by_key(|a| (a.file_index, a.file_offset));
+        let mut cursor = 0usize;
+        while cursor < planned.len() {
+            let file_index = planned[cursor].file_index;
+            let mut group_end = cursor + 1;
+            while group_end < planned.len() && planned[group_end].file_index == file_index {
+                group_end += 1;
             }
-            let file_offset = overlap_start - file.offset;
-            let data_start = (overlap_start - start) as usize;
-            let data_end = (overlap_end - start) as usize;
-            self.write_file_range(file, file_offset, &data[data_start..data_end])?;
+            let Some(file) = self.files.get(file_index) else {
+                // `planned` 只由上方遍历自身文件表生成，理论上不会越界；防御处理避免 panic。
+                return Err(StorageError::PieceOutOfRange {
+                    index: 0,
+                    piece_count: self.piece_count,
+                });
+            };
+            let handle = self.open_for_write(file)?;
+            for item in &planned[cursor..group_end] {
+                write_all_at(&handle, item.file_offset, item.data).map_err(|err| {
+                    StorageError::WriteFile {
+                        path: file.path.display().to_string(),
+                        detail: err.to_string(),
+                    }
+                })?;
+            }
+            // 句柄在此处 drop（关闭），不留到下一次写入。
+            cursor = group_end;
+        }
+
+        // 写盘成功后失效读缓存中的对应 index（缓存只保存与磁盘一致的数据）。
+        if !pieces.is_empty() {
+            let mut cache = self.lock_cache();
+            for &(index, _) in pieces {
+                cache.invalidate(index);
+            }
         }
         Ok(())
     }
 
-    /// 定位 v2 piece 所属文件、文件内偏移与实际长度（M23）。
-    fn v2_piece_location(&self, index: u32) -> Result<(&StoredFile, u64, usize), StorageError> {
+    /// 定位 v2 piece 所属文件下标、文件内偏移与实际长度（M23）。
+    fn v2_piece_location(&self, index: u32) -> Result<(usize, u64, usize), StorageError> {
         let out_of_range = || StorageError::PieceOutOfRange {
             index,
             piece_count: self.piece_count,
@@ -300,20 +461,15 @@ impl Storage {
         let file_offset = local * u64::from(self.piece_length);
         let remaining = file.length.saturating_sub(file_offset);
         let expected_len = remaining.min(u64::from(self.piece_length)) as usize;
-        Ok((file, file_offset, expected_len))
+        Ok((file_index as usize, file_offset, expected_len))
     }
 
-    /// 把 `data` 写入单个文件的 `file_offset` 处（按需打开、写完即关闭）。
+    /// 打开单个文件用于写入（写完由调用方立即关闭）。
     ///
     /// `Skip` 文件（v1 跨文件边界 piece 的边界字节；M13）：按需创建父目录与文件；
     /// 选中文件仍要求已由 `prepare_with_priorities` 创建，缺失时报 WriteFile。
-    fn write_file_range(
-        &self,
-        file: &StoredFile,
-        file_offset: u64,
-        data: &[u8],
-    ) -> Result<(), StorageError> {
-        let handle = if file.lazy {
+    fn open_for_write(&self, file: &StoredFile) -> Result<File, StorageError> {
+        if file.lazy {
             if let Some(parent) = file.path.parent() {
                 fs::create_dir_all(parent).map_err(|err| StorageError::CreateDir {
                     path: parent.display().to_string(),
@@ -331,13 +487,7 @@ impl Storage {
         .map_err(|err| StorageError::WriteFile {
             path: file.path.display().to_string(),
             detail: err.to_string(),
-        })?;
-        write_all_at(&handle, file_offset, data).map_err(|err| StorageError::WriteFile {
-            path: file.path.display().to_string(),
-            detail: err.to_string(),
-        })?;
-        // 句柄在此处 drop（关闭），不留到下一次写入。
-        Ok(())
+        })
     }
 
     /// 从单个文件的 `file_offset` 读满 `buf`（`Skip` 文件缺失/截短时填 0）。
@@ -391,7 +541,13 @@ impl Storage {
             });
         }
         if self.v2 {
-            let (file, file_offset, len) = self.v2_piece_location(index)?;
+            let (file_index, file_offset, len) = self.v2_piece_location(index)?;
+            let Some(file) = self.files.get(file_index) else {
+                return Err(StorageError::PieceOutOfRange {
+                    index,
+                    piece_count: self.piece_count,
+                });
+            };
             let mut data = vec![0u8; len];
             self.read_file_range(file, file_offset, &mut data)?;
             return Ok(data);
@@ -413,6 +569,141 @@ impl Storage {
             self.read_file_range(file, file_offset, &mut data[data_start..data_end])?;
         }
         Ok(data)
+    }
+
+    /// 读取第 `index` 个 piece 并经过共享读缓存（M26；阻塞，调用方用 `spawn_blocking` 包裹）。
+    ///
+    /// 命中缓存时直接返回 `Arc` 句柄（不读盘）；未命中则读取磁盘并把结果加入缓存
+    /// （超过 [`READ_CACHE_MAX_BYTES`] 时淘汰最久未用的条目；单 piece 大于上限时不缓存）。
+    /// 写盘成功后对应缓存条目被失效；缓存只是优化，不影响正确性。
+    ///
+    /// # 错误
+    /// 与 [`Storage::read_piece`] 相同。
+    pub fn read_piece_cached(&self, index: u32) -> Result<Arc<Vec<u8>>, StorageError> {
+        if let Some(data) = self.lock_cache().get(index) {
+            return Ok(data);
+        }
+        let data = Arc::new(self.read_piece(index)?);
+        self.lock_cache().insert(index, Arc::clone(&data));
+        Ok(data)
+    }
+
+    /// 启动重校验的批量读（M26）：对 `needed` 位图中的 piece 读取已有数据并校验哈希，
+    /// 返回已拥有的 piece 位图。
+    ///
+    /// 把连续 needed piece 划分为不超过 [`VERIFY_WINDOW_BYTES`] 字节的窗口（每窗口至少 1 个
+    /// piece），窗口内每个涉及的文件只打开一次、按偏移顺序读入窗口缓冲后再逐 piece 调用
+    /// [`Metainfo::verify_piece`]。非 needed piece 不读不校验（保持 M13 语义）。
+    /// 窗口段按 [`Metainfo::segments_for_piece`] 定位，因此 v1 线性布局、跨文件 piece 与 v2
+    /// 文件对齐布局统一适用。
+    ///
+    /// `Skip` 文件缺失或截短时对应区段填 0（校验自然失败）；选中文件缺失/截短返回
+    /// [`StorageError::ReadFile`]（与逐 piece [`Storage::read_piece`] 的行为一致）。
+    ///
+    /// 不经过读缓存（启动时缓存为空，且重校验是一次性顺序读）。
+    ///
+    /// # 错误
+    /// - 打开失败或文件被截短导致读不满：[`StorageError::ReadFile`]。
+    pub fn verify_pieces(
+        &self,
+        metainfo: &Metainfo,
+        needed: &Bitfield,
+    ) -> Result<Bitfield, StorageError> {
+        let mut owned = Bitfield::empty(self.piece_count);
+        let mut start = 0u32;
+        while start < self.piece_count {
+            if !needed.has(start) {
+                start += 1;
+                continue;
+            }
+            // 收集连续 needed piece，直到达到窗口字节上限（至少 1 个 piece）。
+            let mut end = start;
+            let mut window_bytes = 0u64;
+            while end < self.piece_count && needed.has(end) {
+                let len = u64::from(metainfo.piece_len(end));
+                if end > start && window_bytes + len > VERIFY_WINDOW_BYTES {
+                    break;
+                }
+                window_bytes += len;
+                end += 1;
+            }
+
+            // 窗口缓冲：按 piece 顺序累积；收集各 piece 在窗口内的槽位与文件读取段。
+            let mut buffer = vec![0u8; window_bytes as usize];
+            let mut reads: Vec<WindowRead> = Vec::new();
+            let mut piece_slots: Vec<(u32, usize, usize)> =
+                Vec::with_capacity((end - start) as usize);
+            let mut cursor = 0usize;
+            for index in start..end {
+                let slot_start = cursor;
+                for segment in metainfo.segments_for_piece(index) {
+                    if segment.file_index >= self.files.len() {
+                        // 元数据与 Storage 不一致时防御性忽略（对应区域保持 0，校验失败）。
+                        continue;
+                    }
+                    reads.push(WindowRead {
+                        file_index: segment.file_index,
+                        file_offset: segment.file_offset,
+                        buf_offset: cursor + segment.piece_offset as usize,
+                        len: segment.len as usize,
+                    });
+                }
+                cursor += metainfo.piece_len(index) as usize;
+                piece_slots.push((index, slot_start, cursor));
+            }
+
+            // 按文件分组（文件顺序、同文件内按偏移升序）读取，每文件只打开一次。
+            reads.sort_by_key(|a| (a.file_index, a.file_offset));
+            let mut i = 0usize;
+            while i < reads.len() {
+                let file_index = reads[i].file_index;
+                let mut j = i + 1;
+                while j < reads.len() && reads[j].file_index == file_index {
+                    j += 1;
+                }
+                let Some(file) = self.files.get(file_index) else {
+                    i = j;
+                    continue;
+                };
+                let handle = match OpenOptions::new().read(true).open(&file.path) {
+                    Ok(handle) => Some(handle),
+                    // `Skip` 文件尚未创建：该段保持 0（校验自然失败）。
+                    Err(err) if file.lazy && err.kind() == io::ErrorKind::NotFound => None,
+                    Err(err) => {
+                        return Err(StorageError::ReadFile {
+                            path: file.path.display().to_string(),
+                            detail: err.to_string(),
+                        });
+                    }
+                };
+                if let Some(handle) = handle {
+                    for read in &reads[i..j] {
+                        let slice = &mut buffer[read.buf_offset..read.buf_offset + read.len];
+                        if let Err(err) = read_exact_at(&handle, read.file_offset, slice) {
+                            // `Skip` 文件被截短：整段填 0，保持结果确定（校验不通过）。
+                            if file.lazy && err.kind() == io::ErrorKind::UnexpectedEof {
+                                slice.fill(0);
+                                continue;
+                            }
+                            return Err(StorageError::ReadFile {
+                                path: file.path.display().to_string(),
+                                detail: err.to_string(),
+                            });
+                        }
+                    }
+                }
+                // 句柄在此处 drop（关闭）。
+                i = j;
+            }
+
+            for (index, slot_start, slot_end) in piece_slots {
+                if metainfo.verify_piece(index, &buffer[slot_start..slot_end]) {
+                    owned.set(index);
+                }
+            }
+            start = end;
+        }
+        Ok(owned)
     }
 }
 
@@ -740,5 +1031,465 @@ mod tests {
         let piece1 = storage.read_piece(1).expect("缺失 Skip 文件应以 0 填充");
         assert_eq!(piece1.len(), 3616 + 5000);
         assert!(piece1.iter().all(|byte| *byte == 0));
+    }
+
+    // ---------- M26：批量写 / 批量重校验 / 读缓存 ----------
+
+    /// 构造单文件 Metainfo（真实 SHA-1 piece 哈希、V1 布局、文件名 `file.bin`）。
+    fn single_file_metainfo(piece_length: u32, data: &[u8]) -> Metainfo {
+        use sha1::{Digest, Sha1};
+        let piece_hashes: Vec<[u8; 20]> = data
+            .chunks(piece_length as usize)
+            .map(|chunk| Sha1::digest(chunk).into())
+            .collect();
+        Metainfo {
+            info_hash: [0x5A; 20],
+            name: "file.bin".to_string(),
+            piece_length,
+            piece_count: piece_hashes.len() as u32,
+            piece_hashes,
+            total_length: data.len() as u64,
+            is_single_file: true,
+            files: vec![crate::metainfo::FileEntry {
+                path: vec!["file.bin".to_string()],
+                length: data.len() as u64,
+                offset: 0,
+            }],
+            trackers: Vec::new(),
+            tracker_tiers: Vec::new(),
+            url_list: Vec::new(),
+            private: false,
+            version: TorrentVersion::V1,
+            v2: None,
+        }
+    }
+
+    /// 构造多文件 Metainfo（真实 SHA-1 piece 哈希）：a.txt(20000) + sub/b.bin(5000) +
+    /// empty.txt(0)，piece 16384，piece1 跨 a/b 两文件（布局与 multi-mixed 夹具一致）。
+    fn multifile_metainfo(stream: &[u8]) -> Metainfo {
+        use sha1::{Digest, Sha1};
+        let piece_hashes: Vec<[u8; 20]> = stream
+            .chunks(16384)
+            .map(|chunk| Sha1::digest(chunk).into())
+            .collect();
+        Metainfo {
+            info_hash: [0x6B; 20],
+            name: "multi".to_string(),
+            piece_length: 16384,
+            piece_count: piece_hashes.len() as u32,
+            piece_hashes,
+            total_length: stream.len() as u64,
+            is_single_file: false,
+            files: vec![
+                crate::metainfo::FileEntry {
+                    path: vec!["a.txt".to_string()],
+                    length: 20000,
+                    offset: 0,
+                },
+                crate::metainfo::FileEntry {
+                    path: vec!["sub".to_string(), "b.bin".to_string()],
+                    length: 5000,
+                    offset: 20000,
+                },
+                crate::metainfo::FileEntry {
+                    path: vec!["empty.txt".to_string()],
+                    length: 0,
+                    offset: 25000,
+                },
+            ],
+            trackers: Vec::new(),
+            tracker_tiers: Vec::new(),
+            url_list: Vec::new(),
+            private: false,
+            version: TorrentVersion::V1,
+            v2: None,
+        }
+    }
+
+    /// 构造 v2 单文件 Metainfo（真实 merkle piece 层；复用 `v2` 与 bencode 节点）。
+    fn v2_single_file_metainfo(name: &str, piece_length: u32, data: &[u8]) -> Metainfo {
+        use crate::bencode::Node;
+        let root = crate::v2::file_root(data).expect("v2 file root");
+        let layer = crate::v2::piece_layer(data, piece_length);
+        let mut leaf_fields = vec![("length", Node::integer(data.len() as i64))];
+        leaf_fields.push(("pieces root", Node::bytes(root.to_vec())));
+        let tree = Node::dict(vec![(
+            name,
+            Node::dict(vec![("", Node::dict(leaf_fields))]),
+        )]);
+        let info = Node::dict(vec![
+            ("file tree", tree),
+            ("meta version", Node::integer(2)),
+            ("name", Node::bytes(name.as_bytes().to_vec())),
+            ("piece length", Node::integer(i64::from(piece_length))),
+        ]);
+        let mut layer_entries = Vec::new();
+        if !layer.is_empty() {
+            let mut bytes = Vec::with_capacity(layer.len() * 32);
+            for hash in &layer {
+                bytes.extend_from_slice(hash);
+            }
+            layer_entries.push((root.to_vec(), Node::bytes(bytes)));
+        }
+        let torrent = Node::dict(vec![
+            ("info", info),
+            ("piece layers", Node::dict(layer_entries)),
+        ]);
+        crate::metainfo::from_bytes(&torrent.encode()).expect("v2 torrent 应合法")
+    }
+
+    /// 构造「全部 needed」位图。
+    fn all_needed(piece_count: u32) -> crate::peer::bitfield::Bitfield {
+        let mut bitfield = crate::peer::bitfield::Bitfield::empty(piece_count);
+        for index in 0..piece_count {
+            bitfield.set(index);
+        }
+        bitfield
+    }
+
+    /// 逐 piece 读盘校验（M26 之前的实现），用于与 [`Storage::verify_pieces`] 对照。
+    fn verify_piece_by_piece(
+        metainfo: &Metainfo,
+        storage: &Storage,
+        needed: &crate::peer::bitfield::Bitfield,
+    ) -> Result<crate::peer::bitfield::Bitfield, StorageError> {
+        let mut owned = crate::peer::bitfield::Bitfield::empty(metainfo.piece_count);
+        for index in 0..metainfo.piece_count {
+            if !needed.has(index) {
+                continue;
+            }
+            let data = storage.read_piece(index)?;
+            if metainfo.verify_piece(index, &data) {
+                owned.set(index);
+            }
+        }
+        Ok(owned)
+    }
+
+    #[test]
+    fn write_pieces_batch_matches_individual_writes() {
+        let dir = tempfile::tempdir().expect("创建临时目录失败");
+        let metainfo = fixture_metainfo(MULTI_MIXED);
+        let storage = Storage::prepare(dir.path(), &metainfo).expect("准备失败");
+        let piece0 = pattern(16384, 0x01);
+        let piece1 = pattern(3616 + 5000, 0x02);
+        // 乱序批次：piece1（跨 a/b 两文件）与 piece0。
+        storage
+            .write_pieces(&[(1, &piece1), (0, &piece0)])
+            .expect("批量写应成功");
+        let root = dir.path().join("multi-mixed");
+        let mut expected_a = piece0.clone();
+        expected_a.extend_from_slice(&piece1[..3616]);
+        assert_eq!(
+            fs::read(root.join("a.txt")).expect("读 a.txt 失败"),
+            expected_a
+        );
+        assert_eq!(
+            fs::read(root.join("sub").join("b.bin")).expect("读 b.bin 失败"),
+            &piece1[3616..]
+        );
+        assert_eq!(storage.read_piece(0).expect("读 piece0"), piece0);
+        assert_eq!(storage.read_piece(1).expect("读 piece1"), piece1);
+        // 空批次是合法的无操作。
+        storage.write_pieces(&[]).expect("空批次应成功");
+    }
+
+    #[test]
+    fn write_pieces_rejects_invalid_batch_without_writing() {
+        let dir = tempfile::tempdir().expect("创建临时目录失败");
+        let metainfo = fixture_metainfo(SINGLE_EXACT);
+        let storage = Storage::prepare(dir.path(), &metainfo).expect("准备失败");
+        let good = pattern(16384, 0x33);
+        let bad = pattern(16383, 0x44);
+        // 含越界 index：整批拒绝，不写任何数据。
+        assert!(matches!(
+            storage.write_pieces(&[(0, &good), (9, &good)]),
+            Err(StorageError::PieceOutOfRange {
+                index: 9,
+                piece_count: 2
+            })
+        ));
+        assert_eq!(
+            fs::read(dir.path().join("exact.bin")).expect("读回失败"),
+            vec![0u8; 32768],
+            "越界批次不应写入任何字节"
+        );
+        // 含长度不符：整批拒绝。
+        assert!(matches!(
+            storage.write_pieces(&[(0, &good), (1, &bad)]),
+            Err(StorageError::PieceLength {
+                index: 1,
+                expected: 16384,
+                actual: 16383
+            })
+        ));
+        assert_eq!(
+            fs::read(dir.path().join("exact.bin")).expect("读回失败"),
+            vec![0u8; 32768],
+            "长度错误批次不应写入任何字节"
+        );
+    }
+
+    #[test]
+    fn write_pieces_batch_lazily_creates_skipped_boundary_file() {
+        let dir = tempfile::tempdir().expect("创建临时目录失败");
+        let metainfo = fixture_metainfo(MULTI_MIXED);
+        let priorities = [FilePriority::Normal, FilePriority::Skip, FilePriority::Skip];
+        let storage =
+            Storage::prepare_with_priorities(dir.path(), &metainfo, &priorities).expect("准备失败");
+        let piece0 = pattern(16384, 0x01);
+        let piece1 = pattern(3616 + 5000, 0x02);
+        storage
+            .write_pieces(&[(0, &piece0), (1, &piece1)])
+            .expect("批量写应成功");
+        let root = dir.path().join("multi-mixed");
+        let mut expected_a = piece0;
+        expected_a.extend_from_slice(&piece1[..3616]);
+        assert_eq!(
+            fs::read(root.join("a.txt")).expect("读 a.txt 失败"),
+            expected_a
+        );
+        assert_eq!(
+            fs::read(root.join("sub").join("b.bin")).expect("读 b.bin 失败"),
+            &piece1[3616..]
+        );
+    }
+
+    #[test]
+    fn write_pieces_batch_supports_v2_layout() {
+        let piece_length = 32768u32;
+        let data: Vec<u8> = (0..5 * 16384).map(|i| (i % 251) as u8).collect();
+        let metainfo = v2_single_file_metainfo("file.bin", piece_length, &data);
+        let dir = tempfile::tempdir().expect("创建临时目录失败");
+        let storage = Storage::prepare(dir.path(), &metainfo).expect("准备失败");
+        // v2：piece 0/1 为 32768 字节，piece 2 为 16384 字节（短末 piece）。
+        let piece0 = &data[..32768];
+        let piece1 = &data[32768..65536];
+        let piece2 = &data[65536..];
+        storage
+            .write_pieces(&[(2, piece2), (0, piece0), (1, piece1)])
+            .expect("v2 批量写应成功");
+        assert_eq!(
+            fs::read(dir.path().join("file.bin")).expect("读回失败"),
+            data
+        );
+        let needed = all_needed(3);
+        let owned = storage
+            .verify_pieces(&metainfo, &needed)
+            .expect("v2 批量校验应成功");
+        assert_eq!(
+            owned,
+            verify_piece_by_piece(&metainfo, &storage, &needed).expect("对照")
+        );
+        assert_eq!(owned.count(), 3);
+    }
+
+    #[test]
+    fn verify_pieces_matches_per_piece_verification() {
+        let dir = tempfile::tempdir().expect("创建临时目录失败");
+        let stream: Vec<u8> = (0..25000usize)
+            .map(|i| (i.wrapping_mul(31).wrapping_add(7) % 256) as u8)
+            .collect();
+        let metainfo = multifile_metainfo(&stream);
+        let storage = Storage::prepare(dir.path(), &metainfo).expect("准备失败");
+        let piece0 = stream[..16384].to_vec();
+        let piece1 = stream[16384..].to_vec();
+        storage.write_piece(0, &piece0).expect("写 piece0 失败");
+
+        // piece1 未写（全 0 不匹配）：只拥有 piece0。
+        let needed = all_needed(metainfo.piece_count);
+        let owned = storage.verify_pieces(&metainfo, &needed).expect("校验失败");
+        assert_eq!(
+            owned,
+            verify_piece_by_piece(&metainfo, &storage, &needed).expect("对照失败")
+        );
+        assert!(owned.has(0));
+        assert!(!owned.has(1));
+
+        // 写入正确的 piece1 后两者都通过。
+        storage.write_piece(1, &piece1).expect("写 piece1 失败");
+        let owned = storage.verify_pieces(&metainfo, &needed).expect("校验失败");
+        assert_eq!(
+            owned,
+            verify_piece_by_piece(&metainfo, &storage, &needed).expect("对照失败")
+        );
+        assert!(owned.has(0) && owned.has(1));
+
+        // 只 needed piece0：只校验 piece0（忽略 piece1）。
+        let mut only0 = crate::peer::bitfield::Bitfield::empty(2);
+        only0.set(0);
+        let owned = storage.verify_pieces(&metainfo, &only0).expect("校验失败");
+        assert!(owned.has(0));
+        assert!(!owned.has(1));
+    }
+
+    #[test]
+    fn verify_pieces_spans_multiple_windows_and_skips_missing_skip_files() {
+        // 9 个 1 MiB piece：覆盖多个 4 MiB 校验窗口。
+        let piece_length = 1024 * 1024u32;
+        let piece_count = 9u32;
+        let mut data = vec![0u8; piece_length as usize * piece_count as usize];
+        for index in 0..piece_count {
+            let start = index as usize * piece_length as usize;
+            let end = start + piece_length as usize;
+            for (offset, byte) in data[start..end].iter_mut().enumerate() {
+                *byte = (offset as u32).wrapping_mul(31).wrapping_add(index * 7) as u8;
+            }
+        }
+        let metainfo = single_file_metainfo(piece_length, &data);
+        let dir = tempfile::tempdir().expect("创建临时目录失败");
+        let storage = Storage::prepare(dir.path(), &metainfo).expect("准备失败");
+        // 写前 5 个正确；后 4 个保持 0（不匹配）。
+        for index in 0..5u32 {
+            let start = index as usize * piece_length as usize;
+            let end = start + piece_length as usize;
+            storage
+                .write_piece(index, &data[start..end])
+                .expect("写 piece 失败");
+        }
+        let needed = all_needed(piece_count);
+        let owned = storage.verify_pieces(&metainfo, &needed).expect("校验失败");
+        assert_eq!(owned.count(), 5, "跨窗口校验应只拥有前 5 个 piece");
+        for index in 0..5u32 {
+            assert!(owned.has(index));
+        }
+        for index in 5..piece_count {
+            assert!(!owned.has(index));
+        }
+        let compared = verify_piece_by_piece(&metainfo, &storage, &needed).expect("对照失败");
+        assert_eq!(owned, compared);
+
+        // Skip 文件缺失时以 0 填充（校验自然失败），选中文件正常校验。
+        let multi_stream: Vec<u8> = (0..25000usize)
+            .map(|i| (i.wrapping_mul(31).wrapping_add(7) % 256) as u8)
+            .collect();
+        let multi = multifile_metainfo(&multi_stream);
+        let priorities = [FilePriority::Normal, FilePriority::Skip, FilePriority::Skip];
+        let skip_storage =
+            Storage::prepare_with_priorities(&dir.path().join("skip"), &multi, &priorities)
+                .expect("准备失败");
+        skip_storage
+            .write_piece(0, &multi_stream[..16384])
+            .expect("写 piece0 失败");
+        let owned = skip_storage
+            .verify_pieces(&multi, &all_needed(2))
+            .expect("校验失败");
+        assert!(owned.has(0));
+        assert!(!owned.has(1), "缺失 Skip 文件部分为 0，校验不应通过");
+    }
+
+    #[test]
+    fn verify_pieces_reports_truncated_selected_file() {
+        let dir = tempfile::tempdir().expect("创建临时目录失败");
+        let metainfo = fixture_metainfo(SINGLE_EXACT);
+        let storage = Storage::prepare(dir.path(), &metainfo).expect("准备失败");
+        let file = OpenOptions::new()
+            .write(true)
+            .open(dir.path().join("exact.bin"))
+            .expect("打开失败");
+        file.set_len(100).expect("截断失败");
+        assert!(matches!(
+            storage.verify_pieces(&metainfo, &all_needed(2)),
+            Err(StorageError::ReadFile { .. })
+        ));
+    }
+
+    #[test]
+    fn read_piece_cached_serves_from_cache_and_invalidates_on_write() {
+        let dir = tempfile::tempdir().expect("创建临时目录失败");
+        let metainfo = fixture_metainfo(SINGLE_EXACT);
+        let storage = Storage::prepare(dir.path(), &metainfo).expect("准备失败");
+        let piece0 = pattern(16384, 0x11);
+        storage.write_piece(0, &piece0).expect("写 piece0 失败");
+        // 首次读取从磁盘读取并填充缓存。
+        let cached = storage.read_piece_cached(0).expect("读取应成功");
+        assert_eq!(cached.as_slice(), piece0.as_slice());
+
+        // 删除底层文件：已缓存的 piece0 仍可读（命中缓存），未缓存的 piece1 失败。
+        fs::remove_file(dir.path().join("exact.bin")).expect("删除失败");
+        let hit = storage.read_piece_cached(0).expect("应命中缓存");
+        assert_eq!(hit.as_slice(), piece0.as_slice());
+        assert!(matches!(
+            storage.read_piece_cached(1),
+            Err(StorageError::ReadFile { .. })
+        ));
+
+        // 写盘成功会失效缓存：手动重建文件后重写 piece0（成功），再删除文件，读取应失败。
+        fs::write(dir.path().join("exact.bin"), vec![0u8; 32768]).expect("重建文件失败");
+        storage.write_piece(0, &piece0).expect("重写 piece0 失败");
+        fs::remove_file(dir.path().join("exact.bin")).expect("删除失败");
+        assert!(
+            matches!(
+                storage.read_piece_cached(0),
+                Err(StorageError::ReadFile { .. })
+            ),
+            "写盘成功后应失效对应缓存条目"
+        );
+    }
+
+    #[test]
+    fn read_piece_cached_evicts_least_recently_used_beyond_limit() {
+        // 9 个 1 MiB piece（9 MiB > 8 MiB 上限）：按顺序读取时最久未用的 piece 0 被淘汰。
+        let piece_length = 1024 * 1024u32;
+        let piece_count = 9u32;
+        let data_len = piece_length as usize * piece_count as usize;
+        let metainfo = single_file_metainfo(piece_length, &vec![0u8; data_len]);
+        let dir = tempfile::tempdir().expect("创建临时目录失败");
+        let storage = Storage::prepare(dir.path(), &metainfo).expect("准备失败");
+        // 按读取顺序生成与缓存一致的 piece 数据（校验和仅用于构造 metainfo，见上）。
+        let pieces: Vec<Vec<u8>> = (0..piece_count)
+            .map(|index| {
+                let mut piece = vec![index as u8; piece_length as usize];
+                piece[0] = index as u8;
+                piece
+            })
+            .collect();
+        // 直接写盘不经过缓存（write_pieces 会失效缓存）。
+        let refs: Vec<(u32, &[u8])> = pieces
+            .iter()
+            .enumerate()
+            .map(|(index, data)| (index as u32, data.as_slice()))
+            .collect();
+        storage.write_pieces(&refs).expect("批量写失败");
+        // 顺序读取 0..=8：插入第 9 个时淘汰最久未用的 piece 0。
+        for index in 0..piece_count {
+            let data = storage.read_piece_cached(index).expect("读取失败");
+            assert_eq!(data[0], index as u8);
+        }
+        // 访问已在缓存中的 piece 5（刷新其最近使用顺序）。
+        let data5 = storage.read_piece_cached(5).expect("读取失败");
+        assert_eq!(data5[0], 5);
+        // 删除底层文件：命中缓存的 5 可读，被淘汰的 0 读盘失败。
+        fs::remove_file(dir.path().join("file.bin")).expect("删除失败");
+        assert_eq!(storage.read_piece_cached(5).expect("应命中缓存")[0], 5);
+        assert!(
+            matches!(
+                storage.read_piece_cached(0),
+                Err(StorageError::ReadFile { .. })
+            ),
+            "最久未用的 piece 0 应已被淘汰"
+        );
+    }
+
+    #[test]
+    fn read_piece_cached_does_not_cache_piece_larger_than_limit() {
+        // 单 piece 9 MiB > 8 MiB 上限：不进入缓存。
+        let piece_length = 9 * 1024 * 1024u32;
+        let data_len = piece_length as usize;
+        let metainfo = single_file_metainfo(piece_length, &vec![0u8; data_len]);
+        let dir = tempfile::tempdir().expect("创建临时目录失败");
+        let storage = Storage::prepare(dir.path(), &metainfo).expect("准备失败");
+        let piece = vec![0x7Cu8; data_len];
+        storage.write_piece(0, &piece).expect("写 piece0 失败");
+        let first = storage.read_piece_cached(0).expect("读取应成功");
+        assert_eq!(first.len(), data_len);
+        fs::remove_file(dir.path().join("file.bin")).expect("删除失败");
+        assert!(
+            matches!(
+                storage.read_piece_cached(0),
+                Err(StorageError::ReadFile { .. })
+            ),
+            "超过缓存上限的 piece 不应被缓存"
+        );
     }
 }

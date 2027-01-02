@@ -9,12 +9,15 @@
 //!   流水线（每 peer 在途 ≤ `pipeline_depth`，默认 8）、keepalive、空闲/请求超时、
 //!   向 PieceManager 领任务并回传块；
 //! - **PieceManager actor**：状态由 `PieceManager` 独占，经 mpsc 收命令；
-//!   落盘走 `spawn_blocking`，成功后**落盘 → 标记拥有 → 广播 have**（顺序不可交换，§3.4）。
+//!   M26 起 piece 收齐后的哈希校验在阻塞线程池（`spawn_blocking`）执行（结果经通道回传 actor），
+//!   校验通过的 piece 进入待写批次（满 [`WRITE_BATCH_MAX`] 或等待 [`WRITE_BATCH_DELAY`] 触发），
+//!   在阻塞线程池调用 [`Storage::write_pieces`] 批量落盘，成功后**落盘 → 标记拥有 → 广播 have**
+//!   （顺序不可交换，§3.4）。
 //!
 //! 续传：`TorrentEngine::new` 会准备输出文件并对已有数据做整盘 SHA-1 重校验，重建已拥有位图；
 //! 已拥有的 piece 不会再被下载；若全部已拥有，`run` 直接返回成功。
 //!
-//! 内存上界：同时在组装的 piece ≤ [`crate::piece::MAX_ACTIVE_PIECES`]（4）；
+//! 内存上界：同时在组装/校验/待写盘的 piece 合计 ≤ [`crate::piece::MAX_ACTIVE_PIECES`]（4）；
 //! 每 peer 在途块 ≤ `pipeline_depth`（默认 8 ≤ 16）；单条消息 ≤ `MAX_MESSAGE_SIZE`（1 MiB）。
 //!
 //! 日志：core 只发出 `tracing` 事件（`info_hash`/`peer`/`piece` 字段），由 `btd` 初始化 subscriber。
@@ -51,6 +54,14 @@ pub const PIPELINE_DEPTH: usize = 8;
 
 /// 连续块请求超时次数上限：达到即断开该 peer（避免对无响应 peer 无限重发请求）。
 pub const MAX_CONSECUTIVE_TIMEOUTS: u32 = 5;
+
+/// 待写批次的最大等待时间（M26）：校验通过的首个 piece 进入待写队列后最多等待该时长即提交
+/// 批量写（单 piece/低流量时限制 have 广播延迟；高流量时由 [`WRITE_BATCH_MAX`] 提前触发）。
+pub const WRITE_BATCH_DELAY: Duration = Duration::from_millis(2);
+
+/// 待写批次的最大 piece 数（M26）：达到即立即提交批量写；与组装配额一致（同时组装/校验/
+/// 待写盘的 piece ≤ `MAX_ACTIVE_PIECES`，§3.3 内存上界不变）。
+pub const WRITE_BATCH_MAX: usize = crate::piece::MAX_ACTIVE_PIECES;
 
 /// 引擎配置（默认值来自 `docs/plan.md` §3.3 常量；测试可缩短各类超时）。
 #[derive(Debug, Clone)]
@@ -1101,6 +1112,7 @@ impl TorrentEngine {
         );
         let actor_handle = tokio::spawn(piece_actor(
             piece_manager,
+            Arc::clone(&self.metainfo),
             piece_cmd_rx,
             Arc::clone(&self.storage),
             have_tx.clone(),
@@ -1574,26 +1586,17 @@ impl TorrentEngine {
     }
 }
 
-/// 启动重校验：逐 needed piece 读取已有数据并比对 SHA-1，重建已拥有位图。
+/// 启动重校验：对 needed piece 批量读取已有数据并校验哈希，重建已拥有位图。
 ///
 /// M13：只校验 `needed` 位图中的 piece；纯 `Skip` piece 不读盘、不校验、不标记拥有
 /// （跨文件边界 piece 属于 needed，其 `Skip` 文件部分缺失时由存储层以 0 填充，校验失败）。
+/// M26：改用 [`Storage::verify_pieces`] 的窗口批量读（每个涉及文件每窗口只打开一次）。
 fn verify_existing(
     metainfo: &Metainfo,
     storage: &Storage,
     needed: &Bitfield,
 ) -> Result<Bitfield, EngineError> {
-    let mut owned = Bitfield::empty(metainfo.piece_count);
-    for index in 0..metainfo.piece_count {
-        if !needed.has(index) {
-            continue;
-        }
-        let data = storage.read_piece(index)?;
-        if metainfo.verify_piece(index, &data) {
-            owned.set(index);
-        }
-    }
-    Ok(owned)
+    Ok(storage.verify_pieces(metainfo, needed)?)
 }
 
 /// needed piece 覆盖的总字节数（M13 进度分母）。
@@ -1703,10 +1706,73 @@ async fn stop_tracker(
     }
 }
 
+/// 异步哈希校验结果（校验任务 → piece actor，M26）。失败归责的 peer 由 `PieceManager`
+/// 在 `on_piece_verified` 时按收齐最后一块的发送者返回。
+struct VerifyResult {
+    /// piece 索引。
+    index: u32,
+    /// 校验是否通过（校验任务异常终止时为 `false`）。
+    passed: bool,
+    /// 校验通过时的 piece 数据（进入待写批次；失败/异常时为 `None`）。
+    data: Option<Vec<u8>>,
+}
+
+/// 批量写结果（写任务 → piece actor，M26）。
+struct WriteResult {
+    /// 本批次写入的 piece 索引（提交顺序）。
+    indices: Vec<u32>,
+    /// 写盘结果；`Err` 为错误描述（调用方按 fatal 结束）。
+    outcome: Result<(), String>,
+}
+
+/// 提交一次批量写（M26）：把待写队列交给阻塞线程池的写任务，结果经 `write_tx` 回传 actor。
+///
+/// 待写队列为空或已有写任务进行中时不做任何事（同一时刻最多一个写任务，写盘串行）。
+fn flush_write_batch(
+    pending: &mut Vec<(u32, Vec<u8>)>,
+    deadline: &mut Option<tokio::time::Instant>,
+    write_in_flight: &mut bool,
+    storage: &Arc<Storage>,
+    write_tx: &mpsc::Sender<WriteResult>,
+) {
+    if pending.is_empty() || *write_in_flight {
+        return;
+    }
+    let batch = std::mem::take(pending);
+    *deadline = None;
+    *write_in_flight = true;
+    let storage_handle = Arc::clone(storage);
+    let tx = write_tx.clone();
+    tokio::spawn(async move {
+        let indices: Vec<u32> = batch.iter().map(|(index, _)| *index).collect();
+        let storage_for_write = Arc::clone(&storage_handle);
+        let outcome = tokio::task::spawn_blocking(move || {
+            let refs: Vec<(u32, &[u8])> = batch
+                .iter()
+                .map(|(index, data)| (*index, data.as_slice()))
+                .collect();
+            storage_for_write.write_pieces(&refs)
+        })
+        .await;
+        let outcome = match outcome {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(err)) => Err(err.to_string()),
+            Err(err) => Err(format!("存储任务异常终止：{err}")),
+        };
+        let _ = tx.send(WriteResult { indices, outcome }).await;
+    });
+}
+
 /// PieceManager actor 任务：独占 `PieceManager` 状态，串行处理命令。
+///
+/// M26：收齐 piece 的哈希校验在阻塞线程池执行（结果经 `verify_rx` 回传）；校验通过的 piece
+/// 进入待写队列，达到 [`WRITE_BATCH_MAX`] 个或等待 [`WRITE_BATCH_DELAY`] 后批量写入磁盘
+/// （结果经 `write_rx` 回传）；写盘成功后按顺序执行「释放 verifying 配额 → 标记拥有 →
+/// 广播 have」（§3.4 顺序不可交换）。
 #[allow(clippy::too_many_arguments)]
 async fn piece_actor(
     mut pm: PieceManager,
+    metainfo: Arc<Metainfo>,
     mut cmd_rx: mpsc::Receiver<PieceCommand>,
     storage: Arc<Storage>,
     have_tx: broadcast::Sender<u32>,
@@ -1719,6 +1785,13 @@ async fn piece_actor(
 ) {
     let mut lease_tick = tokio::time::interval(lease_check_interval);
     lease_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    // 校验结果与写结果的回传通道：容量与 verifying 配额匹配（最多 4 个 piece 同时在途）。
+    let (verify_tx, mut verify_rx) = mpsc::channel::<VerifyResult>(WRITE_BATCH_MAX.max(1));
+    let (write_tx, mut write_rx) = mpsc::channel::<WriteResult>(1);
+    // 待写批次（校验通过、等待批量落盘）与批处理调度状态。
+    let mut pending_writes: Vec<(u32, Vec<u8>)> = Vec::new();
+    let mut write_deadline: Option<tokio::time::Instant> = None;
+    let mut write_in_flight = false;
     loop {
         tokio::select! {
             biased;
@@ -1752,54 +1825,35 @@ async fn piece_actor(
                                 if !cancels.is_empty() {
                                     let _ = event_tx.send(PieceEvent::Cancels(cancels));
                                 }
-                                let piece_bytes = data.len() as u64;
-                                // 落盘（阻塞 I/O 走 spawn_blocking）→ 标记拥有 → 广播 have（顺序不可交换，plan §3.4）。
-                                let storage_handle = Arc::clone(&storage);
-                                let write_result = tokio::task::spawn_blocking(move || {
-                                    storage_handle.write_piece(index, &data)
-                                })
-                                .await;
-                                match write_result {
-                                    Ok(Ok(())) => {}
-                                    Ok(Err(err)) => {
-                                        let _ = event_tx.send(PieceEvent::Fatal(format!(
-                                            "写入 piece {index} 失败：{err}"
-                                        )));
-                                        return;
-                                    }
-                                    Err(err) => {
-                                        let _ = event_tx.send(PieceEvent::Fatal(format!(
-                                            "存储任务异常终止：{err}"
-                                        )));
-                                        return;
-                                    }
-                                }
-                                pm.mark_owned(index);
-                                let _ = have_tx.send(index);
-                                // M17：每个 piece 通过校验并标记拥有后原子刷新断点缓存。
-                                if let Some(cache) = resume.as_ref() {
-                                    let cache = Arc::clone(cache);
-                                    let owned = pm.owned().clone();
-                                    let _ = tokio::task::spawn_blocking(move || cache.save(&owned))
-                                        .await;
-                                }
-                                progress.pieces_done.fetch_add(1, Ordering::Relaxed);
-                                progress.downloaded_bytes.fetch_add(piece_bytes, Ordering::Relaxed);
-                                tracing::debug!(info_hash = %info_hash_hex, piece = index, "piece 校验通过并已落盘");
-                                let _ = event_tx.send(PieceEvent::PieceVerified { index });
-                                if pm.is_complete() {
-                                    let _ = event_tx.send(PieceEvent::Completed);
-                                    // 做种模式下 actor 保持运行（入站连接还要查询位图/读取拥有状态）。
-                                    if !keep_running_after_complete {
-                                        return;
-                                    }
-                                }
+                                // M26：哈希校验移出 actor 主循环，在阻塞线程池执行；
+                                // 结果（含通过时的数据）经 verify_tx 回传 actor 决定写盘/重试。
+                                let metainfo = Arc::clone(&metainfo);
+                                let verify_tx = verify_tx.clone();
+                                tokio::spawn(async move {
+                                    let verified = tokio::task::spawn_blocking(move || {
+                                        let passed = metainfo.verify_piece(index, &data);
+                                        (passed, data)
+                                    })
+                                    .await;
+                                    let result = match verified {
+                                        Ok((passed, data)) => VerifyResult {
+                                            index,
+                                            passed,
+                                            // 校验失败时直接丢弃数据，不占用内存。
+                                            data: if passed { Some(data) } else { None },
+                                        },
+                                        // 校验任务异常终止：按校验失败处理，避免 piece 永久占用配额。
+                                        Err(_) => VerifyResult { index, passed: false, data: None },
+                                    };
+                                    let _ = verify_tx.send(result).await;
+                                });
                             }
                             BlockOutcome::PieceFailed { index, attempts, exhausted, cancels } => {
+                                // 同步失败（块长度错误等）：语义不变，归责本次块发送者。
                                 if !cancels.is_empty() {
                                     let _ = event_tx.send(PieceEvent::Cancels(cancels));
                                 }
-                                tracing::debug!(info_hash = %info_hash_hex, piece = index, peer, attempts, "piece 校验失败，已重置重试");
+                                tracing::debug!(info_hash = %info_hash_hex, piece = index, peer, attempts, "piece 同步失败，已重置重试");
                                 let _ = event_tx.send(PieceEvent::PieceFailed { index, peer, attempts, exhausted });
                                 if exhausted {
                                     return;
@@ -1815,6 +1869,90 @@ async fn piece_actor(
                         let _ = reply.send(pm.owned().clone());
                     }
                 }
+            }
+            result = verify_rx.recv() => {
+                let Some(result) = result else {
+                    let _ = event_tx.send(PieceEvent::Fatal("校验结果通道关闭".to_string()));
+                    return;
+                };
+                match (result.passed, result.data) {
+                    (true, Some(data)) => {
+                        // 校验通过：数据进入待写批次（verifying 配额保持到写盘完成）。
+                        let _ = pm.on_piece_verified(result.index, true);
+                        pending_writes.push((result.index, data));
+                        if pending_writes.len() >= WRITE_BATCH_MAX {
+                            flush_write_batch(&mut pending_writes, &mut write_deadline, &mut write_in_flight, &storage, &write_tx);
+                        } else if !write_in_flight && write_deadline.is_none() {
+                            write_deadline = Some(tokio::time::Instant::now() + WRITE_BATCH_DELAY);
+                        }
+                    }
+                    _ => {
+                        // 校验失败（或校验任务异常）：归责收齐该 piece 的 peer，重试/耗尽语义不变。
+                        if let Some(failure) = pm.on_piece_verified(result.index, false) {
+                            tracing::debug!(info_hash = %info_hash_hex, piece = failure.index, peer = failure.peer, attempts = failure.attempts, "piece 校验失败，已重置重试");
+                            let _ = event_tx.send(PieceEvent::PieceFailed {
+                                index: failure.index,
+                                peer: failure.peer,
+                                attempts: failure.attempts,
+                                exhausted: failure.exhausted,
+                            });
+                            if failure.exhausted {
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+            result = write_rx.recv() => {
+                let Some(result) = result else {
+                    let _ = event_tx.send(PieceEvent::Fatal("写盘结果通道关闭".to_string()));
+                    return;
+                };
+                write_in_flight = false;
+                match result.outcome {
+                    Ok(()) => {
+                        // 写盘成功后：释放 verifying 配额 → 标记拥有 → 广播 have（顺序不可交换，§3.4）。
+                        for index in result.indices {
+                            pm.on_piece_written(index);
+                            pm.mark_owned(index);
+                            let _ = have_tx.send(index);
+                            progress.pieces_done.fetch_add(1, Ordering::Relaxed);
+                            progress.downloaded_bytes.fetch_add(u64::from(metainfo.piece_len(index)), Ordering::Relaxed);
+                            tracing::debug!(info_hash = %info_hash_hex, piece = index, "piece 校验通过并已落盘");
+                            let _ = event_tx.send(PieceEvent::PieceVerified { index });
+                        }
+                        // M17：每批写盘成功后原子刷新一次断点缓存（原每 piece 一次）。
+                        if let Some(cache) = resume.as_ref() {
+                            let cache = Arc::clone(cache);
+                            let owned = pm.owned().clone();
+                            let _ = tokio::task::spawn_blocking(move || cache.save(&owned)).await;
+                        }
+                        if pm.is_complete() {
+                            let _ = event_tx.send(PieceEvent::Completed);
+                            // 做种模式下 actor 保持运行（入站连接还要查询位图/读取拥有状态）。
+                            if !keep_running_after_complete {
+                                return;
+                            }
+                        }
+                        // 写任务空闲：已有积压（写期间校验通过的 piece）则立即提交下一批。
+                        if !pending_writes.is_empty() {
+                            flush_write_batch(&mut pending_writes, &mut write_deadline, &mut write_in_flight, &storage, &write_tx);
+                        }
+                    }
+                    Err(message) => {
+                        let _ = event_tx.send(PieceEvent::Fatal(format!("写入 piece 失败：{message}")));
+                        return;
+                    }
+                }
+            }
+            _ = async {
+                match write_deadline {
+                    Some(deadline) => tokio::time::sleep_until(deadline).await,
+                    None => std::future::pending::<()>().await,
+                }
+            }, if !write_in_flight => {
+                // 待写批次等待超时：提交当前批次（单 piece/低流量路径的低延迟保证）。
+                flush_write_batch(&mut pending_writes, &mut write_deadline, &mut write_in_flight, &storage, &write_tx);
             }
             _ = lease_tick.tick() => {
                 let cancels = pm.expire_leases(Instant::now());
@@ -5859,5 +5997,218 @@ mod tests {
             data
         );
         assert!(!stats.lock().expect("锁").requests.is_empty());
+    }
+
+    // ---------- M26：大种 / 高并发 / soak（ignored 手动压测） ----------
+
+    /// 采样当前进程的常驻内存（RSS，字节）；不支持的平台或采样失败返回 `None`。
+    fn sample_rss_bytes() -> Option<u64> {
+        #[cfg(target_os = "linux")]
+        {
+            let status = std::fs::read_to_string("/proc/self/status").ok()?;
+            for line in status.lines() {
+                if let Some(rest) = line.strip_prefix("VmRSS:") {
+                    let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
+                    return Some(kb * 1024);
+                }
+            }
+            None
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let script = format!("(Get-Process -Id {}).WorkingSet64", std::process::id());
+            let output = std::process::Command::new("powershell")
+                .args(["-NoProfile", "-Command", script.as_str()])
+                .output()
+                .ok()?;
+            if !output.status.success() {
+                return None;
+            }
+            String::from_utf8_lossy(&output.stdout).trim().parse().ok()
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+        {
+            None
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "压测：手动运行（cargo test -p btd-core --release soak -- --ignored --nocapture --test-threads=1）"]
+    async fn soak_large_torrent_download() {
+        // 大种：32 MiB / 16 KiB piece = 2048 piece 单文件，本地 mock 做种端完整下载。
+        let data = sample_data(32 * 1024 * 1024);
+        let meta = make_metainfo(16384, &data);
+        assert_eq!(meta.piece_count, 2048);
+        let (addr, stats) = spawn_mock_seeder(
+            meta.clone(),
+            Arc::new(data.clone()),
+            MockBehavior::default(),
+        )
+        .await;
+        let dir = tempfile::tempdir().expect("创建临时目录失败");
+        let started = Instant::now();
+        let engine = TorrentEngine::new(meta, dir.path(), test_config(vec![addr]))
+            .await
+            .expect("创建引擎失败");
+        let result = tokio::time::timeout(
+            Duration::from_secs(180),
+            engine.run(CancellationToken::new()),
+        )
+        .await
+        .expect("大种下载超时")
+        .expect("大种下载失败");
+        let elapsed = started.elapsed();
+        assert_eq!(result.downloaded_pieces, 2048);
+        assert_eq!(
+            std::fs::read(dir.path().join("file.bin")).expect("读回文件失败"),
+            data
+        );
+        let requests = stats.lock().expect("锁").requests.len();
+        eprintln!(
+            "soak_large_torrent_download: 32 MiB / 2048 piece，请求 {requests} 次，耗时 {:.2}s，{:.1} MiB/s",
+            elapsed.as_secs_f64(),
+            32.0 / elapsed.as_secs_f64().max(0.001)
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "压测：手动运行（cargo test -p btd-core --release soak -- --ignored --nocapture --test-threads=1）"]
+    async fn soak_many_peers_concurrent_download() {
+        // 高并发：16 MiB / 16 KiB piece = 1024 piece，8 个 mock 做种端同时供片。
+        let data = sample_data(16 * 1024 * 1024);
+        let meta = make_metainfo(16384, &data);
+        assert_eq!(meta.piece_count, 1024);
+        let shared = Arc::new(data.clone());
+        let mut addrs = Vec::new();
+        let mut stats = Vec::new();
+        for _ in 0..8 {
+            let (addr, stat) =
+                spawn_mock_seeder(meta.clone(), Arc::clone(&shared), MockBehavior::default()).await;
+            addrs.push(addr);
+            stats.push(stat);
+        }
+        let dir = tempfile::tempdir().expect("创建临时目录失败");
+        let started = Instant::now();
+        let engine = TorrentEngine::new(meta, dir.path(), test_config(addrs))
+            .await
+            .expect("创建引擎失败");
+        let result = tokio::time::timeout(
+            Duration::from_secs(180),
+            engine.run(CancellationToken::new()),
+        )
+        .await
+        .expect("高并发下载超时")
+        .expect("高并发下载失败");
+        let elapsed = started.elapsed();
+        assert_eq!(result.downloaded_pieces, 1024);
+        assert_eq!(
+            std::fs::read(dir.path().join("file.bin")).expect("读回文件失败"),
+            data
+        );
+        let total_requests: usize = stats
+            .iter()
+            .map(|stat| stat.lock().expect("锁").requests.len())
+            .sum();
+        let used_seeders = stats
+            .iter()
+            .filter(|stat| stat.lock().expect("锁").connections > 0)
+            .count();
+        assert!(
+            total_requests >= 1024,
+            "所有块都应被请求过（实际 {total_requests}）"
+        );
+        assert!(
+            used_seeders >= 2,
+            "应并发使用多个做种端（实际 {used_seeders} 个）"
+        );
+        eprintln!(
+            "soak_many_peers_concurrent_download: 16 MiB / 1024 piece / 8 peers，使用 {used_seeders} 个做种端，请求 {total_requests} 次，耗时 {:.2}s",
+            elapsed.as_secs_f64()
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "soak：手动运行（cargo test -p btd-core --release soak -- --ignored --nocapture --test-threads=1）"]
+    async fn soak_repeated_sessions_bounded_memory() {
+        // 长时压测：循环创建/下载/删除小 torrent（每轮 2 个并发会话），周期采样进程 RSS；
+        // 断言稳态后无持续增长（末段峰值 ≤ 前段峰值 + 32 MiB）。时长由 BTD_SOAK_SECONDS 控制。
+        let seconds: u64 = std::env::var("BTD_SOAK_SECONDS")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(30);
+        let data = sample_data(1024 * 1024); // 1 MiB / 16 KiB piece = 64 piece
+        let meta = make_metainfo(16384, &data);
+        assert_eq!(meta.piece_count, 64);
+        let shared = Arc::new(data);
+        let (addr, stats) =
+            spawn_mock_seeder(meta.clone(), Arc::clone(&shared), MockBehavior::default()).await;
+        let started = Instant::now();
+        let deadline = started + Duration::from_secs(seconds);
+        let mut rounds = 0u64;
+        let mut rss_samples: Vec<(Duration, u64)> = Vec::new();
+        let mut next_rss = Instant::now();
+        while Instant::now() < deadline {
+            let dir_a = tempfile::tempdir().expect("创建临时目录失败");
+            let dir_b = tempfile::tempdir().expect("创建临时目录失败");
+            let (result_a, result_b) = tokio::join!(
+                run_engine(meta.clone(), dir_a.path(), test_config(vec![addr])),
+                run_engine(meta.clone(), dir_b.path(), test_config(vec![addr])),
+            );
+            result_a.expect("并发会话 A 失败");
+            result_b.expect("并发会话 B 失败");
+            assert_eq!(
+                std::fs::read(dir_a.path().join("file.bin")).expect("读回 A 失败"),
+                *shared
+            );
+            assert_eq!(
+                std::fs::read(dir_b.path().join("file.bin")).expect("读回 B 失败"),
+                *shared
+            );
+            // 清空 mock 做种端的请求/have 统计：统计 Vec 会随连接数无限增长，属于测试夹具
+            // 自身的累积而非被测引擎（clear 保留容量复用，避免干扰 RSS 观测）。
+            {
+                let mut guard = stats.lock().expect("锁");
+                guard.requests.clear();
+                guard.haves.clear();
+            }
+            rounds += 1;
+            if Instant::now() >= next_rss {
+                if let Some(rss) = sample_rss_bytes() {
+                    rss_samples.push((started.elapsed(), rss));
+                }
+                next_rss = Instant::now() + Duration::from_secs(2);
+            }
+        }
+        let mib = |bytes: u64| bytes as f64 / (1024.0 * 1024.0);
+        eprintln!(
+            "soak_repeated_sessions_bounded_memory: 时长 {seconds}s，完成 {rounds} 轮（每轮 2 个并发会话），RSS 采样 {} 次",
+            rss_samples.len()
+        );
+        for (elapsed, rss) in &rss_samples {
+            eprintln!("  t={:.1}s RSS={:.1} MiB", elapsed.as_secs_f64(), mib(*rss));
+        }
+        assert!(rounds > 0, "至少应完成一轮");
+        if rss_samples.len() >= 4 {
+            // 跳过前 30% 的启动/预热抖动，比较前段峰值与末段峰值。
+            let head_end = (rss_samples.len() * 3 / 10).max(1);
+            let tail_start = rss_samples.len() * 7 / 10;
+            let baseline = rss_samples[..head_end]
+                .iter()
+                .map(|(_, rss)| *rss)
+                .max()
+                .unwrap_or(0);
+            let tail_max = rss_samples[tail_start..]
+                .iter()
+                .map(|(_, rss)| *rss)
+                .max()
+                .unwrap_or(0);
+            let allowed = baseline + 32 * 1024 * 1024;
+            assert!(
+                tail_max <= allowed,
+                "稳态后 RSS 持续增长：前段峰值 {:.1} MiB，末段峰值 {:.1} MiB",
+                mib(baseline),
+                mib(tail_max)
+            );
+        }
     }
 }

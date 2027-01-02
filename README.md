@@ -119,21 +119,39 @@ cargo test -p btd --test rqbit_interop -- --ignored --test-threads=1
 - 做种：`rqbit download -o <dir> <file>.torrent`（已有数据时需加 `--overwrite`，监听地址看日志）；一次性下载可加 `-e --disable-http-api --initial-peers 127.0.0.1:<port>`。
 - 注意：rqbit 默认 HTTP API 也使用 `127.0.0.1:3030`，与 `btd serve` 默认端口冲突，测试时错开端口或加 `--disable-http-api`；rqbit 默认对端读超时为 10 s（`--peer-read-write-timeout`），无流量的连接会被它断开。
 
+## 性能基准与压测（M26）
+
+criterion 基准位于 `crates/btd-core/benches/`（`core` 为可与 v0.5 对比的基线项，`io` 为 M26 新路径；不进 CI）：
+
+```bash
+cargo bench -p btd-core --bench core -- --warm-up-time 0.5 --measurement-time 2
+cargo bench -p btd-core --bench io -- --warm-up-time 0.5 --measurement-time 2
+```
+
+手动压测（`#[ignore]`，本地 mock 做种端，不触公网；`BTD_SOAK_SECONDS` 控制 soak 时长，默认 30）：
+
+```bash
+cargo test -p btd-core --release soak -- --ignored --nocapture --test-threads=1
+```
+
+包含大种（32 MiB / 2048 piece）、8 个做种端并发供片与循环创建/下载/删除的 RSS soak；与 v0.5 的基准对比数据和本机 soak 结果记录在 [docs/benchmarks.md](docs/benchmarks.md)。
+
 ## 已知限制
 
-> 面向使用者的摘要；完整语义与验收口径以 `docs/plan.md` §6 M11–M25 任务单的「已知限制」与 §9 路线图为准。
+> 面向使用者的摘要；完整语义与验收口径以 `docs/plan.md` §6 M11–M26 任务单的「已知限制」与 §9 路线图为准。
 
 - **尚未实现（路线图）**：配置与会话持久化、远程访问与鉴权、fuzz、发布产物等见 `docs/plan.md` §9。
 - **守护进程与状态**：重启 `btd serve` 不保留任何状态（torrent 列表、文件选择、暂停/排队、限速、队列与全局设置均在内存中，M27 持久化）；`btd serve` 未暴露 `--lsd`/`--portmap` 开关；暂停/删除等待任务结束最多 5s，tracker `stopped` 最长 20s 在后台收尾；暂停做种/恢复会重校验并再次广播 `completed`。
 - **文件选择/优先级/顺序**：跨文件边界 piece 会向 `Skip` 文件写入边界字节（纯 `Skip` 文件不创建）；`high` 优先级仅 core/API 可用（Web 只有 normal/skip 勾选，CLI 无文件选择参数）；`--sequential` 仅 `btd download`；选择变更会取消并重启任务，`error` 状态更新返回 409；serve 的 `progress` 以选中 piece 覆盖字节为分母，`total_bytes` 仍是整个 torrent 大小。
-- **限速、队列与断点缓存**：限速单位为字节/秒（Web 用 KB/s 取整）；上传限速只作用于入站做种，协议控制帧与 magnet 元数据交换不计费，动态调整最多 50ms 生效；队列并发上限默认 0 = 不限；fastresume 无法检测「大小与 mtime 均未变化」的替换，缓存文件位于输出目录（M27 统一到状态目录），每个 piece 落盘后额外一次小文件原子写；限速吞吐测试为真实计时 ±15%，极端负载下 CI 可能抖动。
+- **限速、队列与断点缓存**：限速单位为字节/秒（Web 用 KB/s 取整）；上传限速只作用于入站做种，协议控制帧与 magnet 元数据交换不计费，动态调整最多 50ms 生效；队列并发上限默认 0 = 不限；fastresume 无法检测「大小与 mtime 均未变化」的替换，缓存文件位于输出目录（M27 统一到状态目录），每批写盘成功后额外一次小文件原子写（单 piece 批次等价每 piece 一次）；限速吞吐测试为真实计时 ±15%，极端负载下 CI 可能抖动。
 - **web seed**：仅 `http://`/`https://` 源，不校验 `Content-Range`/ETag/If-Range；`200`（源忽略 Range）会读取完整响应体再切片；单任务在途块上限 4，所有源共享同一伪 peer 身份；源失败退避期间仍持有其 piece 租约，真实 peer 需等源被禁用或租约到期后接手。
 - **SOCKS5 代理**：仅 TCP CONNECT（无 UDP ASSOCIATE/BIND），启用后 `udp://` tracker 被静默跳过；DHT 仅显式配置时直连、不经代理；LSD/端口映射/入站连接不代理；peer 目标不做本地域名解析；凭据仅支持 RFC 1929 1–255 字节；代理建连失败按普通连接失败重试（debug 日志）；`--socks5-password` 会出现在进程命令行中。
 - **v2/hybrid（BEP 52）**：hybrid 走 v1 层（不实现 v2 升级握手/不加入 v2-only swarm；rqbit 9.1 不支持纯 v2，仅验证 hybrid v1 层互通；hybrid magnet 仅给 `btmh` 时会报错，需同时提供 `btih`）；peers/tracker（含 UDP）/DHT/LSD/serve 路由/CLI 与 API/断点缓存仍使用 20 字节截断 hash（CLI/API 显示 40 hex，不显示完整 64 位 v2 hash）；BEP 52 hash 消息仅实现最小子集：客户端只请求 `base layer = piece layer`、`proof layers = 0` 且按 ≤ 512 分块，入站做种连接只响应 piece 层、`proof layers = 0`、长度 2..=512 的请求（不支持叶子层、proof 哈希与按块验证），magnet v2 依赖对端支持该子集，单 piece 文件无需 hash request；`file tree` 非 UTF-8/不安全路径直接拒绝，只识别 BEP 47 `p` 属性（padding 不写盘、不进文件列表）；hybrid 的进度分母含 padding 字节；`btd serve` 无 v2 展示字段；未与 libtorrent 等第三方 v2 客户端实测。
 - **MSE 加密**：仅支持 MSE/PE 的 RC4 模式（不支持 AES 等其它模式；RC4 为兼容 MSE 必需的弱流密码）；仅覆盖 peer TCP 与 magnet 元数据 peer，tracker/DHT/LSD/web seed/`btd probe`/`btd peers` 不加密；入站始终接受明文与 RC4，不能强制要求入站加密；`enabled` 的 MSE 失败回退会新建 TCP 重连（每次各受握手超时限制）；非法非明文握手头可能等到握手超时才关闭；768 位 DH 模幂为纯 Rust 定长实现且未做常数时间加固；未与真实 libtorrent 客户端联测；`--encrypt` 只影响出站。
 - **uTP**：仅 IPv4（IPv6 仍走 TCP）；`btd serve` 共享监听未接入 uTP 且未暴露 `--utp`；magnet 元数据获取、`probe`、`peers`、tracker 仍走 TCP；启用 `--utp` 时对 TCP-only 对端需等待 uTP 连接超时（默认约 3s）后回退 TCP；SOCKS5 模式下禁用 uTP；uTP 与 DHT 各自使用独立 UDP 套接字（同端口会绑定失败）；固定 MTU 1200（超时后 150 不恢复）、无 Nagle/延迟 ACK、SACK 最多 512 包位、无 CUBIC/AES 扩展；可叠加 MSE 加密但未与真实第三方 uTP 客户端互通测试；未做 UDP 端口映射；收发缓冲各 1 MiB。
 - **协议细节**：多 tracker tier 层内为顺序轮换（非随机洗牌），`--tracker` 每项为独立新层，周期阶段全部失败会退避重试而非退出；DHT 仅 IPv4（BEP 32 后置）、默认通告 `127.0.0.1`（用 `--announce-ip` 覆盖）、节点状态不持久化；PEX 仅 IPv4；LSD 未发下线通告且组播 6771 未设 `SO_REUSEADDR`（同机多实例可能冲突，仅日志）；NAT-PMP 不查外部地址且仅 TCP，UPnP 为简化实现（仅 IPv4 IGD 基本映射，未在真实路由器验证）；Fast 的 `SuggestPiece`/`AllowedFast` 仅解码忽略、`reject` 记录随租约到期清除；magnet 支持 v1 `btih` 与 v2 `btmh`（hybrid 仅给 `btmh` 时需同时提供 `btih`）；不支持非 UTF-8 `encoding`、`total_length == 0` 拒绝；Windows 长路径（>260）为已知限制。
-- **Web 与测试**：Web 无浏览器 E2E（仅 `vue-tsc` + build 与 serve API 测试），无 `high` 优先级控件、搜索/排序、peers/trackers 详情、深色主题/i18n；`web/dist` 未内嵌进二进制（需从工作目录托管）；rqbit 互通 7 项为 `#[ignore]` 手动测试；尚无 fuzz、`cargo audit`、性能基准与 24h soak。
+- **性能与磁盘 I/O（M26）**：写盘按批处理（最多 4 个 piece 或 2 ms 窗口，可能引入最多 2 ms 的 have 广播/完成事件延迟）；批量写中途 I/O 失败不对已写片段回滚（引擎以 fatal 结束）；读缓存每 Storage 实例上限 8 MiB（写盘成功后失效对应条目），每连接读缓冲上限 64 KiB（初始 8 KiB）；消息读取不做零拷贝（块数据进组装缓冲仍需一次拷贝），超过 64 KiB 的帧直接读取；未做 io_uring/mmap/合并相邻段 writev、fastresume 保存节流或跨 torrent 共享缓存池；基准为单机数据、不进 CI，soak 为 `#[ignore]` 手动测试（RSS 采样依赖 Linux `/proc` 或 Windows PowerShell）；`btd serve`/CLI/API/Web 无新增参数与字段。
+- **Web 与测试**：Web 无浏览器 E2E（仅 `vue-tsc` + build 与 serve API 测试），无 `high` 优先级控件、搜索/排序、peers/trackers 详情、深色主题/i18n；`web/dist` 未内嵌进二进制（需从工作目录托管）；rqbit 互通 8 项为 `#[ignore]` 手动测试；尚无 fuzz、`cargo audit` 与 24h soak（性能基准与 30–180 s 手动 soak 见 `docs/benchmarks.md`）。
 
 ## 许可证
 

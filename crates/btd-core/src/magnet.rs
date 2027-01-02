@@ -851,7 +851,7 @@ async fn fetch_from_peer(
     let own_bytes = own_handshake.encode();
     let policy = options.encryption;
     let mut use_mse = policy != crate::mse::EncryptionPolicy::Disabled;
-    let (mut reader, mut writer) = loop {
+    let (reader, mut writer) = loop {
         let mut stream = match timeout(options.connect_timeout, TcpStream::connect(addr)).await {
             Ok(Ok(stream)) => stream,
             Ok(Err(err)) => return Err(failed(format!("连接失败：{err}"))),
@@ -912,6 +912,9 @@ async fn fetch_from_peer(
             }
         }
     };
+
+    // M26：元数据/hash 层读取循环使用持久 MessageReader（缓冲跨消息复用，减少底层 read 调用）。
+    let mut reader = message::MessageReader::new(reader);
 
     // 2. 发送本端扩展握手，等待对端扩展握手（忽略 bitfield/have/keepalive 等其它消息）。
     write_message_timeout(
@@ -1033,7 +1036,7 @@ async fn fetch_from_peer(
 /// `proof layers = 0`）；用返回的完整层重建 merkle root 并与 `pieces root` 比较，
 /// 校验通过后截取前 `num_pieces` 个哈希（即 `piece layers` 中应存的覆盖数据部分）。
 async fn fetch_piece_layer<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
-    reader: &mut R,
+    reader: &mut message::MessageReader<R>,
     writer: &mut W,
     request: &metainfo::V2LayerRequest,
     limit: Duration,
@@ -1109,13 +1112,14 @@ async fn fetch_piece_layer<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     Ok(out)
 }
 
-/// 带超时读取一条消息；错误包装为 [`MagnetError::FetchFailed`]。
+/// 带超时读取一条消息（M26：从持久 [`message::MessageReader`] 读取）；错误包装为
+/// [`MagnetError::FetchFailed`]。
 async fn read_message_timeout<R: AsyncRead + Unpin>(
-    reader: &mut R,
+    reader: &mut message::MessageReader<R>,
     limit: Duration,
     addr: SocketAddr,
 ) -> Result<Message, MagnetError> {
-    match timeout(limit, message::read_message(reader)).await {
+    match timeout(limit, reader.read_message()).await {
         Ok(Ok(message)) => Ok(message),
         Ok(Err(err)) => Err(MagnetError::FetchFailed {
             peer: addr,

@@ -19,6 +19,15 @@ url = "2"
 
 [dev-dependencies]
 axum = "0.8"
+criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
 proptest = "1"
 tempfile = "3"
 tokio = { version = "1", features = ["macros", "rt", "io-util"] }
+
+[[bench]]
+name = "core"
+harness = false
+
+[[bench]]
+name = "io"
+harness = false

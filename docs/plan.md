@@ -2,7 +2,7 @@
 
 > 状态：定稿（2027-01-01）。后续所有实现（人工或 AI）以本文件为准。
 > 规范有歧义时：先列问题，不要自行假设。
-> 变更记录：2027-01-01 初版（M0–M3 详细任务单；M4+ 先列验收标准）；2027-01-01 项目名定为 shoals（同步目录树根名）；2027-01-01 v0.5 验收：M0–M10 全部实现并通过验收（fmt/clippy/test/前端类型检查与构建/rqbit 互通 6 项）；2027-01-01 新增 §9 后续路线图（v0.6–v1.0，M11–M35，规划）。
+> 变更记录：2027-01-01 初版（M0–M3 详细任务单；M4+ 先列验收标准）；2027-01-01 项目名定为 shoals（同步目录树根名）；2027-01-01 v0.5 验收：M0–M10 全部实现并通过验收（fmt/clippy/test/前端类型检查与构建/rqbit 互通 6 项）；2027-01-01 新增 §9 后续路线图（v0.6–v1.0，M11–M35，规划）；2027-01-02 补 M26 详细任务单（磁盘批处理/读缓存、SHA-1 移出主循环、消息解析减拷贝、criterion 基准与 soak，新增 dev 依赖 criterion）；2027-01-02 M26 完成（基准对比与 soak 记录见 docs/benchmarks.md）。
 
 ## 0. 一页概览
 
@@ -71,7 +71,7 @@
 | M9 | magnet（BEP 9/10） | 2–3 天 | 仅验收标准 |
 | M10 | DHT + UDP tracker + PEX | 4–6 天 | 仅验收标准 |
 
-> 实现状态（2027-01-02）：M0–M10 已全部实现并通过 v0.5 验收（`cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`、`web` 的 `vue-tsc --noEmit` + `npm run build`、ignored 的 rqbit 互通测试 6 项全部通过）；2027-01-01 M11（pause/resume）、M12（守护进程做种，含 `--no-seed`）、M13（文件选择/优先级/顺序下载）、M14（限速）、M15（队列与并发上限）、M16（多 tracker tier）、M17（断点缓存 fastresume）、M18（IPv6 与通告地址）、M19（Fast 扩展）、M20（LSD 与端口映射）、M21（web seed）、2027-01-02 M22（SOCKS5 代理）、M23（BEP 52 v2/hybrid）、M24（MSE 加密）、M25（uTP）已完成并通过验收（同上命令 + rqbit 互通 8 项；v0.6 与 v0.7 已完成，v0.8 进行中（M23–M25 已完成））；后续规划见 §9 路线图（v0.6–v1.0）。
+> 实现状态（2027-01-02）：M0–M10 已全部实现并通过 v0.5 验收（`cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`、`web` 的 `vue-tsc --noEmit` + `npm run build`、ignored 的 rqbit 互通测试 6 项全部通过）；2027-01-01 M11（pause/resume）、M12（守护进程做种，含 `--no-seed`）、M13（文件选择/优先级/顺序下载）、M14（限速）、M15（队列与并发上限）、M16（多 tracker tier）、M17（断点缓存 fastresume）、M18（IPv6 与通告地址）、M19（Fast 扩展）、M20（LSD 与端口映射）、M21（web seed）、2027-01-02 M22（SOCKS5 代理）、M23（BEP 52 v2/hybrid）、M24（MSE 加密）、M25（uTP）、M26（性能与磁盘 I/O）已完成并通过验收（同上命令 + rqbit 互通 8 项 + M26 基准对比记录于 `docs/benchmarks.md` 与 ignored 大种/并发/soak 压测；v0.6、v0.7 与 v0.8 已完成）；后续规划见 §9 路线图（v0.6–v1.0）。
 
 估算假设：熟悉 Rust、每天 4–6 小时、含测试；仅作相对参考。
 
@@ -713,6 +713,35 @@ Have: 0-1
 - 已知限制（权威记录）：uTP 仅 IPv4（IPv6 仍走 TCP）；`btd serve` 共享监听未接入 uTP 且未暴露 `--utp`；magnet 元数据获取、`probe`、`peers`、tracker 仍走 TCP；启用 `--utp` 时对 TCP-only 对端需等待 uTP 连接超时（默认约 3s）后才回退 TCP；SOCKS5 模式下禁用 uTP（全走 TCP 代理）；uTP 与 DHT 各自使用独立 UDP 套接字，同端口配置会绑定失败；不实现自动 MTU 探测（固定 1200，超时后固定 150）、无 Nagle/延迟 ACK、SACK 最多 512 包位、无 CUBIC/AES 等扩展；可叠加 MSE 加密（字节流层透明），但未做 uTP 与真实第三方客户端（如 rqbit 实验性 uTP）互通测试；未实现 UDP 端口映射；收发缓冲各 1 MiB 固定上限。
 - 验收命令：`cargo fmt --all --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo test --workspace`；`cd web && npm ci && npm run typecheck && npm run build`；`cargo test -p btd --test rqbit_interop -- --ignored --test-threads=1`。
 
+### M26 任务单：性能与磁盘 I/O（v0.8）
+
+- 依赖：仅 `btd-core` 新增 dev-dependency `criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }`（基准框架，不进入运行时依赖；关闭默认的 plotters/rayon 特性）；不新增其它 crate；`Cargo.lock` 提交。不引 `bytes` 等依赖，不引入 `unsafe`。
+- 歧义点与决策：
+  - **SHA-1 移出主循环**：下载完成路径的 piece 哈希校验从 PieceManager actor 主循环移到阻塞线程池（`spawn_blocking`）。`PieceManager` 改为两阶段：`on_block_received` 收齐后不再计算哈希，piece 进入 `verifying` 状态并返回 `BlockOutcome::PieceReady`（数据交给调用方校验）；`verifying` 中的 piece 计入「同时在组装/校验/待写盘」配额（`active.len() + verifying.len() ≤ MAX_ACTIVE_PIECES` = 4，§3.3 内存上界不变），期间不进入候选、不被重选；校验失败经 `on_piece_verified(index, false)` 返回 `PieceFailure`（归责 peer = 收齐该 piece 最后一块的发送者，失败计数/取消/耗尽语义与原先 `BlockOutcome::PieceFailed` 一致）；校验通过由调用方进入批量写盘，写盘成功后 `on_piece_written(index)` 释放配额再 `mark_owned` / 广播 have；`BlockOutcome::PieceFailed` 保留用于块长度错误等同步失败（归责当前 peer）。
+  - **批处理写**：新增 `Storage::write_pieces(&[(u32, &[u8])])` 批量写（每个涉及文件只打开一次，仍写完即关闭、不长期持有句柄，§3.7）；actor 把校验通过的 piece 收集为待写批次：达到 `WRITE_BATCH_MAX = MAX_ACTIVE_PIECES`（4）个或距首个待写 piece 超过 `WRITE_BATCH_DELAY = 2ms` 时提交一次批量写；同一时刻最多一个写任务；批次写成功后按顺序对每个 piece 执行 标记拥有 → 广播 have → 进度/事件，并刷新一次断点缓存（原每 piece 保存一次，现每批一次）。写批次参数（越界 index/长度不符）在任何写入前预校验，参数错误不写任何数据；I/O 错误按 fatal 结束（既有语义）。
+  - **读缓存**：`Storage` 内置共享读缓存（`Mutex` LRU，上限 `READ_CACHE_MAX_BYTES = 8 MiB`，按字节淘汰最久未用；单 piece 大于上限不缓存），供入站做种经 `read_piece_cached` 复用（每连接仍保留最近 1 个 piece 的引用以省去重复调度）；写盘成功后失效对应 index；启动重校验的批量读不走该缓存。
+  - **批处理读/重校验**：`Storage::verify_pieces(&Metainfo, &Bitfield)` 把连续 needed piece 划分为不超过 `VERIFY_WINDOW_BYTES = 4 MiB` 的窗口（至少 1 个 piece），窗口内每个涉及文件只打开一次并顺序读取（v1/v2/hybrid 统一按 `segments_for_piece` 定位）；非 needed piece 不读不校验（保持 M13）；`Skip`/缺失文件填 0、截短错误语义与 `read_piece` 一致；逐 piece 调用 `verify_piece`。引擎 `verify_existing` 改用它。
+  - **消息解析减拷贝**：新增 `MessageReader<R>`（每连接一个持久读缓冲，初始 8 KiB 按需增长至上限 `READ_BUFFER_SIZE = 64 KiB`；一次 read 读入多字节/多条消息；小消息直接从缓冲解析不分配；`Piece` 块数据已在缓冲时一次拷贝到目标 `Vec`，超出缓冲的剩余部分直接 `read_exact` 到目标；未知消息分块丢弃不分配）；`read_message` 自由函数保持原有「不预读」语义（只消费当前消息字节，调用方继续使用同一读取器），与 `MessageReader` 共享解码逻辑；出站/入站 reader 任务与 magnet 元数据/hash 层读取循环改用持久 `MessageReader`（超时语义不变）；BEP 52 `Hashes` 负载单次 bencode 解析（原解析两次）；`encode_message` 改为单次分配一次拷贝（输出字节不变）。
+  - **基准**：基准放 `crates/btd-core/benches/`（`core.rs`：可移植基线项——`read_message` 解析、Storage 单 piece 写/读、PieceManager 收块；`io.rs`：M26 新路径——持久 `MessageReader` 解析、批量写、批量重校验、读缓存命中、单 piece `verify_piece`、两阶段收齐）。与 v0.5 的对比记录在 `docs/benchmarks.md`（临时 git worktree 在 v0.5 提交 `62e71a0` 上运行同一 `core.rs`——其中收齐路径在 v0.5 含 SHA-1，同机同参数）；基准不进 CI。
+  - **大种/高并发/长时压测**：新增 `#[ignore]` 手动测试（本地 mock 做种端，不触公网）：大种（32 MiB / 16 KiB piece = 2048 piece 单文件完整下载）、多 peer 高并发（8 个 mock 做种端并发供片）、soak（按 `BTD_SOAK_SECONDS` 默认 30 s 循环创建/下载/删除并多 torrent 并发，周期采样进程 RSS，断言稳态后无持续增长）。本机运行结果记录在 `docs/benchmarks.md`；CI 不跑 ignored 测试。
+- 模块与接口：
+  - `peer/message.rs`：`MessageReader<R>`（`new`/`read_message`/`buffered`/`into_inner` 与 `READ_BUFFER_INITIAL`/`READ_BUFFER_SIZE`）、`read_message` 保留流式不预读实现（与 `MessageReader` 共享 `decode_payload`）、`encode_message` 单分配、`Hashes` 负载单次解析。
+  - `peer/conn.rs`：出站/入站 reader 任务改用持久 `MessageReader`；入站做种读 piece 改用 `Storage::read_piece_cached` 并保留每连接最近 1 piece 引用。
+  - `piece.rs`：`verifying` 集合（记录完成 peer）、`on_piece_verified(index, ok) -> Option<PieceFailure>`、`on_piece_written(index)`、`verifying_count()`；`request_work`/候选重建/`on_peer_have` 排除 verifying；配额 `active.len() + verifying.len() < MAX_ACTIVE_PIECES`。
+  - `storage.rs`：`write_pieces`、`verify_pieces`、`read_piece_cached`、读缓存与写后失效、`READ_CACHE_MAX_BYTES` / `VERIFY_WINDOW_BYTES` 常量；`write_piece` 委托 `write_pieces`。
+  - `engine.rs`：piece actor 异步校验（`spawn_blocking` 调 `verify_piece`）+ 待写批次（2 ms / 4 piece）+ 批量落盘与结果处理；`verify_existing` 改用 `storage.verify_pieces`；`WRITE_BATCH_DELAY`/`WRITE_BATCH_MAX` 常量；新增 `#[ignore]` soak 测试。
+  - `magnet.rs`：元数据与 hash 层读取循环改用持久 `MessageReader`（超时语义不变）。
+  - 基准与文档：`crates/btd-core/benches/core.rs`、`io.rs` 与 `Cargo.toml` 的 `[[bench]]`；`docs/benchmarks.md`（v0.5 对比与 soak 记录）。
+- 测试：
+  - message：`MessageReader` 与 `read_message` 对全部消息类型结果一致；分片喂入（逐字节/随机分块）与半包；大帧（> 64 KiB 的 piece/bitfield/hash 负载）跨缓冲；未知消息不分配；超长长度在分配前报错；EOF/截断错误类型不变；多条消息一次读取减少底层 `read` 调用次数（计数 AsyncRead）；预读字节可经 `buffered` 取回、`into_inner` 取回底层读取器；`encode_message` 与既有字节向量一致。
+  - `read_message` 自由函数保持「不预读」语义（只消费当前消息字节，`&[u8]` 切片剩余可继续解析），与 `MessageReader` 共享解码逻辑。
+  - piece：两阶段校验（收齐 → verifying → 校验失败重试/耗尽/归责 peer；校验成功 → 写盘完成释放配额）；verifying 占用配额；verifying 中 piece 不进入候选/不被重选；`on_piece_verified`/`on_piece_written` 对未知 index 无操作；既有单测按两阶段更新并保持断言语义。
+  - storage：`write_pieces` 与逐个 `write_piece` 等价（单/多文件跨文件、v2、乱序批次）；批内参数错误不写任何数据；`verify_pieces` 与逐 piece 读取校验结果一致（全选/部分 needed、跨文件、末短块、v2、截短报错、Skip 缺失填 0）；`read_piece_cached` 命中（删除底层文件后仍可读）、写后失效、超过 8 MiB 淘汰最久未用、超大 piece 不缓存。
+  - engine：既有下载/做种/校验/续传/限速/v2/MSE/uTP/SOCKS5/web seed 测试全部不回归；新增 `#[ignore]` soak 大种/并发/RSS 循环。
+  - 基准：`cargo bench -p btd-core --bench core` 与 `--bench io` 可运行；`docs/benchmarks.md` 记录 v0.5 对比与本机 soak 结果。
+- 已知限制（权威记录）：批处理写窗口最多引入 `WRITE_BATCH_DELAY`（2 ms）的 have 广播/完成事件延迟，批大小上限 4 个 piece（受组装配额约束）；批量写中途 I/O 失败不保证已写片段回滚（与原有单写语义一致，引擎以 fatal 结束）；读缓存每 Storage 实例上限 8 MiB、每连接读缓冲上限 64 KiB（新增固定内存预算，§3.3 原有「同时在组装的 piece ≤ 4」不变但含测试/待写中的 piece）；消息读取不做零拷贝（块数据仍需一次必要拷贝进入组装缓冲），超过 64 KiB 的帧走直接读取路径；基准为单机数据且不进 CI，soak 为 ignored 手动测试（RSS 采样依赖平台工具：Linux `/proc/self/status`、Windows PowerShell，其它平台只打印跳过断言）；未做 io_uring/mmap/合并相邻段为单次 writev、fastresume 保存节流（仍每批刷新，单 piece 批次时等价每 piece 一次）、跨 torrent 共享缓存池；`btd serve`/CLI/API/Web 无新增参数与字段。
+- 验收命令：`cargo fmt --all --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo test --workspace`；`cargo bench -p btd-core --bench core -- --warm-up-time 0.5 --measurement-time 2`（人工记录到 `docs/benchmarks.md`）；`cd web && npm ci && npm run typecheck && npm run build`；`cargo test -p btd --test rqbit_interop -- --ignored --test-threads=1`；`cargo test -p btd-core --release soak -- --ignored --nocapture --test-threads=1`（人工运行并记录）。
+
 ## 7. 主要风险
 
 - `info_hash` 取错字节 → M1 固定向量 + 独立实现交叉核对。
@@ -803,7 +832,7 @@ Have: 0-1
 - **M25 uTP（BEP 29）**（5–8 天，2027-01-02 已完成）
   - 范围：UDP 传输（状态机、重传/超时、LEDBAT 拥塞控制）与 TCP 并存；端口复用策略在任务单定。开工前先评估并给出裁剪方案（可后置到 v1.0 之后）。
   - 验收：本地回环 uTP 下载；丢包/乱序 mock 测试；TCP 路径不回归。
-- **M26 性能与磁盘 I/O**（4–6 天）
+- **M26 性能与磁盘 I/O**（4–6 天，2027-01-02 已完成）
   - 范围：磁盘缓存/批处理读写、SHA-1 移出主循环并在 blocking 线程池、消息解析减拷贝；criterion 基准（dev 依赖写入任务单）；大种/高并发/长时压测。
   - 验收：基准对比 v0.5 有记录；§3.3 内存上界不变；soak 无泄漏/无增长；无行为回归。
 

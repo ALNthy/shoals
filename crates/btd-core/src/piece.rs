@@ -7,14 +7,20 @@
 //! - 同时组装的 piece 不超过 [`MAX_ACTIVE_PIECES`]（4，`docs/plan.md` §3.3 内存上界）；
 //! - **endgame**：当所有未拥有的 piece 都已租出且全部块都已在途时，允许把在途块向其它拥有该 piece
 //!   的 peer 重复请求（去重）；某副本到达后对其余请求者返回 [`CancelNotice`]；
-//! - 只有 SHA-1 通过的 piece 才以 [`BlockOutcome::PieceReady`] 交给调用方落盘。
+//! - M26 两阶段校验：收齐的 piece 不再在主循环里计算哈希，而是移入 `verifying` 并返回
+//!   [`BlockOutcome::PieceReady`]（数据交给调用方在阻塞线程池校验）；`verifying` 中的 piece
+//!   与正在组装的 piece 合计占用 [`MAX_ACTIVE_PIECES`] 配额（内存上界不变），期间不进入候选、
+//!   不被重选；校验失败调用 [`PieceManager::on_piece_verified`]（归责收齐最后一块的 peer，
+//!   计数/重试/耗尽语义与原同步校验一致），校验通过并写盘成功后调用
+//!   [`PieceManager::on_piece_written`] 释放配额，再由调用方 [`PieceManager::mark_owned`]。
+//! - 只有校验通过的 piece 才会落盘、标记已拥有、广播 have（顺序由调用方保证）。
 //!
 //! 本结构是纯状态机：不含 I/O、不依赖时钟（时间由调用方传入），由 engine 的 actor 任务串行调用，
 //! 状态由本结构唯一拥有（无共享锁）。关键不变量见 `docs/plan.md` §3.4：
-//! - 只有 SHA-1 通过的 piece 才落盘、标记已拥有、广播 have（顺序由调用方保证）；
+//! - 只有校验通过的 piece 才落盘、标记已拥有、广播 have（顺序由调用方保证）；
 //! - 请求块满足 `index < piece_count`、`begin < piece_len`、`begin + len ≤ piece_len`、`len ≤ BLOCK_SIZE`；
 //! - 一个未完成 piece 同时只租给一个 peer（endgame 例外）；
-//! - 每个 piece 的 SHA-1 失败次数达到 [`MAX_PIECE_ATTEMPTS`] 后不再重试。
+//! - 每个 piece 的校验失败次数达到 [`MAX_PIECE_ATTEMPTS`] 后不再重试。
 //!
 //! M13 下载计划：只有 `needed` 位图中的 piece 进入候选与完成判定；非顺序模式下候选按
 //! `(优先级档 High 先于 Normal, availability, index)` 排序（优先级优先于 rarest-first，同档
@@ -72,17 +78,21 @@ pub enum BlockOutcome {
     },
     /// 块被忽略（未请求、重复、已过期或不属于当前组装的 piece）。
     Ignored,
-    /// piece 已收齐且 SHA-1 校验通过：调用方需要落盘（`spawn_blocking`），
-    /// 成功后调用 [`PieceManager::mark_owned`] 再广播 have。
+    /// piece 已收齐（M26 起**未校验**）：数据交给调用方在阻塞线程池校验（`verify_piece`），
+    /// piece 进入 `verifying` 并占用组装配额；校验通过后写盘成功再调用
+    /// [`PieceManager::on_piece_written`] 与 [`PieceManager::mark_owned`]，校验失败调用
+    /// [`PieceManager::on_piece_verified`]`(index, false)` 并按返回的 [`PieceFailure`] 重试/耗尽。
     PieceReady {
         /// piece 索引。
         index: u32,
         /// 完整的 piece 数据（长度等于该 piece 的期望长度）。
         data: Vec<u8>,
-        /// 需要向其它请求者发送的 cancel。
+        /// 需要向其它请求者发送的 cancel（endgame 去重时非空）。
         cancels: Vec<CancelNotice>,
     },
-    /// piece 校验失败（SHA-1 不匹配或块长度错误），已重置等待重试。
+    /// piece 在处理块时同步失败（块长度错误等），已重置等待重试。
+    ///
+    /// 哈希校验失败改由 [`PieceManager::on_piece_verified`] 返回 [`PieceFailure`]。
     PieceFailed {
         /// piece 索引。
         index: u32,
@@ -93,6 +103,19 @@ pub enum BlockOutcome {
         /// 需要向其它请求者发送的 cancel（该 piece 上残留的在途请求）。
         cancels: Vec<CancelNotice>,
     },
+}
+
+/// 异步校验失败的处理结果（M26，两阶段校验）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PieceFailure {
+    /// piece 索引。
+    pub index: u32,
+    /// 归责 peer（收齐该 piece 最后一块的发送者；与原先同步校验失败时调用方使用的 peer 一致）。
+    pub peer: PeerId,
+    /// 累计失败次数（含本次）。
+    pub attempts: u8,
+    /// 是否已达到 [`MAX_PIECE_ATTEMPTS`]，为 `true` 时调用方应终止下载。
+    pub exhausted: bool,
 }
 
 /// 单个块在组装中的状态。
@@ -203,10 +226,11 @@ fn assign_pending(
 pub struct PieceManager {
     /// piece 总数。
     piece_count: u32,
-    /// 元数据（M23：提供每个 piece 的实际长度与 v1/v2 哈希校验）。
-    metainfo: Metainfo,
     /// 每个 piece 的实际字节长度（v1 为线性布局；v2 为各自文件内长度）。
     piece_lengths: Vec<u32>,
+    /// 已收齐、等待哈希校验/落盘的 piece（M26）：值为收齐该 piece 最后一块的 peer（失败归责）。
+    /// 与 `active` 合计占用 [`MAX_ACTIVE_PIECES`] 配额（内存上界不变）。
+    verifying: HashMap<u32, PeerId>,
     /// 已拥有（已校验通过并落盘；含续传重校验的结果）的 piece 位图。
     owned: Bitfield,
     /// 每个已注册 peer 的可用 piece 位图。
@@ -244,8 +268,8 @@ impl PieceManager {
             .collect();
         Self {
             piece_count: metainfo.piece_count,
-            metainfo: metainfo.clone(),
             piece_lengths,
+            verifying: HashMap::new(),
             owned: initial_owned,
             peers: BTreeMap::new(),
             availability: vec![0u32; metainfo.piece_count as usize],
@@ -285,9 +309,14 @@ impl PieceManager {
         &self.owned
     }
 
-    /// 当前正在组装的 piece 数量。
+    /// 当前正在组装的 piece 数量（不含 `verifying` 中已收齐待校验/写盘的 piece）。
     pub fn active_count(&self) -> usize {
         self.active.len()
+    }
+
+    /// 当前处于 `verifying`（已收齐、等待校验或写盘完成）的 piece 数量（M26）。
+    pub fn verifying_count(&self) -> usize {
+        self.verifying.len()
     }
 
     /// 全部 needed piece 是否都已拥有（`mark_owned` 之后才计入；M13 起忽略不需要的 piece）。
@@ -354,7 +383,11 @@ impl PieceManager {
         let old = self.availability[index as usize];
         let new = old.saturating_add(1);
         self.availability[index as usize] = new;
-        if self.needed.has(index) && !self.owned.has(index) && !self.active.contains_key(&index) {
+        if self.needed.has(index)
+            && !self.owned.has(index)
+            && !self.active.contains_key(&index)
+            && !self.verifying.contains_key(&index)
+        {
             let rank = self.priority_rank(index);
             if old > 0 {
                 self.candidates.remove(&(rank, old, index));
@@ -417,8 +450,9 @@ impl PieceManager {
             }
         }
 
-        // 3) 新 piece：rarest-first（受同时组装上限约束）。
-        if self.active.len() < MAX_ACTIVE_PIECES {
+        // 3) 新 piece：rarest-first（受同时组装上限约束；M26：verifying 中的 piece 同样计入配额，
+        // 保持「同时在组装/校验/待写盘的 piece ≤ MAX_ACTIVE_PIECES」的内存上界，§3.3 不变）。
+        if self.active.len() + self.verifying.len() < MAX_ACTIVE_PIECES {
             if let Some(index) = self.pick_new_piece(peer) {
                 let plen = self.piece_lengths[index as usize];
                 let block_count = plen.div_ceil(BLOCK_SIZE) as usize;
@@ -475,9 +509,11 @@ impl PieceManager {
     ///
     /// - 未在组装、块不在 `InFlight`、或 `peer` 不是该块的请求者 → [`BlockOutcome::Ignored`]
     ///   （未请求/重复/过期/租约已归还后迟到的块）；
-    /// - 数据长度与请求不一致 → 该 piece 失败并重置；
-    /// - 收齐后计算整 piece 的 SHA-1：匹配 → [`BlockOutcome::PieceReady`]（该 piece 已从组装集合移除，
-    ///   调用方落盘成功后再 [`PieceManager::mark_owned`]）；不匹配 → 重置并累计失败次数；
+    /// - 数据长度与请求不一致 → 该 piece 同步失败并重置（[`BlockOutcome::PieceFailed`]）；
+    /// - 收齐后**不再计算哈希**（M26）：piece 从 `active` 移入 `verifying`（占用组装配额），
+    ///   返回 [`BlockOutcome::PieceReady`] 交给调用方在阻塞线程池校验；校验结果经
+    ///   [`PieceManager::on_piece_verified`] 回调，写盘成功经 [`PieceManager::on_piece_written`]
+    ///   释放配额后再 [`PieceManager::mark_owned`]；
     /// - 块在 endgame 下被多个 peer 请求时，返回给其它请求者的 [`CancelNotice`]。
     pub fn on_block_received(
         &mut self,
@@ -550,22 +586,45 @@ impl PieceManager {
         let Some(piece) = self.active.remove(&index) else {
             return BlockOutcome::Ignored;
         };
-        if self.metainfo.verify_piece(index, &piece.buffer) {
-            BlockOutcome::PieceReady {
-                index,
-                data: piece.buffer,
-                cancels,
-            }
-        } else {
-            let attempts = self.note_failure(index);
-            self.reinsert_candidate(index);
-            BlockOutcome::PieceFailed {
-                index,
-                attempts,
-                exhausted: attempts >= MAX_PIECE_ATTEMPTS,
-                cancels,
-            }
+        // M26：哈希校验移出主循环。piece 进入 verifying 占用组装配额（内存上界不变），
+        // 记录收齐最后一块的 peer 用于校验失败时归责；数据交给调用方在阻塞线程池校验。
+        self.verifying.insert(index, peer);
+        BlockOutcome::PieceReady {
+            index,
+            data: piece.buffer,
+            cancels,
         }
+    }
+
+    /// 异步哈希校验结果回调（M26 两阶段校验）：调用方在阻塞线程池调用
+    /// [`Metainfo::verify_piece`](crate::metainfo::Metainfo::verify_piece) 后回调本方法。
+    ///
+    /// - `ok == true`：piece 保持在 `verifying` 中占用内存配额，直到写盘成功调用
+    ///   [`PieceManager::on_piece_written`]（随后由调用方 [`PieceManager::mark_owned`]）；返回 `None`。
+    /// - `ok == false`：piece 失败并重置——从 `verifying` 移除（释放配额）、累计失败次数并重新
+    ///   放入候选，返回 [`PieceFailure`]（归责 peer 为收齐该 piece 最后一块的发送者）。
+    /// - `index` 不在 `verifying` 中时返回 `None`（无操作，不 panic）。
+    pub fn on_piece_verified(&mut self, index: u32, ok: bool) -> Option<PieceFailure> {
+        if ok {
+            return None;
+        }
+        let peer = self.verifying.remove(&index)?;
+        let attempts = self.note_failure(index);
+        self.reinsert_candidate(index);
+        Some(PieceFailure {
+            index,
+            peer,
+            attempts,
+            exhausted: attempts >= MAX_PIECE_ATTEMPTS,
+        })
+    }
+
+    /// 写盘成功后释放 `verifying` 中 piece 的配额（M26）；调用方随后应
+    /// [`PieceManager::mark_owned`] 并广播 have。
+    ///
+    /// `index` 不在 `verifying` 中时为无操作。
+    pub fn on_piece_written(&mut self, index: u32) {
+        self.verifying.remove(&index);
     }
 
     /// 处理 `peer` 的 reject（M19 fast 扩展）：把该块退回 `Pending`，并记录该 peer 拒绝过它，
@@ -731,9 +790,13 @@ impl PieceManager {
         *slot
     }
 
-    /// 把重新可用的 piece 放回候选集合（若它仍为 needed 且未被拥有/组装且有 peer 拥有）。
+    /// 把重新可用的 piece 放回候选集合（若它仍为 needed 且未被拥有/组装/校验且有 peer 拥有）。
     fn reinsert_candidate(&mut self, index: u32) {
-        if !self.needed.has(index) || self.owned.has(index) || self.active.contains_key(&index) {
+        if !self.needed.has(index)
+            || self.owned.has(index)
+            || self.active.contains_key(&index)
+            || self.verifying.contains_key(&index)
+        {
             return;
         }
         let availability = self.availability[index as usize];
@@ -799,6 +862,7 @@ impl PieceManager {
                 || availability == 0
                 || self.owned.has(index)
                 || self.active.contains_key(&index)
+                || self.verifying.contains_key(&index)
             {
                 continue;
             }
@@ -1108,7 +1172,21 @@ mod tests {
             }
             other => panic!("期望 PieceReady，实际：{other:?}"),
         }
+        // M26 两阶段校验：收齐后进入 verifying，仍占用组装配额（内存上界 ≤ 4 不变）。
+        assert_eq!(pm.active_count(), 3);
+        assert_eq!(pm.verifying_count(), 1);
+        assert_eq!(
+            pm.request_work(1, now),
+            None,
+            "校验中/待写盘的 piece 仍占用配额"
+        );
+        // 校验通过后仍需写盘成功（on_piece_written）才释放配额。
+        assert_eq!(pm.on_piece_verified(0, true), None);
+        assert_eq!(pm.verifying_count(), 1);
+        assert_eq!(pm.request_work(1, now), None);
+        pm.on_piece_written(0);
         pm.mark_owned(0);
+        assert_eq!(pm.verifying_count(), 0);
         assert_eq!(pm.active_count(), 3);
         let next = pm
             .request_work(1, now)
@@ -1154,6 +1232,9 @@ mod tests {
                 assert!(matches!(outcome, BlockOutcome::Accepted { .. }));
             }
         }
+        // 两阶段校验：收齐后留在 verifying，校验通过并写盘完成才释放配额。
+        assert_eq!(pm.on_piece_verified(0, true), None);
+        pm.on_piece_written(0);
         pm.mark_owned(0);
         assert!(!pm.is_complete());
 
@@ -1161,6 +1242,8 @@ mod tests {
             BlockOutcome::PieceReady { index, .. } => assert_eq!(index, 1),
             other => panic!("期望 PieceReady，实际：{other:?}"),
         }
+        assert_eq!(pm.on_piece_verified(1, true), None);
+        pm.on_piece_written(1);
         pm.mark_owned(1);
         assert!(pm.is_complete());
         assert_eq!(pm.owned().count(), 2);
@@ -1183,21 +1266,31 @@ mod tests {
         let request = pm.request_work(1, now).expect("应分配到 piece 0");
         assert_eq!(request.index, 0);
 
-        match pm.on_block_received(1, request, &corrupt(piece_slice(&data, 16384, 0)), now) {
-            BlockOutcome::PieceFailed {
+        // M26：收齐后返回 PieceReady（不做哈希），由调用方校验后回调 on_piece_verified。
+        let outcome = pm.on_block_received(1, request, &corrupt(piece_slice(&data, 16384, 0)), now);
+        match outcome {
+            BlockOutcome::PieceReady {
                 index,
-                attempts,
-                exhausted,
+                data: ready,
                 cancels,
             } => {
                 assert_eq!(index, 0);
-                assert_eq!(attempts, 1);
-                assert!(!exhausted);
-                assert!(cancels.is_empty(), "完整块收齐后失败：无残留请求者");
+                assert_eq!(ready, corrupt(piece_slice(&data, 16384, 0)));
+                assert!(cancels.is_empty());
             }
-            other => panic!("期望 PieceFailed，实际：{other:?}"),
+            other => panic!("期望 PieceReady，实际：{other:?}"),
         }
+        assert_eq!(pm.verifying_count(), 1, "收齐后应进入 verifying");
+        // 调用方校验不通过：归责收齐该 piece 的 peer，失败计数 +1，放回候选。
+        let failure = pm
+            .on_piece_verified(0, false)
+            .expect("校验失败应返回 PieceFailure");
+        assert_eq!(failure.index, 0);
+        assert_eq!(failure.peer, 1, "归责收齐最后一块的 peer");
+        assert_eq!(failure.attempts, 1);
+        assert!(!failure.exhausted);
         assert_eq!(pm.active_count(), 0, "失败的 piece 应被移除");
+        assert_eq!(pm.verifying_count(), 0, "失败后释放 verifying 配额");
 
         // 重试：rarest-first 重新选中 piece 0（index 最小）。
         let retry = pm.request_work(1, now).expect("应重新分配到 piece 0");
@@ -1206,8 +1299,11 @@ mod tests {
             BlockOutcome::PieceReady { index, .. } => assert_eq!(index, 0),
             other => panic!("重试成功后应为 PieceReady，实际：{other:?}"),
         }
+        assert_eq!(pm.on_piece_verified(0, true), None);
+        pm.on_piece_written(0);
         pm.mark_owned(0);
         assert!(pm.owned().has(0));
+        assert_eq!(pm.verifying_count(), 0);
     }
 
     #[test]
@@ -1219,18 +1315,97 @@ mod tests {
         for attempt in 1..=MAX_PIECE_ATTEMPTS {
             let request = pm.request_work(1, now).expect("应重新分配到唯一 piece");
             match pm.on_block_received(1, request, &bad, now) {
-                BlockOutcome::PieceFailed {
-                    attempts,
-                    exhausted,
-                    ..
-                } => {
-                    assert_eq!(attempts, attempt);
-                    assert_eq!(exhausted, attempt == MAX_PIECE_ATTEMPTS);
-                }
-                other => panic!("期望 PieceFailed，实际：{other:?}"),
+                BlockOutcome::PieceReady { index, .. } => assert_eq!(index, 0),
+                other => panic!("期望 PieceReady，实际：{other:?}"),
             }
+            let failure = pm
+                .on_piece_verified(0, false)
+                .expect("校验失败应返回 PieceFailure");
+            assert_eq!(failure.attempts, attempt);
+            assert_eq!(failure.exhausted, attempt == MAX_PIECE_ATTEMPTS);
         }
         assert_eq!(pm.owned().count(), 0);
+    }
+
+    #[test]
+    fn verifying_pieces_occupy_active_limit_and_release_after_write() {
+        let data = sample_data(10 * 16384);
+        let meta = make_metainfo(16384, &data);
+        let (mut pm, now) = manager_with_peer1(&meta);
+        // 收齐前 4 个 piece：每次收齐后从 active 移入 verifying。
+        for index in 0..4u32 {
+            let request = pm.request_work(1, now).expect("应分配到块");
+            assert_eq!(request.index, index);
+            match pm.on_block_received(1, request, piece_slice(&data, 16384, index), now) {
+                BlockOutcome::PieceReady { index: ready, .. } => assert_eq!(ready, index),
+                other => panic!("期望 PieceReady，实际：{other:?}"),
+            }
+        }
+        assert_eq!(pm.active_count(), 0);
+        assert_eq!(pm.verifying_count(), 4);
+        assert_eq!(
+            pm.request_work(1, now),
+            None,
+            "4 个 verifying piece 占满配额，不能再开新 piece"
+        );
+        // 校验通过本身不释放配额，写盘完成（on_piece_written）才释放。
+        assert_eq!(pm.on_piece_verified(2, true), None);
+        assert_eq!(pm.request_work(1, now), None);
+        pm.on_piece_written(2);
+        pm.mark_owned(2);
+        assert_eq!(pm.verifying_count(), 3);
+        let next = pm
+            .request_work(1, now)
+            .expect("写盘完成释放配额后应开启下一个 piece");
+        assert_eq!(next.index, 4);
+    }
+
+    #[test]
+    fn verifying_piece_is_not_reselected_after_candidate_rebuild() {
+        let data = sample_data(2 * 16384);
+        let meta = make_metainfo(16384, &data);
+        let (mut pm, now) = manager_with_peer1(&meta);
+        let request = pm.request_work(1, now).expect("应分配到 piece 0");
+        assert_eq!(request.index, 0);
+        match pm.on_block_received(1, request, piece_slice(&data, 16384, 0), now) {
+            BlockOutcome::PieceReady { index, .. } => assert_eq!(index, 0),
+            other => panic!("期望 PieceReady，实际：{other:?}"),
+        }
+        // 触发候选重建（新 peer 位图）后，verifying 中的 piece 0 不应回到候选。
+        pm.register_peer(2);
+        pm.set_peer_bitfield(2, &full_bitfield(2));
+        let work = pm.request_work(2, now).expect("应分配到另一个 piece");
+        assert_eq!(work.index, 1, "verifying 中的 piece 不应被重新租出");
+        assert_eq!(pm.pick_new_piece(2), None, "候选不应再包含 verifying piece");
+    }
+
+    #[test]
+    fn verifying_callbacks_ignore_unknown_indices_and_failure_blames_completing_peer() {
+        let data = sample_data(2 * 16384);
+        let meta = make_metainfo(16384, &data);
+        let mut pm = PieceManager::new(&meta, Bitfield::empty(2), DEFAULT_LEASE_TIMEOUT);
+        // 未知 index 的回调均为无操作。
+        assert_eq!(pm.on_piece_verified(99, false), None);
+        assert_eq!(pm.on_piece_verified(0, true), None);
+        pm.on_piece_written(0);
+        pm.on_piece_written(99);
+        assert_eq!(pm.verifying_count(), 0);
+
+        // 校验失败的归责 peer = 收齐该 piece 最后一块的发送者。
+        let now = Instant::now();
+        let mut pm2 = PieceManager::new(&meta, Bitfield::empty(2), DEFAULT_LEASE_TIMEOUT);
+        pm2.register_peer(7);
+        pm2.set_peer_bitfield(7, &full_bitfield(2));
+        let request = pm2.request_work(7, now).expect("应分配到块");
+        assert_eq!(request.index, 0);
+        match pm2.on_block_received(7, request, piece_slice(&data, 16384, 0), now) {
+            BlockOutcome::PieceReady { index, .. } => assert_eq!(index, 0),
+            other => panic!("期望 PieceReady，实际：{other:?}"),
+        }
+        let failure = pm2
+            .on_piece_verified(0, false)
+            .expect("校验失败应返回 PieceFailure");
+        assert_eq!(failure.peer, 7, "应归责收齐该 piece 最后一块的 peer");
     }
 
     #[test]
@@ -1613,6 +1788,8 @@ mod tests {
                         index: ready_index, ..
                     } => {
                         assert_eq!(ready_index, index);
+                        assert_eq!(pm.on_piece_verified(index, true), None);
+                        pm.on_piece_written(index);
                         pm.mark_owned(index);
                         ready_pieces.push(ready_index);
                     }
