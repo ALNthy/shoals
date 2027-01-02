@@ -20,7 +20,7 @@
 //! `(优先级档 High 先于 Normal, availability, index)` 排序（优先级优先于 rarest-first，同档
 //! rarest-first）；`sequential` 时改为选该 peer 拥有的最小 index（忽略优先级与 rarest-first）。
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use sha1::{Digest, Sha1};
@@ -176,14 +176,25 @@ fn assign_pending(
     total_length: u64,
     piece_length: u32,
     peer: PeerId,
+    rejected: &HashSet<BlockRequest>,
 ) -> Option<BlockRequest> {
-    let block_index = piece
-        .blocks
-        .iter()
-        .position(|state| matches!(state, BlockState::Pending))?;
+    let plen = piece_len(total_length, piece_length, index);
+    // M19：跳过该 peer 拒绝过的块，避免 reject 后立刻重复请求形成死循环。
+    let block_index = (0..piece.blocks.len()).find(|&block_index| {
+        if !matches!(piece.blocks[block_index], BlockState::Pending) {
+            return false;
+        }
+        let begin = (block_index as u32) * BLOCK_SIZE;
+        let length = (plen - begin).min(BLOCK_SIZE);
+        !rejected.contains(&BlockRequest {
+            index,
+            begin,
+            length,
+        })
+    })?;
     piece.blocks[block_index] = BlockState::InFlight(vec![peer]);
     let begin = (block_index as u32) * BLOCK_SIZE;
-    let length = (piece_len(total_length, piece_length, index) - begin).min(BLOCK_SIZE);
+    let length = (plen - begin).min(BLOCK_SIZE);
     Some(BlockRequest {
         index,
         begin,
@@ -221,6 +232,8 @@ pub struct PieceManager {
     active: BTreeMap<u32, ActivePiece>,
     /// 每个 piece 的失败次数。
     attempts: Vec<u8>,
+    /// 每个 peer 拒绝过的块（M19 fast reject）；租约到期后清除。
+    rejected: HashMap<PeerId, HashSet<BlockRequest>>,
     /// 租约空闲超时。
     lease_timeout: Duration,
 }
@@ -246,6 +259,7 @@ impl PieceManager {
             sequential: false,
             active: BTreeMap::new(),
             attempts: vec![0u8; metainfo.piece_count as usize],
+            rejected: HashMap::new(),
             lease_timeout,
         }
     }
@@ -312,6 +326,7 @@ impl PieceManager {
                 }
             }
         }
+        self.rejected.remove(&peer);
         self.recompute_availability();
         self.rebuild_candidates();
     }
@@ -366,13 +381,14 @@ impl PieceManager {
         let total_length = self.total_length;
         let piece_length = self.piece_length;
         let lease_timeout = self.lease_timeout;
+        let rejected = self.rejected.get(&peer).cloned().unwrap_or_default();
 
         // 1) 已持有租约的 piece 中的 Pending 块。
         let mut assignment = None;
         for (&index, piece) in self.active.iter_mut() {
             if piece.lease.as_ref().map(|lease| lease.peer) == Some(peer) {
                 if let Some(request) =
-                    assign_pending(index, piece, total_length, piece_length, peer)
+                    assign_pending(index, piece, total_length, piece_length, peer, &rejected)
                 {
                     if let Some(lease) = piece.lease.as_mut() {
                         lease.deadline = now + lease_timeout;
@@ -398,7 +414,9 @@ impl PieceManager {
             if !peer_has_piece {
                 continue;
             }
-            if let Some(request) = assign_pending(index, piece, total_length, piece_length, peer) {
+            if let Some(request) =
+                assign_pending(index, piece, total_length, piece_length, peer, &rejected)
+            {
                 piece.lease = Some(Lease {
                     peer,
                     deadline: now + lease_timeout,
@@ -420,7 +438,14 @@ impl PieceManager {
                         deadline: now + lease_timeout,
                     }),
                 };
-                let request = assign_pending(index, &mut piece, total_length, piece_length, peer);
+                let request = assign_pending(
+                    index,
+                    &mut piece,
+                    total_length,
+                    piece_length,
+                    peer,
+                    &rejected,
+                );
                 self.active.insert(index, piece);
                 if request.is_some() {
                     return request;
@@ -439,14 +464,19 @@ impl PieceManager {
                     for (block_index, state) in piece.blocks.iter_mut().enumerate() {
                         if let BlockState::InFlight(requesters) = state {
                             if !requesters.contains(&peer) {
-                                requesters.push(peer);
                                 let begin = (block_index as u32) * BLOCK_SIZE;
                                 let length = (plen - begin).min(BLOCK_SIZE);
-                                return Some(BlockRequest {
+                                let request = BlockRequest {
                                     index,
                                     begin,
                                     length,
-                                });
+                                };
+                                // M19：不向该 peer 重复请求它已拒绝过的块。
+                                if rejected.contains(&request) {
+                                    continue;
+                                }
+                                requesters.push(peer);
+                                return Some(request);
                             }
                         }
                     }
@@ -554,6 +584,32 @@ impl PieceManager {
         }
     }
 
+    /// 处理 `peer` 的 reject（M19 fast 扩展）：把该块退回 `Pending`，并记录该 peer 拒绝过它，
+    /// 租约到期前不再把同一块分配给该 peer（避免死循环）；租约到期由 `expire_leases` 清除记录。
+    pub fn on_block_rejected(&mut self, peer: PeerId, request: BlockRequest) {
+        if request.index >= self.piece_count {
+            return;
+        }
+        self.rejected.entry(peer).or_default().insert(request);
+        let plen = piece_len(self.total_length, self.piece_length, request.index);
+        let Some(block_index) = block_index_of(plen, request) else {
+            return;
+        };
+        let Some(piece) = self.active.get_mut(&request.index) else {
+            return;
+        };
+        let became_pending = match &mut piece.blocks[block_index] {
+            BlockState::InFlight(requesters) => {
+                requesters.retain(|p| *p != peer);
+                requesters.is_empty()
+            }
+            _ => false,
+        };
+        if became_pending {
+            piece.blocks[block_index] = BlockState::Pending;
+        }
+    }
+
     /// 处理 `peer` 的块请求超时：把该 peer 从块的请求者中移除；
     /// 没有其它请求者时让块退回 `Pending`，允许之后重新分配。
     pub fn on_block_timeout(&mut self, peer: PeerId, request: BlockRequest) {
@@ -594,6 +650,8 @@ impl PieceManager {
                 continue;
             };
             piece.lease = None;
+            // M19：租约到期视为该 peer 的拒绝记录过期，允许之后重试此前被拒绝的块。
+            self.rejected.remove(&owner);
             let plen = piece_len(total_length, piece_length, index);
             for (block_index, state) in piece.blocks.iter_mut().enumerate() {
                 let (removed_owner, became_pending) = match state {
@@ -1687,5 +1745,30 @@ mod tests {
         assert_eq!(pm.pick_new_piece(1), Some(0));
         assert_eq!(pm.pick_new_piece(1), Some(1));
         assert_eq!(pm.pick_new_piece(1), Some(2));
+    }
+
+    #[test]
+    fn rejected_block_requeued_and_not_immediately_reassigned() {
+        let data = sample_data(16384);
+        let meta = make_metainfo(16384, &data);
+        let mut pm = PieceManager::new(&meta, Bitfield::empty(1), Duration::from_secs(60));
+        pm.register_peer(1);
+        pm.register_peer(2);
+        pm.set_peer_bitfield(1, &full_bitfield(1));
+        pm.set_peer_bitfield(2, &full_bitfield(1));
+        let now = Instant::now();
+        let request = pm.request_work(1, now).expect("应分配到块");
+        pm.on_block_rejected(1, request);
+        assert_eq!(
+            pm.request_work(1, now),
+            None,
+            "刚拒绝过的 peer 不应立即重试同一块"
+        );
+        let later = now + Duration::from_secs(61);
+        let _ = pm.expire_leases(later);
+        let work2 = pm
+            .request_work(2, later)
+            .expect("租约到期后应可分配给 peer2");
+        assert_eq!(work2, request);
     }
 }

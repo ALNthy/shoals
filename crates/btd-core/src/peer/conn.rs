@@ -252,6 +252,8 @@ async fn run_peer_session(
         _ = cancel.cancelled() => return PeerCloseKind::DialFailed,
         result = timeout(config.handshake_timeout, async {
             let mut own = Handshake::new(metainfo.info_hash, own_peer_id);
+            // M19：置 fast 扩展位（BEP 6，reserved[7] |= 0x04）。
+            own.reserved[7] |= 0x04;
             if config.pex_enabled {
                 // BEP 10：置扩展协议位（reserved[5] |= 0x10），随后发送扩展握手声明 ut_pex。
                 own.reserved[5] |= 0x10;
@@ -261,10 +263,10 @@ async fn run_peer_session(
             handshake::read_handshake(&mut reader, &metainfo.info_hash, &own_peer_id).await
         }) => result,
     };
-    match handshake_result {
-        Ok(Ok(_remote_handshake)) => {}
+    let remote_fast = match handshake_result {
+        Ok(Ok(remote_handshake)) => remote_handshake.supports_fast(),
         _ => return PeerCloseKind::DialFailed,
-    }
+    };
 
     // 2. 已连接：通知引擎，并向 PieceManager 注册（初始可用位图为空）。
     let _ = event_tx.send(PeerEvent::Connected { peer, addr });
@@ -273,6 +275,18 @@ async fn run_peer_session(
         .await
         .is_err()
     {
+        return PeerCloseKind::Disconnected;
+    }
+
+    // M19：对端支持 fast 扩展且本端尚无 piece 时，用 have_none 代替空 bitfield。
+    if remote_fast
+        && send_peer_message(&mut writer, &Message::HaveNone, config.request_timeout)
+            .await
+            .is_err()
+    {
+        let _ = piece_cmd_tx
+            .send(PieceCommand::UnregisterPeer { peer })
+            .await;
         return PeerCloseKind::Disconnected;
     }
 
@@ -492,6 +506,41 @@ async fn run_peer_session(
                             Err(_) => break 'outer PeerCloseKind::Bad,
                         }
                     }
+                    Message::HaveAll => {
+                        let mut bitfield = Bitfield::empty(metainfo.piece_count);
+                        for index in 0..metainfo.piece_count {
+                            bitfield.set(index);
+                        }
+                        if piece_cmd_tx
+                            .send(PieceCommand::PeerBitfield { peer, bitfield })
+                            .await
+                            .is_err()
+                        {
+                            break 'outer PeerCloseKind::Disconnected;
+                        }
+                    }
+                    Message::HaveNone => {
+                        let bitfield = Bitfield::empty(metainfo.piece_count);
+                        if piece_cmd_tx
+                            .send(PieceCommand::PeerBitfield { peer, bitfield })
+                            .await
+                            .is_err()
+                        {
+                            break 'outer PeerCloseKind::Disconnected;
+                        }
+                    }
+                    Message::SuggestPiece { .. } | Message::AllowedFast { .. } => {}
+                    Message::RejectRequest { index, begin, length } => {
+                        let request = BlockRequest { index, begin, length };
+                        if in_flight.remove(&request).is_some()
+                            && piece_cmd_tx
+                                .send(PieceCommand::BlockRejected { peer, request })
+                                .await
+                                .is_err()
+                        {
+                            break 'outer PeerCloseKind::Disconnected;
+                        }
+                    }
                     Message::Piece { index, begin, block } => {
                         // 只承认在途请求的 (index, begin)；未请求/重复/过期/越界的块直接忽略。
                         let request = in_flight
@@ -586,15 +635,24 @@ pub(crate) async fn run_inbound_task(
 
     // 1. 握手：双方各自发送握手并校验对方（info_hash 一致、不是自己连自己）。
     // 取消（暂停/移除/关闭）时立即中断握手并关闭套接字，避免被沉默对端占用到握手超时。
+    let mut remote_fast = false;
     let handshake_ok: bool = tokio::select! {
         biased;
         _ = cancel.cancelled() => false,
         result = timeout(config.handshake_timeout, async {
-            let own = Handshake::new(metainfo.info_hash, own_peer_id);
+            let mut own = Handshake::new(metainfo.info_hash, own_peer_id);
+            // M19：置 fast 扩展位（BEP 6）。
+            own.reserved[7] |= 0x04;
             writer.write_all(&own.encode()).await?;
             writer.flush().await?;
             handshake::read_handshake(&mut reader, &metainfo.info_hash, &own_peer_id).await
-        }) => matches!(result, Ok(Ok(_))),
+        }) => match result {
+            Ok(Ok(remote)) => {
+                remote_fast = remote.supports_fast();
+                true
+            }
+            _ => false,
+        },
     };
     if !handshake_ok {
         tracing::debug!(info_hash = %info_hash_hex, peer = %addr, "入站握手失败或已取消");
@@ -635,13 +693,17 @@ pub(crate) async fn run_inbound_task(
         let Ok(mut owned) = owned_rx.await else {
             break 'session;
         };
-        if send_peer_message(
-            &mut writer,
-            &Message::Bitfield(owned.as_bytes().to_vec()),
-            write_timeout,
-        )
-        .await
-        .is_err()
+        // M19：对端支持 fast 扩展时，全拥有用 have_all、全无用 have_none。
+        let report = if remote_fast && owned.count() == metainfo.piece_count {
+            Message::HaveAll
+        } else if remote_fast && owned.count() == 0 {
+            Message::HaveNone
+        } else {
+            Message::Bitfield(owned.as_bytes().to_vec())
+        };
+        if send_peer_message(&mut writer, &report, write_timeout)
+            .await
+            .is_err()
         {
             break 'session;
         }
@@ -769,6 +831,11 @@ pub(crate) async fn run_inbound_task(
                         | Message::Port { .. }
                         | Message::Extended { .. }
                         | Message::KeepAlive
+                        | Message::SuggestPiece { .. }
+                        | Message::HaveAll
+                        | Message::HaveNone
+                        | Message::RejectRequest { .. }
+                        | Message::AllowedFast { .. }
                         | Message::Unknown { .. } => {}
                     }
                 }

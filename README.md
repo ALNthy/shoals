@@ -49,6 +49,7 @@ cargo run -p btd -- download <torrent|magnet> --out <dir> [--peer 127.0.0.1:6881
 - 多 tracker 层级（M16，BEP 12）：按 `announce-list` 的层顺序尝试 tracker、层内按顺序轮换；当前 tracker 失败时切换到层内下一个、再切后续层；每个 tracker 独立指数退避（30s 起、上限 30min，成功后清零）；周期阶段全部 tracker 退避时等待最早到期再试（可恢复）；`--tracker <URL>` 可重复，每项作为新层追加在末尾（重复 URL 忽略）；
 - DHT（M10，BEP 5）：`--dht-port <port>`（`0` 随机）或 `--dht-bootstrap <addr>`（可重复）任一给出即启用；UDP 监听端口记录在日志字段 `dht_port` 中；自动周期 `get_peers`/`announce_peer`，发现的 peer 加入候选（启用 DHT 时即使 tracker 都失败也不会因无候选立即报 `NoPeers`）；简化实现：仅 IPv4，通告地址为本机 BT 监听端口的 `127.0.0.1`（面向本机/局域网验证，公网 NAT 需另行配置）；
 - UDP tracker（M10，BEP 15）：tracker URL 支持 `udp://host:port/announce`（connect + announce，超时重试 3 次，错误包按失败处理）；
+- Fast 扩展（M19，BEP 6）：握手声明 fast 位；支持 `HaveAll`/`HaveNone`（全拥有/全无时替代 bitfield）、`SuggestPiece`/`AllowedFast` 解码忽略、`RejectRequest`（被拒绝的块退回重排，租约到期前不再向同一 peer 重试同一块，避免死循环）；
 - PEX（M10，BEP 11）：出站连接默认置扩展位并发送只声明 `ut_pex` 的 BEP 10 扩展握手，收到对端 PEX 的 `added` 列表即加入候选并拨号；默认每 60s 把已知未拉黑候选（排除对端自身）发送给声明了 `ut_pex` 的对端；
 - 进度行与 tracing 日志写 stderr，完成时 stdout 输出一行结果；`up_bps` 按入站上传字节统计。
 

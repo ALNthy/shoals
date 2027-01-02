@@ -418,6 +418,13 @@ pub(crate) enum PieceCommand {
         /// 超时的请求。
         request: BlockRequest,
     },
+    /// 块请求被对端拒绝（M19 fast reject）。
+    BlockRejected {
+        /// peer 标识。
+        peer: PeerId,
+        /// 被拒绝的请求。
+        request: BlockRequest,
+    },
     /// 查询当前已拥有的位图（做种端发送 bitfield 用）。
     GetOwned {
         /// 回复通道。
@@ -1528,6 +1535,9 @@ async fn piece_actor(
                         }
                     }
                     PieceCommand::BlockTimeout { peer, request } => pm.on_block_timeout(peer, request),
+                    PieceCommand::BlockRejected { peer, request } => {
+                        pm.on_block_rejected(peer, request)
+                    }
                     PieceCommand::GetOwned { reply } => {
                         let _ = reply.send(pm.owned().clone());
                     }
@@ -1890,6 +1900,8 @@ mod tests {
         never_respond: bool,
         /// 忽略前 N 个块请求（不回应）。
         ignore_first_n_requests: usize,
+        /// 对前 N 个块请求回复 reject（BEP 6 fast，M19）。
+        reject_first_requests: usize,
         /// 本连接累计收到 N 个块请求后关闭连接。
         close_after_requests: Option<usize>,
         /// 第一次请求 piece 0 的块时返回翻转 1 字节的损坏数据（只损坏一次）。
@@ -2047,6 +2059,7 @@ mod tests {
         let source = data.as_slice();
         let mut corrupted_done = false;
         let mut duplicated = false;
+        let mut rejected_count = 0usize;
         let mut ignored = 0usize;
         let mut batch: Vec<(u32, u32, u32)> = Vec::new();
         let mut batch_sent = false;
@@ -2084,6 +2097,18 @@ mod tests {
                         if request_count >= limit {
                             break;
                         }
+                    }
+                    if rejected_count < behavior.reject_first_requests {
+                        rejected_count += 1;
+                        let reject = Message::RejectRequest {
+                            index,
+                            begin,
+                            length,
+                        };
+                        if message::write_message(&mut stream, &reject).await.is_err() {
+                            break;
+                        }
+                        continue;
                     }
                     if ignored < behavior.ignore_first_n_requests {
                         ignored += 1;
@@ -4111,5 +4136,36 @@ mod tests {
             .expect("退出超时")
             .expect("任务不应 panic");
         assert!(result.is_ok(), "做种取消应返回 Ok：{result:?}");
+    }
+
+    #[tokio::test]
+    async fn rejected_request_is_requeued_and_retried_after_lease_timeout() {
+        let data = sample_data(1000);
+        let meta = make_metainfo(16384, &data);
+        let (addr, stats) = spawn_mock_seeder(
+            meta.clone(),
+            Arc::new(data.clone()),
+            MockBehavior {
+                reject_first_requests: 1,
+                ..MockBehavior::default()
+            },
+        )
+        .await;
+        let dir = tempfile::tempdir().expect("创建临时目录失败");
+        let mut config = test_config(vec![addr]);
+        config.lease_timeout = Duration::from_millis(150);
+        config.lease_check_interval = Duration::from_millis(30);
+        let result = run_engine(meta, dir.path(), config)
+            .await
+            .expect("reject 后应在租约到期重试并完成下载");
+        assert_eq!(result.downloaded_pieces, 1);
+        assert_eq!(
+            std::fs::read(dir.path().join("file.bin")).expect("读回失败"),
+            data
+        );
+        assert!(
+            stats.lock().expect("锁").requests.len() >= 2,
+            "reject 后应重新请求同一块"
+        );
     }
 }

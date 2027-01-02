@@ -31,6 +31,16 @@ const ID_PIECE: u8 = 7;
 const ID_CANCEL: u8 = 8;
 /// port（DHT）的消息 id。
 const ID_PORT: u8 = 9;
+/// suggest piece（BEP 6 fast 扩展）的消息 id。
+const ID_SUGGEST_PIECE: u8 = 13;
+/// have all（BEP 6）的消息 id。
+const ID_HAVE_ALL: u8 = 14;
+/// have none（BEP 6）的消息 id。
+const ID_HAVE_NONE: u8 = 15;
+/// reject request（BEP 6）的消息 id。
+const ID_REJECT_REQUEST: u8 = 16;
+/// allowed fast（BEP 6）的消息 id。
+const ID_ALLOWED_FAST: u8 = 17;
 /// 扩展协议消息的 id（BEP 10）。
 const ID_EXTENDED: u8 = 20;
 
@@ -88,6 +98,29 @@ pub enum Message {
     Port {
         /// 监听的 DHT 端口。
         port: u16,
+    },
+    /// fast 扩展（BEP 6，id 13）：建议优先请求该 piece（仅作提示）。
+    SuggestPiece {
+        /// piece 索引。
+        index: u32,
+    },
+    /// fast 扩展（BEP 6，id 14）：对端拥有全部 piece（无负载）。
+    HaveAll,
+    /// fast 扩展（BEP 6，id 15）：对端不拥有任何 piece（无负载）。
+    HaveNone,
+    /// fast 扩展（BEP 6，id 16）：拒绝对端先前的 request（负载同 request）。
+    RejectRequest {
+        /// piece 索引。
+        index: u32,
+        /// piece 内起始偏移。
+        begin: u32,
+        /// 请求字节数。
+        length: u32,
+    },
+    /// fast 扩展（BEP 6，id 17）：允许在 choke 状态下请求该 piece（仅作提示）。
+    AllowedFast {
+        /// piece 索引。
+        index: u32,
     },
     /// 扩展协议消息（BEP 10，id 20）：1 字节扩展消息 id + 扩展负载。
     Extended {
@@ -304,6 +337,34 @@ pub async fn read_message<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Messag
                 payload,
             })
         }
+        ID_SUGGEST_PIECE => {
+            expect_len(payload_len, 4, "suggest piece", "4")?;
+            Ok(Message::SuggestPiece {
+                index: reader.read_u32().await?,
+            })
+        }
+        ID_HAVE_ALL => {
+            expect_len(payload_len, 0, "have all", "0")?;
+            Ok(Message::HaveAll)
+        }
+        ID_HAVE_NONE => {
+            expect_len(payload_len, 0, "have none", "0")?;
+            Ok(Message::HaveNone)
+        }
+        ID_REJECT_REQUEST => {
+            expect_len(payload_len, 12, "reject request", "12")?;
+            Ok(Message::RejectRequest {
+                index: reader.read_u32().await?,
+                begin: reader.read_u32().await?,
+                length: reader.read_u32().await?,
+            })
+        }
+        ID_ALLOWED_FAST => {
+            expect_len(payload_len, 4, "allowed fast", "4")?;
+            Ok(Message::AllowedFast {
+                index: reader.read_u32().await?,
+            })
+        }
         other => {
             discard_payload(reader, payload_len).await?;
             Ok(Message::Unknown { id: other })
@@ -376,6 +437,26 @@ fn encode_message(message: &Message) -> Result<Vec<u8>, MessageError> {
         Message::Port { port } => {
             body.push(ID_PORT);
             body.extend_from_slice(&port.to_be_bytes());
+        }
+        Message::SuggestPiece { index } => {
+            body.push(ID_SUGGEST_PIECE);
+            body.extend_from_slice(&index.to_be_bytes());
+        }
+        Message::HaveAll => body.push(ID_HAVE_ALL),
+        Message::HaveNone => body.push(ID_HAVE_NONE),
+        Message::RejectRequest {
+            index,
+            begin,
+            length,
+        } => {
+            body.push(ID_REJECT_REQUEST);
+            body.extend_from_slice(&index.to_be_bytes());
+            body.extend_from_slice(&begin.to_be_bytes());
+            body.extend_from_slice(&length.to_be_bytes());
+        }
+        Message::AllowedFast { index } => {
+            body.push(ID_ALLOWED_FAST);
+            body.extend_from_slice(&index.to_be_bytes());
         }
         Message::Extended { id, payload } => {
             // 帧长度 L = 1（id 20）+ 1（扩展 id）+ payload。
@@ -794,5 +875,26 @@ mod tests {
             read_message(&mut reader).await,
             Err(MessageError::Io(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn fast_extension_messages_roundtrip() {
+        for message in [
+            Message::SuggestPiece { index: 3 },
+            Message::HaveAll,
+            Message::HaveNone,
+            Message::RejectRequest {
+                index: 1,
+                begin: 16384,
+                length: 16384,
+            },
+            Message::AllowedFast { index: 7 },
+        ] {
+            let frame = encode_message(&message).expect("编码应成功");
+            let mut reader = &frame[..];
+            let decoded = read_message(&mut reader).await.expect("解码应成功");
+            assert_eq!(decoded, message);
+            assert!(reader.is_empty());
+        }
     }
 }

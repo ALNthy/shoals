@@ -71,7 +71,7 @@
 | M9 | magnet（BEP 9/10） | 2–3 天 | 仅验收标准 |
 | M10 | DHT + UDP tracker + PEX | 4–6 天 | 仅验收标准 |
 
-> 实现状态（2027-01-01）：M0–M10 已全部实现并通过 v0.5 验收（`cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`、`web` 的 `vue-tsc --noEmit` + `npm run build`、ignored 的 rqbit 互通测试 6 项全部通过）；2027-01-01 M11（pause/resume）、M12（守护进程做种，含 `--no-seed`）、M13（文件选择/优先级/顺序下载）、M14（限速）、M15（队列与并发上限）、M16（多 tracker tier）、M17（断点缓存 fastresume）、M18（IPv6 与通告地址）已完成并通过验收（同上命令 + rqbit 互通 7 项；v0.6 进行中）；后续规划见 §9 路线图（v0.6–v1.0）。
+> 实现状态（2027-01-01）：M0–M10 已全部实现并通过 v0.5 验收（`cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`、`web` 的 `vue-tsc --noEmit` + `npm run build`、ignored 的 rqbit 互通测试 6 项全部通过）；2027-01-01 M11（pause/resume）、M12（守护进程做种，含 `--no-seed`）、M13（文件选择/优先级/顺序下载）、M14（限速）、M15（队列与并发上限）、M16（多 tracker tier）、M17（断点缓存 fastresume）、M18（IPv6 与通告地址）、M19（Fast 扩展）已完成并通过验收（同上命令 + rqbit 互通 7 项；v0.6 进行中）；后续规划见 §9 路线图（v0.6–v1.0）。
 
 估算假设：熟悉 Rust、每天 4–6 小时、含测试；仅作相对参考。
 
@@ -615,6 +615,17 @@ Have: 0-1
 - CLI：`btd download` 与 `btd serve` 新增 `--ipv4-only`、`--announce-ip <IP>`、`--announce-port <PORT>`；serve 将其透传给每个 torrent 引擎。
 - 测试：IPv6 回环 mock seeder 下载成功；`--ipv4-only` 跳过 IPv6 候选返回 NoPeers；IPv6 与 IPv4 回环均可从双栈做种端完整下载；`announce_ip`/`announce_port` 反映到 tracker query（`ip=` 与 `port=`）；两命令 `--help` 列出新参数；rqbit 互通不回归。
 
+### M19 任务单：Fast 扩展（BEP 6，v0.7）
+
+- 消息编解码（`peer::message`）：新增 id 13–17：`SuggestPiece{index}`、`HaveAll`、`HaveNone`、`RejectRequest{index,begin,length}`、`AllowedFast{index}` 编解码与长度校验（have all/none 无负载；reject 同 request 12 字节）。
+- 握手：出站与入站握手置 fast 扩展位（`reserved[7] |= 0x04`）；记录对端 `supports_fast()`。
+- 流兼容：
+  - 出站（下载端）：对端支持 fast 且本端无 piece 时以 `HaveNone` 代替空 bitfield；收到 `HaveAll`/`HaveNone` 更新该 peer 位图为全 1/全 0；`SuggestPiece`/`AllowedFast` 解码后忽略（当前 picker 不使用）；收到 `RejectRequest` 若匹配在途请求则移除并按拒绝处理。
+  - 入站（做种端）：对端支持 fast 且本端拥有全部 piece 时发送 `HaveAll`、一个都没有时发送 `HaveNone`，否则照常发送 `Bitfield`；忽略对端的 fast 消息。
+- PieceManager：`on_block_rejected(peer, request)` 把该块退回 `Pending` 并记录该 peer 拒绝过它；租约到期前不把同一块再分配给该 peer（避免 reject 死循环）；租约到期（`expire_leases`）或 peer 注销时清除拒绝记录，允许重试。
+- 测试：消息编解码往返（新 5 种消息）；PieceManager reject 后同一 peer 不立即重试、租约到期后另一 peer 可接手；engine mock seeder 对首个请求回复 reject，客户端在租约到期后重新请求并完成下载；rqbit 互通不回归。
+- 验收命令：`cargo fmt --all --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo test --workspace`；`cd web && npm ci && npm run typecheck && npm run build`；`cargo test -p btd --test rqbit_interop -- --ignored --test-threads=1`。
+
 ## 7. 主要风险
 
 - `info_hash` 取错字节 → M1 固定向量 + 独立实现交叉核对。
@@ -680,7 +691,7 @@ Have: 0-1
 - **M18 IPv6 与通告地址**（3–4 天，2027-01-01 已完成）
   - 范围：双栈监听（策略在任务单定）、出站拨号 IPv6（`peers6`、DHT/手动地址）、`--ipv4-only`；`--announce-ip`/`--announce-port`；DHT 通告地址不再写死 `127.0.0.1`；DHT IPv6（BEP 32）在本里程碑或其后单独确认。
   - 验收：IPv6 回环的下载/做种/mock tracker 测试；`--ipv4-only` 不拨 IPv6；rqbit 互通不回归；纯 IPv4 环境行为不变。
-- **M19 Fast 扩展（BEP 6）**（2–3 天）
+- **M19 Fast 扩展（BEP 6）**（2–3 天，2027-01-01 已完成）
   - 范围：握手保留位、have all/have none、suggest/allow deny/reject；reject 后重新排队且避免死循环；兼容现有 bitfield/have 流。
   - 验收：mock 对端协议单测；reject 不丢任务、无无限重试；rqbit 互通不回归。
 - **M20 LSD 与端口映射**（3–5 天）
