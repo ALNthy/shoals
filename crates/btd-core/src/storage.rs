@@ -111,6 +111,12 @@ pub enum StorageError {
         /// 底层 IO 错误描述。
         detail: String,
     },
+    /// 输出路径包含符号链接组件（M30 威胁用例：拒绝经 symlink 写出输出目录）。
+    #[error("拒绝通过符号链接写入 {path}")]
+    Symlink {
+        /// 符号链接所在路径。
+        path: String,
+    },
     /// 准备输出文件失败（打开、创建或设置长度）。
     #[error("准备文件 {path} 失败：{detail}")]
     PrepareFile {
@@ -186,6 +192,8 @@ pub struct Storage {
     file_first_piece: Vec<u32>,
     /// 各输出文件（按 metainfo 中的顺序）。
     files: Vec<StoredFile>,
+    /// 输出根目录（M30：symlink 检查的基准路径）。
+    out_dir: PathBuf,
     /// 做种读取共享 LRU 缓存（M26）；写盘成功后对应条目失效。
     read_cache: Mutex<ReadCache>,
 }
@@ -242,6 +250,8 @@ impl Storage {
             for component in &entry.path {
                 path.push(component);
             }
+            // M30：创建/打开前逐级确认路径不含符号链接（防预置 symlink 把写入定向到输出目录之外）。
+            Self::ensure_no_symlink(out_dir, &path)?;
             let lazy = priorities
                 .get(index)
                 .copied()
@@ -300,6 +310,7 @@ impl Storage {
             piece_files,
             file_first_piece,
             files,
+            out_dir: out_dir.to_path_buf(),
             read_cache: Mutex::new(ReadCache::default()),
         })
     }
@@ -464,11 +475,32 @@ impl Storage {
         Ok((file_index as usize, file_offset, expected_len))
     }
 
+    /// 确认 `path` 相对 `out_dir` 的每个组件（含最后一级）都不是符号链接（M30 威胁用例）。
+    ///
+    /// 只检查相对组件（`out_dir` 本身由用户提供）；尚不存在的组件视为安全（稍后创建）。
+    fn ensure_no_symlink(out_dir: &Path, path: &Path) -> Result<(), StorageError> {
+        let relative = path.strip_prefix(out_dir).unwrap_or(path);
+        let mut current = out_dir.to_path_buf();
+        for component in relative.components() {
+            current.push(component);
+            if let Ok(meta) = fs::symlink_metadata(&current) {
+                if meta.file_type().is_symlink() {
+                    return Err(StorageError::Symlink {
+                        path: current.display().to_string(),
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// 打开单个文件用于写入（写完由调用方立即关闭）。
     ///
     /// `Skip` 文件（v1 跨文件边界 piece 的边界字节；M13）：按需创建父目录与文件；
     /// 选中文件仍要求已由 `prepare_with_priorities` 创建，缺失时报 WriteFile。
     fn open_for_write(&self, file: &StoredFile) -> Result<File, StorageError> {
+        // M30：写入/惰性创建前再次检查（缩小 prepare 之后路径被替换为 symlink 的窗口）。
+        Self::ensure_no_symlink(&self.out_dir, &file.path)?;
         if file.lazy {
             if let Some(parent) = file.path.parent() {
                 fs::create_dir_all(parent).map_err(|err| StorageError::CreateDir {
@@ -1491,5 +1523,110 @@ mod tests {
             ),
             "超过缓存上限的 piece 不应被缓存"
         );
+    }
+
+    /// 尝试创建符号链接（Windows 无权限/开发者模式时返回 false，测试跳过该平台断言）。
+    fn try_symlink_dir(original: &Path, link: &Path) -> bool {
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(original, link).is_ok()
+        }
+        #[cfg(windows)]
+        {
+            std::os::windows::fs::symlink_dir(original, link).is_ok()
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            false
+        }
+    }
+
+    fn try_symlink_file(original: &Path, link: &Path) -> bool {
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(original, link).is_ok()
+        }
+        #[cfg(windows)]
+        {
+            std::os::windows::fs::symlink_file(original, link).is_ok()
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            false
+        }
+    }
+
+    #[test]
+    fn prepare_rejects_symlink_dir_component() {
+        let dir = tempfile::tempdir().expect("创建临时目录失败");
+        let out = dir.path().join("out");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&out).expect("创建输出目录失败");
+        std::fs::create_dir_all(&outside).expect("创建外部目录失败");
+        let stream = pattern(30000, 3);
+        let metainfo = multifile_metainfo(&stream);
+        if !try_symlink_dir(&outside, &out.join("multi")) {
+            // Windows 未开启开发者模式/无管理员权限时无法创建符号链接：跳过。
+            return;
+        }
+        let result = Storage::prepare(&out, &metainfo);
+        assert!(
+            matches!(result, Err(StorageError::Symlink { .. })),
+            "目录组件为 symlink 时应拒绝：{:?}",
+            result.err().map(|err| err.to_string())
+        );
+        assert_eq!(
+            std::fs::read_dir(&outside).expect("读取失败").count(),
+            0,
+            "外部目录不应被创建任何文件"
+        );
+    }
+
+    #[test]
+    fn prepare_rejects_symlink_file_and_lazy_write_rechecks() {
+        let dir = tempfile::tempdir().expect("创建临时目录失败");
+        let out = dir.path().join("out");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&outside).expect("创建外部目录失败");
+        let stream = pattern(30000, 5);
+        let metainfo = multifile_metainfo(&stream);
+
+        // 1) prepare 阶段：输出文件本身是指向外部文件的 symlink → 拒绝且不改动外部文件。
+        std::fs::create_dir_all(out.join("multi")).expect("创建目录失败");
+        let outside_file = outside.join("evil.txt");
+        if !try_symlink_file(&outside_file, &out.join("multi").join("a.txt")) {
+            return;
+        }
+        let result = Storage::prepare(&out, &metainfo);
+        assert!(
+            matches!(result, Err(StorageError::Symlink { .. })),
+            "文件为 symlink 时应拒绝：{:?}",
+            result.err().map(|err| err.to_string())
+        );
+        assert!(!outside_file.exists(), "外部文件不应被创建/截断");
+
+        // 2) lazy 写入阶段：prepare 成功后把 Skip 文件替换为 symlink → write_pieces 仍拒绝。
+        let out2 = dir.path().join("out2");
+        std::fs::create_dir_all(&out2).expect("创建目录失败");
+        let priorities = [
+            FilePriority::Skip,
+            FilePriority::Normal,
+            FilePriority::Normal,
+        ];
+        let storage = Storage::prepare_with_priorities(&out2, &metainfo, &priorities)
+            .expect("prepare 应成功");
+        let lazy_link = out2.join("multi").join("a.txt");
+        assert!(
+            try_symlink_file(&outside_file, &lazy_link),
+            "应能创建符号链接"
+        );
+        // piece 1（16384..30000）跨越 Skip 的 a.txt 与 sub/b.bin → 惰性打开 a.txt 被拒绝。
+        let result = storage.write_pieces(&[(1, &stream[16384..30000])]);
+        assert!(
+            matches!(result, Err(StorageError::Symlink { .. })),
+            "惰性写入经 symlink 应被拒绝：{:?}",
+            result.err().map(|err| err.to_string())
+        );
+        assert!(!outside_file.exists(), "外部文件不应被创建");
     }
 }

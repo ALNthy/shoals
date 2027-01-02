@@ -642,7 +642,11 @@ pub struct InboundMse {
 }
 
 /// 共享监听（M12/M24）按 `info_hash` 路由后注入的入站连接流。
-pub type InboundStreams = mpsc::UnboundedReceiver<InboundConnection>;
+pub type InboundStreams = mpsc::Receiver<InboundConnection>;
+
+/// 入站连接队列容量（M30 连接泛洪防护：自建监听与 serve 共享监听到每个 torrent 的入站队列
+/// 为有界 channel（64）；队列满时 accept/投递等待，由内核 backlog 与 serve 的全局并发上限兜底）。
+pub const INBOUND_BACKLOG: usize = 64;
 
 /// 可复用的 torrent 下载引擎（M5：多 peer / 多文件 / 续传；M6 起由 Session 管理多个实例）。
 pub struct TorrentEngine {
@@ -958,13 +962,17 @@ impl TorrentEngine {
                         })?;
                     let claimed = local.port();
                     tracing::info!(info_hash = %info_hash_hex, port = claimed, "入站监听已启动");
-                    let (inbound_tx, inbound_rx) = mpsc::unbounded_channel::<InboundConnection>();
+                    let (inbound_tx, inbound_rx) =
+                        mpsc::channel::<InboundConnection>(INBOUND_BACKLOG);
                     let handle = tokio::spawn(async move {
                         loop {
                             match listener.accept().await {
                                 Ok((stream, addr)) => {
+                                    // 有界队列（M30）：入站任务来不及消费时暂停 accept，由内核
+                                    // backlog 兜底，避免未握手连接无限堆积占用内存与句柄。
                                     if inbound_tx
                                         .send(InboundConnection::plain(stream, addr))
+                                        .await
                                         .is_err()
                                     {
                                         break;
@@ -977,7 +985,7 @@ impl TorrentEngine {
                     (inbound_rx, Some(handle), true, claimed)
                 }
                 (None, None) => {
-                    let (_inbound_tx, inbound_rx) = mpsc::unbounded_channel::<InboundConnection>();
+                    let (_inbound_tx, inbound_rx) = mpsc::channel::<InboundConnection>(1);
                     (inbound_rx, None, false, tracker::DEFAULT_PORT)
                 }
             };

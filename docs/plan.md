@@ -2,7 +2,7 @@
 
 > 状态：定稿（2027-01-01）。后续所有实现（人工或 AI）以本文件为准。
 > 规范有歧义时：先列问题，不要自行假设。
-> 变更记录：2027-01-01 初版（M0–M3 详细任务单；M4+ 先列验收标准）；2027-01-01 项目名定为 shoals（同步目录树根名）；2027-01-01 v0.5 验收：M0–M10 全部实现并通过验收（fmt/clippy/test/前端类型检查与构建/rqbit 互通 6 项）；2027-01-01 新增 §9 后续路线图（v0.6–v1.0，M11–M35，规划）；2027-01-02 补 M26 详细任务单（磁盘批处理/读缓存、SHA-1 移出主循环、消息解析减拷贝、criterion 基准与 soak，新增 dev 依赖 criterion）；2027-01-02 M26 完成（基准对比与 soak 记录见 docs/benchmarks.md）；2027-01-02 补 M27 详细任务单（serve 状态目录、可选 TOML 配置文件、重启恢复与 fastresume 统一到状态目录，新增 toml 依赖）；2027-01-02 M27 完成；2027-01-02 补 M28 详细任务单（qBittorrent 风格 Web UI、深色主题、zh/en i18n、Playwright E2E 与详情 peers/trackers DTO 扩展；按用户要求放开前端 UI 组件库/状态管理库约束，选用 naive-ui + pinia；新增 dev 依赖 @playwright/test）；2027-01-02 M28 完成；2027-01-02 M28 适配：新版「海雾浅滩」UI（侧栏品牌/连接状态、传输总览 TransferSummary、文件类型徽标）与全局传输统计 API（`GET /api/v1/transfer` + SSE `transfer` 事件）；2027-01-02 M28 适配：网页添加 BT 链接（`POST /api/v1/torrents` JSON `{"link"}` 支持 magnet 与 http(s) `.torrent`、添加对话框；`btd` 新增直接依赖 `reqwest`（同版本，无新 crate））；2027-01-02 M28 适配：magnet 元数据获取支持 `udp://` tracker 与 DHT（`dht::lookup_peers`、`MagnetOptions.dht`），`btd serve` 默认启用 DHT（`--no-dht`/`--dht-bootstrap`、配置 `dht`/`dht_bootstrap`、每个 torrent 接入 `EngineConfig.dht`），CLI magnet 启用 DHT 时同样使用；2027-01-02 补 M29 详细任务单（远程访问 `--bind`、访问令牌鉴权（API/SSE/静态资源）、Origin/CSRF、每 IP 限流与安全文档；不新增依赖）；2027-01-02 M29 完成；2027-01-02 M28 适配：DHT 并行迭代查找与早退收集、magnet 元数据并发拉取（最多 16 peer，单 peer 连接/握手 5 s/请求 10 s）、serve DHT 请求超时 1 s。
+> 变更记录：2027-01-01 初版（M0–M3 详细任务单；M4+ 先列验收标准）；2027-01-01 项目名定为 shoals（同步目录树根名）；2027-01-01 v0.5 验收：M0–M10 全部实现并通过验收（fmt/clippy/test/前端类型检查与构建/rqbit 互通 6 项）；2027-01-01 新增 §9 后续路线图（v0.6–v1.0，M11–M35，规划）；2027-01-02 补 M26 详细任务单（磁盘批处理/读缓存、SHA-1 移出主循环、消息解析减拷贝、criterion 基准与 soak，新增 dev 依赖 criterion）；2027-01-02 M26 完成（基准对比与 soak 记录见 docs/benchmarks.md）；2027-01-02 补 M27 详细任务单（serve 状态目录、可选 TOML 配置文件、重启恢复与 fastresume 统一到状态目录，新增 toml 依赖）；2027-01-02 M27 完成；2027-01-02 补 M28 详细任务单（qBittorrent 风格 Web UI、深色主题、zh/en i18n、Playwright E2E 与详情 peers/trackers DTO 扩展；按用户要求放开前端 UI 组件库/状态管理库约束，选用 naive-ui + pinia；新增 dev 依赖 @playwright/test）；2027-01-02 M28 完成；2027-01-02 M28 适配：新版「海雾浅滩」UI（侧栏品牌/连接状态、传输总览 TransferSummary、文件类型徽标）与全局传输统计 API（`GET /api/v1/transfer` + SSE `transfer` 事件）；2027-01-02 M28 适配：网页添加 BT 链接（`POST /api/v1/torrents` JSON `{"link"}` 支持 magnet 与 http(s) `.torrent`、添加对话框；`btd` 新增直接依赖 `reqwest`（同版本，无新 crate））；2027-01-02 M28 适配：magnet 元数据获取支持 `udp://` tracker 与 DHT（`dht::lookup_peers`、`MagnetOptions.dht`），`btd serve` 默认启用 DHT（`--no-dht`/`--dht-bootstrap`、配置 `dht`/`dht_bootstrap`、每个 torrent 接入 `EngineConfig.dht`），CLI magnet 启用 DHT 时同样使用；2027-01-02 补 M29 详细任务单（远程访问 `--bind`、访问令牌鉴权（API/SSE/静态资源）、Origin/CSRF、每 IP 限流与安全文档；不新增依赖）；2027-01-02 M29 完成；2027-01-02 M28 适配：DHT 并行迭代查找与早退收集、magnet 元数据并发拉取（最多 16 peer，单 peer 连接/握手 5 s/请求 10 s）、serve DHT 请求超时 1 s；2027-01-02 补 M30 详细任务单（fuzz 目标、威胁用例、cargo audit CI、资源上限审计文档；主 workspace 不新增依赖，新增独立 fuzz/ crate 与 CI audit/fuzz job）；2027-01-02 M30 完成。
 
 ## 0. 一页概览
 
@@ -71,7 +71,7 @@
 | M9 | magnet（BEP 9/10） | 2–3 天 | 仅验收标准 |
 | M10 | DHT + UDP tracker + PEX | 4–6 天 | 仅验收标准 |
 
-> 实现状态（2027-01-02）：M0–M10 已全部实现并通过 v0.5 验收（`cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`、`web` 的 `vue-tsc --noEmit` + `npm run build`、ignored 的 rqbit 互通测试 6 项全部通过）；2027-01-01 M11（pause/resume）、M12（守护进程做种，含 `--no-seed`）、M13（文件选择/优先级/顺序下载）、M14（限速）、M15（队列与并发上限）、M16（多 tracker tier）、M17（断点缓存 fastresume）、M18（IPv6 与通告地址）、M19（Fast 扩展）、M20（LSD 与端口映射）、M21（web seed）、2027-01-02 M22（SOCKS5 代理）、M23（BEP 52 v2/hybrid）、M24（MSE 加密）、M25（uTP）、M26（性能与磁盘 I/O）、2027-01-02 M27（配置与会话持久化）、M28（Web UI 完善：qBittorrent 风格、naive-ui + pinia、深色主题、中文/English i18n、Playwright E2E）、2027-01-02 M29（远程访问与鉴权：`--bind`、访问令牌、Origin/CSRF、每 IP 限流与安全文档）已完成并通过验收（同上命令 + rqbit 互通 8 项 + M26 基准对比记录于 `docs/benchmarks.md` 与 ignored 大种/并发/soak 压测 + `web` 的 `npm run e2e`；v0.6、v0.7 与 v0.8 已完成，v0.9 进行中（M27、M28、M29 已完成））；后续规划见 §9 路线图（v0.6–v1.0）。
+> 实现状态（2027-01-02）：M0–M10 已全部实现并通过 v0.5 验收（`cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`、`web` 的 `vue-tsc --noEmit` + `npm run build`、ignored 的 rqbit 互通测试 6 项全部通过）；2027-01-01 M11（pause/resume）、M12（守护进程做种，含 `--no-seed`）、M13（文件选择/优先级/顺序下载）、M14（限速）、M15（队列与并发上限）、M16（多 tracker tier）、M17（断点缓存 fastresume）、M18（IPv6 与通告地址）、M19（Fast 扩展）、M20（LSD 与端口映射）、M21（web seed）、2027-01-02 M22（SOCKS5 代理）、M23（BEP 52 v2/hybrid）、M24（MSE 加密）、M25（uTP）、M26（性能与磁盘 I/O）、2027-01-02 M27（配置与会话持久化）、M28（Web UI 完善：qBittorrent 风格、naive-ui + pinia、深色主题、中文/English i18n、Playwright E2E）、2027-01-02 M29（远程访问与鉴权：`--bind`、访问令牌、Origin/CSRF、每 IP 限流与安全文档）已完成并通过验收（同上命令 + rqbit 互通 8 项 + M26 基准对比记录于 `docs/benchmarks.md` 与 ignored 大种/并发/soak 压测 + `web` 的 `npm run e2e`；v0.6、v0.7 与 v0.8 已完成，2027-01-02 M30（安全加固与 fuzz：storage 符号链接防护、serve 入站并发上限 256 与有界入站队列 64、威胁用例与 `fuzz_smoke`、fuzz/ 7 个目标、CI audit/fuzz job、docs/security.md）已完成并通过验收（同上命令 + 本地 cargo audit 因网络无法访问 github.com 拉取 advisory-db 未执行、由 CI audit job 覆盖；v0.9 进行中（M27–M30 已完成））；后续规划见 §9 路线图（v0.6–v1.0）。
 
 估算假设：熟悉 Rust、每天 4–6 小时、含测试；仅作相对参考。
 
@@ -830,6 +830,36 @@ Have: 0-1
 - 已知限制（权威记录）：仅单令牌（无多用户/角色/会话/登出/令牌轮换）；令牌经明文 HTTP 传输（远程访问必须配合反向代理 TLS，文档说明）；`--token` 出现在进程命令行参数中（可用 M27 配置文件或反向代理避免），配置文件中的 `token` 以明文落盘；令牌存 `localStorage` 且由服务端下发 Cookie（可被 XSS 读取）；非回环模式放宽 Host 白名单，防 DNS rebinding 仅依赖令牌；Cookie 为 `SameSite=Strict` 不带 `Secure`（HTTP 直连场景可用，TLS 由反向代理提供）；限流按客户端 IP（反向代理后所有客户端共享代理 IP 的桶）且 SSE 长连接只计建立请求；无 CORS 响应头（跨源请求被同源校验与 401 拒绝）；无 IP 白名单/自动封禁；SSE 的 `?token=` 可能出现在反向代理访问日志中。
 - 验收命令：`cargo fmt --all --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo test --workspace`；`cd web && npm ci && npm run typecheck && npm run build && npm run e2e`；`cargo test -p btd --test rqbit_interop -- --ignored --test-threads=1`。
 
+### M30 任务单：安全加固与 fuzz（v0.9）
+
+- 依赖：主 workspace 不新增 Rust crate 或 npm 依赖；新增独立 `fuzz/` crate（cargo-fuzz 布局，含 `[workspace]` 不加入主 workspace）依赖 `libfuzzer-sys = "0.4"` 与 `tokio`（仅用于 `read_message` 的 `&[u8]` AsyncRead），只在 CI 的 `fuzz` job（nightly + cargo-fuzz）构建；CI 新增 `audit` job（`rustsec/audit-check` action）。
+- 歧义点与裁决：
+  - **fuzz 目标**（7 个）：`bencode`（`parse`/`parse_prefix`）、`metainfo`（`from_bytes`）、`magnet`（`parse_magnet`）、`message`（`read_message` 对内存切片用 no-op waker 单次 poll）、`dht`（`parse_message`/`decode_nodes`/`decode_peer`）、`pex`（`parse_pex`）、`ut_metadata`（`parse_extension_handshake`/`parse_ut_metadata`/`parse_prefix`）。本地 Windows 无 nightly 与 clang/libFuzzer 支持 → 主测试集新增 `crates/btd-core/tests/fuzz_smoke.rs`（确定性 xorshift64 伪随机变异输入覆盖同一批解析入口的等价 smoke，不 panic，随 `cargo test` 每次运行）；CI 的 `fuzz` job 在 `schedule`（每周一）与 `workflow_dispatch` 运行 `cargo fuzz run <target> -- -max_total_time=60`，覆盖全部 7 个目标（cargo-fuzz 失败即 job 失败）。
+  - **威胁用例**逐项：
+    - 路径穿越/Windows 规则：metainfo 校验既有单测（`path_safety_table_*`）覆盖；新增集成测试 `threat_cases.rs` 经 `metainfo::from_bytes` 对 `../`、绝对路径、`C:\`、UNC、保留设备名、分隔符、空组件、NUL 等输入断言拒绝，合法对照通过。
+    - symlink：`storage.rs` 新增 `StorageError::Symlink { path }` 与 `ensure_no_symlink(out_dir, path)`——在 `prepare_with_priorities` 创建/打开文件前与 `open_for_write`（含 lazy 创建）前，从 out_dir 起逐级 `symlink_metadata` 检查所有相对组件，任何符号链接直接拒绝（不跟随、不 set_len/截断外部文件）；`Storage` 保存 `out_dir`。测试在 Unix 创建真实 symlink（文件与目录组件）验证拒绝且外部目录文件未被改动；Windows 上尝试 `symlink_file`/`symlink_dir`，无权限创建时跳过（注释说明需开发者模式/管理员），不弱化其它平台断言。
+    - 磁盘耗尽/写失败：存储层错误映射为 `StorageError`（既有）；serve 层新增测试「输出路径被同名目录占用（准备/写入失败）→ 任务进入 `error` 状态或请求返回清晰错误，不 panic、服务继续正常响应」。
+    - 超大分配：bencode 字节串长度先比对剩余输入再切片（不预分配）、嵌套深度上限 `MAX_BENCODE_DEPTH`、消息帧 `MAX_MESSAGE_SIZE`（1 MiB，读取/分配前校验，既有单测）、torrent 10 MiB、`metadata_size` 上限、DHT/PEX 内存与输入长度同阶；威胁测试与 fuzz 目标覆盖。
+    - 慢速攻击：serve 入站握手窥视/引擎握手沿用 `HANDSHAKE_TIMEOUT`；magnet 单 peer 连接/握手/请求沿用超时（serve 5 s/5 s/10 s）；新增集成测试「对端接受 TCP 后只发 1 字节并挂起」在短超时下 `resolve_metadata` 快速返回 `FetchFailed`。
+    - 连接泛洪：serve 共享 BT 监听新增全局并发上限 `MAX_INBOUND_CONNECTIONS = 256`（`InboundLimiter` 原子计数 + RAII guard，超限直接关闭连接并 debug 日志）；serve→torrent 与 engine 自建监听的入站队列由无界 channel 改为有界 `mpsc::channel(INBOUND_BACKLOG = 64)`（满时 accept/dispatch 等待，由内核 backlog 与全局上限兜底；`InboundStreams` 类型改为 `mpsc::Receiver<InboundConnection>`）；每 torrent 已建立入站 peer 上限沿用 `max_inbound_peers = 30`。单测 `InboundLimiter` 上限与释放语义。
+    - 重复块与恶意 bitfield：重复/越界块忽略由既有 `piece::tests::duplicate_and_unrequested_blocks_are_ignored`、`engine::tests::duplicate_and_out_of_range_blocks_are_ignored` 覆盖；非法 bitfield 由 `peer::bitfield` 与 `probe_rejects_invalid_bitfield` 覆盖；威胁测试再覆盖「`read_message` 收到超长帧在分配前报错」。
+  - **`cargo audit`**：CI `audit` job 每次 push/PR 运行 `rustsec/audit-check`；本地运行 `cargo audit`，如无告警记录通过；如有告警，升级/替换依赖或记录未处理原因（不静默忽略）。
+  - **资源上限审计文档**：新增 `docs/security.md`：信任边界与威胁模型、资源上限清单（上限值/实现位置/超限行为：上传 10 MiB、文件数/路径规则、bencode 深度/整数位宽、消息帧 1 MiB、握手 68 字节/超时、metadata_size 上限、ut_metadata 分片、DHT lookup 节点/候选/超时、PEX 数量上限、入站并发 256 + 队列 64 + 每 torrent 入站 peer 30、magnet 并发 16、HTTP 限流 120/60 rps、SSE 广播容量 256、写入缓存/读缓存/活跃 piece 上限等）、威胁用例→测试映射、fuzz 目标与运行方式、cargo audit 说明与剩余风险（出站请求无全局连接数上限、DNS 解析依赖系统、明文 HTTP 需反向代理 TLS 等）。README 链接该文档。
+- 模块与接口：
+  - `btd-core/src/storage.rs`：`StorageError::Symlink`、`Storage.out_dir`、`ensure_no_symlink`（prepare 与 open_for_write 调用）。
+  - `btd-core/src/engine.rs`：`pub const INBOUND_BACKLOG: usize = 64`、`pub type InboundStreams = mpsc::Receiver<InboundConnection>`、自建入站 accept 与无监听分支改用 `mpsc::channel` 并 `send().await`。
+  - `btd/src/serve.rs`：`InboundSender = mpsc::Sender<InboundConnection>`、`MAX_INBOUND_CONNECTIONS`、`InboundLimiter`/`InboundGuard`、`run_bt_listener` 限制并发并 `dispatch_inbound` 持 guard、`dispatch_inbound` 的 `send().await`、`start_entry_task` 改用 `mpsc::channel(INBOUND_BACKLOG)`。
+  - `fuzz/`：`Cargo.toml`、7 个 `fuzz_targets/*.rs`；`.gitignore` 忽略 `fuzz/target`、`fuzz/artifacts`、`fuzz/corpus`、`fuzz/coverage`。
+  - `crates/btd-core/tests/fuzz_smoke.rs`、`crates/btd-core/tests/threat_cases.rs`。
+  - `.github/workflows/ci.yml`：`on` 增加 `schedule`（每周）与 `workflow_dispatch`；新增 `audit` job 与 `fuzz` job（仅 schedule/dispatch）。
+  - `docs/security.md` 新增；README 安全章节与已知限制补充。
+- 测试：
+  - core：storage symlink 拒绝（Unix；Windows 视权限跳过）+ 外部文件未被修改；engine `INBOUND_BACKLOG`/有界通道下入站测试不回归；`fuzz_smoke` 覆盖 7 类解析入口不 panic；`threat_cases`（bencode 恶意/超大长度/深嵌套、torrent 路径穿越/Windows 保留名、慢速对端超时、超长帧在分配前报错、重复/越界块与恶意 bitfield 引用既有测试与新增断言）。
+  - serve：`InboundLimiter` 单测；输出路径被目录占用时进入 `error`（或返回清晰错误）且服务继续可用；既有入站/共享监听/加密/做种测试回归。
+  - CI：`audit` job 配置；`fuzz` job 配置；本地 `cargo audit` 结果记录。
+- 已知限制（权威记录）：Windows 上无特权时无法创建 symlink，相关测试自动跳过（Unix 覆盖）；fuzz 目标本地不跑 libFuzzer（需 nightly + clang），通过 `fuzz_smoke` 与 CI 定时 job 覆盖；`cargo audit` 依赖 RustSec 公告数据库与网络；出站（客户端主动连接 peer/web seed/magnet）无全局并发总连接上限（每 torrent `MAX_CONCURRENT_PEERS` 已限制）；入站并发上限为进程级 256（`btd serve`），engine 自建监听依赖有界队列 + `max_inbound_peers`；HTTP 请求体无总读取超时（依赖反向代理/连接关闭，仅限流）；symlink 检查与创建/打开之间存在 TOCTOU（本地攻击者已在输出目录有写权限时的残余风险）。
+- 验收命令：`cargo fmt --all --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo test --workspace`（含 `fuzz_smoke` 与 `threat_cases`）；`cargo audit`；`cd web && npm run typecheck && npm run build`；`cargo test -p btd --test rqbit_interop -- --ignored --test-threads=1`。
+
 ## 7. 主要风险
 
 - `info_hash` 取错字节 → M1 固定向量 + 独立实现交叉核对。
@@ -935,7 +965,7 @@ Have: 0-1
 - **M29 远程访问与鉴权**（2–4 天，2027-01-02 已完成）
   - 范围：显式 `--bind` 才允许非 loopback（默认仍 `127.0.0.1`）；API token 鉴权（含 SSE 与静态资源）；Origin/CSRF 与请求限流；安全文档（推荐反向代理 TLS）。
   - 验收：默认行为不变；开启鉴权后无 token 返回 401（含 SSE）；鉴权与 Origin 测试；文档安全须知。
-- **M30 安全加固与 fuzz**（3–5 天）
+- **M30 安全加固与 fuzz**（3–5 天，2027-01-02 已完成）
   - 范围：cargo-fuzz 目标（bencode/metainfo/magnet/message/dht/pex/ut_metadata）；威胁用例（路径穿越/symlink/磁盘耗尽/超大分配/慢速攻击/连接泛洪/重复块与恶意 bitfield）；`cargo audit` 进 CI；资源上限审计文档。
   - 验收：fuzz 目标可跑（CI 定时或 smoke）；威胁用例全绿且不 panic；audit 无未处理告警。
 - **M31 CLI 完善与诊断**（2–3 天）

@@ -3,6 +3,10 @@ name: CI
 on:
   push:
   pull_request:
+  # M30：定时（每周一 03:17 UTC）与手动触发运行 fuzz smoke；audit 在每次 push/PR 也运行。
+  schedule:
+    - cron: '17 3 * * 1'
+  workflow_dispatch:
 
 env:
   CARGO_TERM_COLOR: always
@@ -92,3 +96,37 @@ jobs:
       - name: E2E
         working-directory: web
         run: npm run e2e
+
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # M30：RustSec advisory 检查（cargo audit）；有未处理告警即失败。
+      - uses: rustsec/audit-check@v2
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+  fuzz:
+    # M30：libFuzzer smoke（每个目标 60 s）；仅在定时与手动触发时运行。
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@nightly
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: fuzz
+
+      - name: Install cargo-fuzz
+        run: cargo install cargo-fuzz --locked
+
+      - name: Fuzz targets (60 s each)
+        working-directory: fuzz
+        run: |
+          for target in bencode metainfo magnet message dht pex ut_metadata; do
+            echo "== fuzz $target =="
+            cargo fuzz run "$target" -- -max_total_time=60 -rss_limit_mb=2048
+          done

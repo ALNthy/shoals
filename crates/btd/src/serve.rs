@@ -35,7 +35,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::convert::Infallible;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -1133,7 +1133,60 @@ enum SessionCommand {
 // ---------------------------------------------------------------------------
 
 /// 某条入站连接（明文或已由调度器完成 MSE 路由阶段），经路由表投递给对应 torrent 的引擎。
-type InboundSender = mpsc::UnboundedSender<InboundConnection>;
+type InboundSender = mpsc::Sender<InboundConnection>;
+
+/// 共享 BT 监听的全局并发入站连接上限（M30 连接泛洪防护：超过后新连接直接关闭）。
+const MAX_INBOUND_CONNECTIONS: usize = 256;
+
+/// 入站连接并发计数（M30）：`try_acquire` 达到上限返回 `None`；guard drop 时归还计数。
+#[derive(Clone)]
+struct InboundLimiter {
+    active: Arc<AtomicUsize>,
+    limit: usize,
+}
+
+impl InboundLimiter {
+    fn new(limit: usize) -> Self {
+        Self {
+            active: Arc::new(AtomicUsize::new(0)),
+            limit,
+        }
+    }
+
+    /// 尝试占用一个并发槽位；已达上限返回 `None`。
+    fn try_acquire(&self) -> Option<InboundGuard> {
+        let mut current = self.active.load(Ordering::Relaxed);
+        loop {
+            if current >= self.limit {
+                return None;
+            }
+            match self.active.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => {
+                    return Some(InboundGuard {
+                        active: Arc::clone(&self.active),
+                    });
+                }
+                Err(actual) => current = actual,
+            }
+        }
+    }
+}
+
+/// 入站并发槽位守卫：drop 时归还计数。
+struct InboundGuard {
+    active: Arc<AtomicUsize>,
+}
+
+impl Drop for InboundGuard {
+    fn drop(&mut self) {
+        self.active.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 /// 共享 BT 监听的路由表：`info_hash → 对应 torrent 引擎的入站连接队列`。
 #[derive(Clone)]
@@ -1192,14 +1245,24 @@ async fn run_bt_listener(
     router: InboundRouter,
     cancel: CancellationToken,
 ) {
+    // M30：限制同时处理中的入站连接数（连接泛洪防护；超限连接直接关闭并释放）。
+    let limiter = InboundLimiter::new(MAX_INBOUND_CONNECTIONS);
     loop {
         tokio::select! {
             biased;
             _ = cancel.cancelled() => break,
             accepted = listener.accept() => match accepted {
                 Ok((stream, addr)) => {
+                    let Some(guard) = limiter.try_acquire() else {
+                        tracing::debug!(peer = %addr, "入站连接数超过上限，关闭连接");
+                        drop(stream);
+                        continue;
+                    };
                     let router = router.clone();
-                    tokio::spawn(dispatch_inbound(stream, addr, router));
+                    tokio::spawn(async move {
+                        let _guard = guard;
+                        dispatch_inbound(stream, addr, router).await;
+                    });
                 }
                 Err(err) => tracing::debug!(error = %err, "BT 监听 accept 失败"),
             },
@@ -1236,7 +1299,12 @@ async fn dispatch_inbound(mut stream: TcpStream, addr: SocketAddr, router: Inbou
         info_hash.copy_from_slice(&header[28..48]);
         match router.route(&info_hash) {
             Some(tx) => {
-                if tx.send(InboundConnection::plain(stream, addr)).is_err() {
+                // 有界队列（M30）：队列满时等待引擎消费（占用全局入站并发槽位，超限的新连接被拒）。
+                if tx
+                    .send(InboundConnection::plain(stream, addr))
+                    .await
+                    .is_err()
+                {
                     tracing::debug!(peer = %addr, "入站连接投递失败（torrent 任务已结束）");
                 }
             }
@@ -1274,7 +1342,7 @@ async fn dispatch_inbound(mut stream: TcpStream, addr: SocketAddr, router: Inbou
                     info_hash,
                 }),
             };
-            if tx.send(conn).is_err() {
+            if tx.send(conn).await.is_err() {
                 tracing::debug!(peer = %addr, "入站连接投递失败（torrent 任务已结束）");
             }
         }
@@ -1383,7 +1451,8 @@ fn start_entry_task(
 ) {
     entry.cancel = CancellationToken::new();
     entry.handle.set_state(TorrentState::Verifying);
-    let (inbound_tx, inbound_rx) = mpsc::unbounded_channel::<InboundConnection>();
+    let (inbound_tx, inbound_rx) =
+        mpsc::channel::<InboundConnection>(btd_core::engine::INBOUND_BACKLOG);
     router.register(entry.metainfo.info_hash, inbound_tx);
     entry.join = Some(spawn_torrent(
         &entry.handle,
@@ -2745,7 +2814,7 @@ fn spawn_torrent(
     config: &EngineConfig,
     cancel: &CancellationToken,
     events: &broadcast::Sender<SessionEvent>,
-    inbound_rx: mpsc::UnboundedReceiver<InboundConnection>,
+    inbound_rx: btd_core::engine::InboundStreams,
     bt_port: u16,
 ) -> JoinHandle<()> {
     tokio::spawn(run_torrent(
@@ -2771,7 +2840,7 @@ async fn run_torrent(
     config: EngineConfig,
     cancel: CancellationToken,
     events: broadcast::Sender<SessionEvent>,
-    inbound_rx: mpsc::UnboundedReceiver<InboundConnection>,
+    inbound_rx: btd_core::engine::InboundStreams,
     bt_port: u16,
 ) {
     if cancel.is_cancelled() {
@@ -8040,5 +8109,54 @@ mod tests {
         dht_cancel.cancel();
         let _ = handle.server.await;
         let _ = handle.client.await;
+    }
+
+    #[test]
+    fn inbound_limiter_enforces_limit_and_releases_on_drop() {
+        let limiter = InboundLimiter::new(2);
+        let first = limiter.try_acquire().expect("第 1 个应成功");
+        let second = limiter.try_acquire().expect("第 2 个应成功");
+        assert!(limiter.try_acquire().is_none(), "达到上限后应拒绝");
+        drop(first);
+        let third = limiter.try_acquire().expect("释放后应可再次占用");
+        drop(second);
+        drop(third);
+        // 全部释放后可以再次占满上限。
+        let a = limiter.try_acquire().expect("应成功");
+        let b = limiter.try_acquire().expect("应成功");
+        assert!(limiter.try_acquire().is_none());
+        drop(a);
+        drop(b);
+    }
+
+    #[tokio::test]
+    async fn output_path_conflict_reports_error_state_without_crashing() {
+        let server = start_test_server().await;
+        let client = reqwest::Client::new();
+        let data = sample_data(1000, 77);
+        // 在输出目录预置与目标文件同名的目录 → 准备输出文件（打开/设长）失败。
+        std::fs::create_dir_all(server.out_dir.path().join("blocked.bin"))
+            .expect("创建冲突目录失败");
+        let torrent = build_torrent("blocked.bin", &data, 16384);
+        let created: serde_json::Value = upload(&client, &server.base, &torrent)
+            .await
+            .json()
+            .await
+            .expect("JSON 解析失败");
+        let id = created["id"].as_u64().expect("应有 id");
+        let detail = wait_for_state(&client, &server.base, id, "error").await;
+        assert_eq!(detail["state"], "error");
+        assert!(
+            detail["error"].as_str().is_some_and(|m| !m.is_empty()),
+            "error 字段应说明原因：{detail}"
+        );
+        // 写失败后服务仍正常响应（不 panic）。
+        let response = client
+            .get(format!("{}/api/v1/session", server.base))
+            .send()
+            .await
+            .expect("请求失败");
+        assert_eq!(response.status(), 200);
+        server.stop().await;
     }
 }

@@ -1,0 +1,66 @@
+# cargo-fuzz 模糊测试目标（M30）：独立于主 workspace，仅在 CI 的 fuzz job（nightly + cargo-fuzz）构建。
+# 本地可运行等价 smoke：`cargo test -p btd-core --test fuzz_smoke`。
+[package]
+name = "btd-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+btd-core = { path = "../crates/btd-core" }
+tokio = { version = "1", features = ["io-util"] }
+
+[workspace]
+
+[[bin]]
+name = "bencode"
+path = "fuzz_targets/bencode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "metainfo"
+path = "fuzz_targets/metainfo.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "magnet"
+path = "fuzz_targets/magnet.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "message"
+path = "fuzz_targets/message.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "dht"
+path = "fuzz_targets/dht.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "pex"
+path = "fuzz_targets/pex.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ut_metadata"
+path = "fuzz_targets/ut_metadata.rs"
+test = false
+doc = false
+bench = false
