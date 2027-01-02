@@ -40,6 +40,7 @@ use crate::piece::{
     BlockOutcome, BlockRequest, CancelNotice, DEFAULT_LEASE_TIMEOUT, PeerId, PieceManager,
 };
 use crate::rate::RateLimitHandles;
+use crate::resume::ResumeCache;
 use crate::storage::{Storage, StorageError};
 use crate::tracker::{self, AnnounceEvent, AnnounceParams};
 use crate::{
@@ -473,6 +474,8 @@ pub struct TorrentEngine {
     /// 外部注入的入站连接流及其通告端口（M12，`btd serve` 共享监听）；
     /// `None` 时按 [`EngineConfig::listen_port`] 自行监听。
     inbound_streams: Mutex<Option<(InboundStreams, u16)>>,
+    /// 断点缓存句柄（M17；有效缓存命中时跳过启动重校验，piece 完成后刷新）。
+    resume: Option<Arc<ResumeCache>>,
 }
 
 /// engine 内部：主循环 → 入站（做种）连接任务的指令。
@@ -600,19 +603,46 @@ impl TorrentEngine {
             &metainfo,
             &priorities,
         )?);
+        // M17 断点缓存：在输出文件准备完成后快照文件大小/mtime；缓存有效时跳过全量重校验。
+        let resume = ResumeCache::prepare(out_dir, &metainfo);
+        let cached_owned = resume.load();
         let metainfo = Arc::new(metainfo);
-        let storage_for_verify = Arc::clone(&storage);
-        let metainfo_for_verify = Arc::clone(&metainfo);
-        let needed_for_verify = needed.clone();
-        let initial_owned = tokio::task::spawn_blocking(move || {
-            verify_existing(
-                &metainfo_for_verify,
-                &storage_for_verify,
-                &needed_for_verify,
-            )
-        })
-        .await
-        .map_err(|err| EngineError::Internal(format!("重校验任务异常终止：{err}")))??;
+        let (initial_owned, resume_cache) = match cached_owned {
+            Some(cached) => {
+                // 只保留 needed piece 位（选择变更后忽略不再需要的已缓存 piece）。
+                let mut masked = Bitfield::empty(metainfo.piece_count);
+                for index in 0..metainfo.piece_count {
+                    if needed.has(index) && cached.has(index) {
+                        masked.set(index);
+                    }
+                }
+                tracing::info!(
+                    info_hash = %hex::encode(metainfo.info_hash),
+                    "命中断点缓存，跳过重校验"
+                );
+                (masked, Some(Arc::new(resume)))
+            }
+            None => {
+                let storage_for_verify = Arc::clone(&storage);
+                let metainfo_for_verify = Arc::clone(&metainfo);
+                let needed_for_verify = needed.clone();
+                let owned = tokio::task::spawn_blocking(move || {
+                    verify_existing(
+                        &metainfo_for_verify,
+                        &storage_for_verify,
+                        &needed_for_verify,
+                    )
+                })
+                .await
+                .map_err(|err| EngineError::Internal(format!("重校验任务异常终止：{err}")))??;
+                let cache = Arc::new(resume);
+                let cache_for_save = Arc::clone(&cache);
+                let owned_for_save = owned.clone();
+                let _ =
+                    tokio::task::spawn_blocking(move || cache_for_save.save(&owned_for_save)).await;
+                (owned, Some(cache))
+            }
+        };
 
         let resumed_pieces = initial_owned.count();
         let initial_owned_bytes = owned_bytes(&metainfo, &initial_owned);
@@ -636,6 +666,7 @@ impl TorrentEngine {
             needed,
             piece_priorities,
             inbound_streams: Mutex::new(None),
+            resume: resume_cache,
         })
     }
 
@@ -819,6 +850,7 @@ impl TorrentEngine {
             self.config.lease_check_interval,
             // 做种模式下 actor 需要在完成后继续存活，供入站连接查询位图。
             self.config.seed_after_complete,
+            self.resume.clone(),
         ));
 
         // tracker 任务（有 tracker 时才启动；M16 使用保留的 BEP 12 tier 结构）。
@@ -1313,6 +1345,7 @@ async fn piece_actor(
     info_hash_hex: String,
     lease_check_interval: Duration,
     keep_running_after_complete: bool,
+    resume: Option<Arc<ResumeCache>>,
 ) {
     let mut lease_tick = tokio::time::interval(lease_check_interval);
     lease_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -1373,6 +1406,13 @@ async fn piece_actor(
                                 }
                                 pm.mark_owned(index);
                                 let _ = have_tx.send(index);
+                                // M17：每个 piece 通过校验并标记拥有后原子刷新断点缓存。
+                                if let Some(cache) = resume.as_ref() {
+                                    let cache = Arc::clone(cache);
+                                    let owned = pm.owned().clone();
+                                    let _ = tokio::task::spawn_blocking(move || cache.save(&owned))
+                                        .await;
+                                }
                                 progress.pieces_done.fetch_add(1, Ordering::Relaxed);
                                 progress.downloaded_bytes.fetch_add(piece_bytes, Ordering::Relaxed);
                                 tracing::debug!(info_hash = %info_hash_hex, piece = index, "piece 校验通过并已落盘");
@@ -3537,7 +3577,8 @@ mod tests {
         let mut config = test_config(Vec::new());
         config.listen_port = Some(port);
         config.seed_after_complete = true;
-        config.rate_limits.upload = Some(Arc::new(crate::rate::RateLimiter::new(500_000)));
+        let upload_limit = Arc::new(crate::rate::RateLimiter::new(500_000));
+        config.rate_limits.upload = Some(Arc::clone(&upload_limit));
         let engine = TorrentEngine::new(meta.clone(), dir.path(), config)
             .await
             .expect("创建引擎失败");
@@ -3546,6 +3587,9 @@ mod tests {
         let run_task = tokio::spawn(async move { engine.run(run_cancel).await });
         let addr: SocketAddr = ([127, 0, 0, 1], port).into();
         wait_port_ready(addr).await;
+        // 等待期间令牌桶可能已累积最多 1 秒突发；先清空令牌再开始计时，避免突发污染吞吐测量。
+        upload_limit.set_rate(0);
+        upload_limit.set_rate(500_000);
 
         let start = Instant::now();
         let received = tokio::time::timeout(Duration::from_secs(15), leecher_download(addr, &meta))
@@ -3765,5 +3809,84 @@ mod tests {
             matches!(result, Err(EngineError::Cancelled)),
             "实际：{result:?}"
         );
+    }
+
+    // ---------- M17 断点缓存（fastresume） ----------
+
+    #[tokio::test]
+    async fn fastresume_skips_reverify_and_detects_file_changes() {
+        let data = sample_data(32768);
+        let meta = make_metainfo(16384, &data);
+        let (addr, _stats) = spawn_mock_seeder(
+            meta.clone(),
+            Arc::new(data.clone()),
+            MockBehavior::default(),
+        )
+        .await;
+        let dir = tempfile::tempdir().expect("创建临时目录失败");
+        let stats = run_engine(meta.clone(), dir.path(), test_config(vec![addr]))
+            .await
+            .expect("首次下载应成功");
+        assert_eq!(stats.downloaded_pieces, 2);
+        let cache_path = dir.path().join(format!(
+            ".shoals-resume-{}.state",
+            hex::encode(meta.info_hash)
+        ));
+        assert!(cache_path.is_file(), "应写入断点缓存文件");
+        let data_path = dir.path().join("file.bin");
+
+        // 重启（数据未变、无 peer）：命中断点缓存直接完成续传。
+        let cached = run_engine(meta.clone(), dir.path(), test_config(Vec::new()))
+            .await
+            .expect("重启应直接完成");
+        assert_eq!(cached.resumed_pieces, 2);
+        assert_eq!(cached.downloaded_pieces, 0);
+
+        // 损坏缓存文件（数据完好）→ 回退完整重校验并成功。
+        std::fs::write(&cache_path, b"garbage\n").expect("损坏缓存失败");
+        let recovered = run_engine(meta.clone(), dir.path(), test_config(Vec::new()))
+            .await
+            .expect("损坏缓存应回退重校验并成功");
+        assert_eq!(recovered.resumed_pieces, 2);
+        assert_eq!(recovered.downloaded_pieces, 0);
+
+        // 普通改写（mtime 变化）→ 缓存不匹配 → 回退重校验 → 发现缺 piece 且无 peer → NoPeers。
+        let mut modified = data.clone();
+        modified[0] ^= 0x55;
+        std::fs::write(&data_path, &modified).expect("修改数据失败");
+        let result = run_engine(meta.clone(), dir.path(), test_config(Vec::new())).await;
+        assert!(
+            matches!(result, Err(EngineError::NoPeers)),
+            "文件被修改应触发重校验：{result:?}"
+        );
+
+        // 截断 → 同样检测并回退重校验。
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&data_path)
+            .expect("打开失败")
+            .set_len(100)
+            .expect("截断失败");
+        let result = run_engine(meta.clone(), dir.path(), test_config(Vec::new())).await;
+        assert!(
+            matches!(result, Err(EngineError::NoPeers)),
+            "文件被截断应触发重校验：{result:?}"
+        );
+
+        // 直接证明「缓存命中会跳过重校验」：磁盘上是全 0 数据，但写入声称全部拥有的合法缓存，
+        // 无 peer 运行应直接成功（若做了完整校验会因哈希不符而 NoPeers）。
+        let dir2 = tempfile::tempdir().expect("创建临时目录失败");
+        std::fs::write(dir2.path().join("file.bin"), vec![0u8; 32768]).expect("写入零数据失败");
+        let cache = crate::resume::ResumeCache::prepare(dir2.path(), &meta);
+        let mut owned = Bitfield::empty(meta.piece_count);
+        for index in 0..meta.piece_count {
+            owned.set(index);
+        }
+        cache.save(&owned);
+        let skipped = run_engine(meta, dir2.path(), test_config(Vec::new()))
+            .await
+            .expect("缓存命中应跳过重校验直接完成");
+        assert_eq!(skipped.resumed_pieces, 2);
+        assert_eq!(skipped.downloaded_pieces, 0);
     }
 }

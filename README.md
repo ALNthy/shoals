@@ -40,7 +40,7 @@ cargo run -p btd -- download <torrent|magnet> --out <dir> [--peer 127.0.0.1:6881
 - `<torrent>` 也可以是 `magnet:?xt=urn:btih:<40 位 hex 或 32 位 base32>[&tr=...][&dn=...]`（M9）：先通过 BEP 10 扩展握手 + BEP 9 `ut_metadata` 从 `--peer` 或 tracker 返回的 peer 拉取 info 原始字节（16 KiB 分块；拼接后 SHA-1 必须等于 `btih`，错误 metadata 被拒绝并尝试下一个 peer），成功后把重建的 `.torrent` 保存到 `<out>/<name>.torrent`，再走与普通 `.torrent` 相同的下载/做种流程；`dn` 仅作展示，v2（`btmh`）不支持；
 
 - `--peer` 可重复且可选，候选与 tracker 返回的 peers 合并；输出目录已有数据时会先重校验（续传），只下载缺失/损坏的 piece；
-- 输出布局：单文件写到 `<out>/<name>`；多文件写到 `<out>/<name>/<路径...>`（`info.name` 作为目录名，与标准客户端/rqbit 一致，便于互通时互相使用对方的数据目录）；
+- 输出布局：单文件写到 `<out>/<name>`；多文件写到 `<out>/<name>/<路径...>`（`info.name` 作为目录名，与标准客户端/rqbit 一致，便于互通时互相使用对方的数据目录）；断点缓存（M17）写到 `<out>/.shoals-resume-<info_hash>.state`（文件快照 + 已拥有位图），重启时若文件大小/mtime 未变则跳过全量重校验直接续传，文件被修改/截断/删除或缓存损坏时回退完整重校验；
 - `--port`：入站监听端口（绑定 `0.0.0.0`，默认 6881，`0` 由系统分配随机端口）；下载期间即接受入站连接，只提供已通过校验的 piece；对端 request 严格按 plan §3.4 校验，非法/越界请求忽略；
 - 做种（M8）：最多同时 unchoke 4 个入站 peer，默认每 30s 周期轮换；`--seed` 时下载完成后继续做种（tracker 收到 `completed` 后保持周期 announce，Ctrl-C 退出时 announce `stopped` 并以退出码 0 结束）；不做种时 Ctrl-C 取消下载，已落盘的 piece 保留可再次运行续传；
 - `--sequential`（M13）：顺序下载，按 piece index 从小到大请求（忽略优先级与 rarest-first）；

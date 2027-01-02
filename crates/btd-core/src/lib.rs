@@ -15,6 +15,7 @@ pub mod peer;
 pub mod pex;
 pub mod piece;
 pub mod rate;
+pub mod resume;
 pub mod storage;
 pub mod tracker;
 pub mod udp_tracker;

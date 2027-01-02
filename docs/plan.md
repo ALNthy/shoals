@@ -71,7 +71,7 @@
 | M9 | magnet（BEP 9/10） | 2–3 天 | 仅验收标准 |
 | M10 | DHT + UDP tracker + PEX | 4–6 天 | 仅验收标准 |
 
-> 实现状态（2027-01-01）：M0–M10 已全部实现并通过 v0.5 验收（`cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`、`web` 的 `vue-tsc --noEmit` + `npm run build`、ignored 的 rqbit 互通测试 6 项全部通过）；2027-01-01 M11（pause/resume）、M12（守护进程做种，含 `--no-seed`）、M13（文件选择/优先级/顺序下载）、M14（限速）、M15（队列与并发上限）、M16（多 tracker tier）已完成并通过验收（同上命令 + rqbit 互通 7 项；v0.6 进行中）；后续规划见 §9 路线图（v0.6–v1.0）。
+> 实现状态（2027-01-01）：M0–M10 已全部实现并通过 v0.5 验收（`cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`、`web` 的 `vue-tsc --noEmit` + `npm run build`、ignored 的 rqbit 互通测试 6 项全部通过）；2027-01-01 M11（pause/resume）、M12（守护进程做种，含 `--no-seed`）、M13（文件选择/优先级/顺序下载）、M14（限速）、M15（队列与并发上限）、M16（多 tracker tier）、M17（断点缓存 fastresume）已完成并通过验收（同上命令 + rqbit 互通 7 项；v0.6 进行中）；后续规划见 §9 路线图（v0.6–v1.0）。
 
 估算假设：熟悉 Rust、每天 4–6 小时、含测试；仅作相对参考。
 
@@ -599,6 +599,14 @@ Have: 0-1
 - 测试：metainfo tier 解析；engine mock tracker：首层全失败切次层成功下载、同层 A 失败轮换到 B、A 退避到期后恢复；既有单 tracker started/completed/stopped、周期 announce、全失败 NoPeers 不回归；CLI `--help` 列出 `--tracker`。
 - 验收命令：`cargo fmt --all --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo test --workspace`；`cd web && npm ci && npm run typecheck && npm run build`；`cargo test -p btd --test rqbit_interop -- --ignored --test-threads=1`。
 
+### M17 任务单：断点缓存 fastresume（v0.6）
+
+- 范围：新增 `btd_core::resume::ResumeCache`：缓存文件 `<out_dir>/.shoals-resume-<info_hash hex>.state`（纯文本带版本号：info_hash、piece 几何、现存输出文件快照（大小 + mtime）、已拥有位图 hex）；`save` 每次按当前磁盘快照原子写（临时文件 + rename，失败仅日志）；`load` 仅在版本/几何/文件快照逐行一致且位图合法时返回位图，任何异常返回 `None` 回退完整重校验（不 panic）。
+- 引擎：`TorrentEngine::new` 在输出准备后先尝试缓存命中（位图按 needed 掩码）；未命中走完整重校验并把结果写入缓存；`piece_actor` 每个 piece 校验落盘、标记拥有后刷新缓存。
+- 兼容：缓存不绑定文件选择（命中后与 needed 取交集）；状态目录位置在 M27 统一；已知限制：大小与 mtime 均未变化的替换无法检测。
+- 测试：引擎首次下载生成缓存；无 peer 重启直接续传；合法缓存命中确实跳过重校验（全 0 文件 + 全拥有缓存直接成功）；文件改写/截断 → 缓存不匹配回退重校验（无 peer 时报 NoPeers）；缓存损坏回退完整校验并成功；既有续传/选择/限速测试不回归。
+- 验收命令：`cargo fmt --all --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo test --workspace`；`cd web && npm ci && npm run typecheck && npm run build`；`cargo test -p btd --test rqbit_interop -- --ignored --test-threads=1`。
+
 ## 7. 主要风险
 
 - `info_hash` 取错字节 → M1 固定向量 + 独立实现交叉核对。
@@ -655,7 +663,7 @@ Have: 0-1
 - **M16 多 tracker tier（BEP 12）**（2–3 天，2027-01-01 已完成）
   - 范围：`Metainfo` 保留 `announce-list` tier 结构；层内随机/轮换、层间顺序尝试、失败切换、每 tracker 独立退避与 interval；`--tracker` 追加 tracker。
   - 验收：mock tracker 多 tier 测试（首层全失败切次层、层内轮换、退避恢复）；单 tracker 行为不回归。
-- **M17 断点缓存（fastresume）**（2–3 天）
+- **M17 断点缓存（fastresume）**（2–3 天，2027-01-01 已完成）
   - 范围：校验通过后原子写缓存（以 info_hash 为键：位图 + 每文件 size/mtime + piece 数）；启动时文件与缓存匹配则跳过全量 SHA-1 重校验；不匹配/损坏/版本变化回退重校验；与 M13 文件选择兼容；状态目录位置在 M27 统一。
   - 验收：重启跳过重校验直接续传；改动/截断/替换文件能检测并重校验；缓存损坏不 panic。
 
