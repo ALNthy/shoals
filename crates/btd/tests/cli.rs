@@ -3010,3 +3010,218 @@ fn doctor_unreachable_dht_warns_but_exits_0() {
     );
     drop(silent);
 }
+
+// ---------- M35：文档覆盖全部公开接口与参数 ----------
+
+#[test]
+fn user_guide_covers_all_cli_flags_subcommands_and_config_keys() {
+    let guide = include_str!("../../../docs/user-guide.md");
+    // 提取每个子命令 help 中出现的全部 --flags（排除 --help/--version）。
+    let help_commands: &[&[&str]] = &[
+        &["--help"],
+        &["info", "--help"],
+        &["peers", "--help"],
+        &["probe", "--help"],
+        &["download", "--help"],
+        &["doctor", "--help"],
+        &["serve", "--help"],
+    ];
+    let mut flags: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for args in help_commands {
+        let (code, stdout, _) = run(args);
+        assert_eq!(code, Some(0), "--help 应退出 0：{args:?}");
+        let bytes = stdout.as_bytes();
+        let mut i = 0;
+        while i + 2 < bytes.len() {
+            if bytes[i] == b'-' && bytes[i + 1] == b'-' {
+                let rest = &stdout[i + 2..];
+                let len = rest
+                    .bytes()
+                    .take_while(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
+                    .count();
+                if len > 0 {
+                    let flag = &rest[..len];
+                    if flag != "help" && flag != "version" {
+                        flags.insert(format!("--{flag}"));
+                    }
+                    i += 2 + len;
+                    continue;
+                }
+            }
+            i += 1;
+        }
+    }
+    assert!(
+        flags.len() >= 30,
+        "应提取到足够多的 CLI 选项，实际：{flags:?}"
+    );
+    for flag in &flags {
+        assert!(
+            guide.contains(flag.as_str()),
+            "docs/user-guide.md 应覆盖选项 {flag}"
+        );
+    }
+    // 子命令名。
+    for sub in ["info", "peers", "probe", "download", "doctor", "serve"] {
+        assert!(
+            guide.contains(&format!("`btd {sub}")),
+            "docs/user-guide.md 应记录子命令 `btd {sub}`"
+        );
+    }
+    // TOML 配置键（与 crates/btd/src/config.rs 的 ServeConfig 字段一致）。
+    for key in [
+        "port",
+        "listen_port",
+        "out",
+        "state_dir",
+        "no_seed",
+        "max_down",
+        "max_up",
+        "max_active_downloads",
+        "max_active_seeds",
+        "ipv4_only",
+        "announce_ip",
+        "announce_port",
+        "socks5",
+        "socks5_user",
+        "socks5_password",
+        "encrypt",
+        "bind",
+        "token",
+        "dht",
+        "dht_bootstrap",
+    ] {
+        assert!(
+            guide.contains(&format!("`{key}`")),
+            "docs/user-guide.md 应记录配置键 `{key}`"
+        );
+    }
+    // 环境变量。
+    for env_name in ["RUST_LOG", "BTD_SOAK_SECONDS", "RQBIT_BIN", "BTD_BIN"] {
+        assert!(
+            guide.contains(env_name),
+            "docs/user-guide.md 应记录环境变量 {env_name}"
+        );
+    }
+}
+
+#[test]
+fn docs_cover_core_modules_protocols_and_licenses() {
+    let architecture = include_str!("../../../docs/architecture.md");
+    for module in [
+        "bencode",
+        "metainfo",
+        "v2",
+        "storage",
+        "piece",
+        "rate",
+        "engine",
+        "tracker",
+        "udp_tracker",
+        "dht",
+        "magnet",
+        "pex",
+        "lsd",
+        "portmap",
+        "webseed",
+        "socks5",
+        "mse",
+        "utp",
+        "resume",
+        "error",
+    ] {
+        assert!(
+            architecture.contains(&format!("`{module}.rs`")),
+            "docs/architecture.md 应覆盖模块 {module}.rs"
+        );
+    }
+    for module in [
+        "handshake",
+        "message",
+        "bitfield",
+        "conn",
+        "manager",
+        "stats",
+    ] {
+        assert!(
+            architecture.contains(&format!("`peer/{module}.rs`")),
+            "docs/architecture.md 应覆盖模块 peer/{module}.rs"
+        );
+    }
+    for path in [
+        "btd/src/main.rs",
+        "serve.rs",
+        "config.rs",
+        "state.rs",
+        "build.rs",
+        "web/",
+        "fuzz/",
+    ] {
+        assert!(
+            architecture.contains(path),
+            "docs/architecture.md 应覆盖 {path}"
+        );
+    }
+    let protocols = include_str!("../../../docs/protocols.md");
+    for bep in [
+        "BEP 3", "BEP 5", "BEP 6", "BEP 9", "BEP 10", "BEP 11", "BEP 12", "BEP 14", "BEP 15",
+        "BEP 19", "BEP 23", "BEP 27", "BEP 29", "BEP 47", "BEP 52",
+    ] {
+        assert!(protocols.contains(bep), "docs/protocols.md 应覆盖 {bep}");
+    }
+    let licenses = include_str!("../../../docs/licenses.md");
+    assert!(
+        licenses.contains("GPL-3.0-only"),
+        "docs/licenses.md 应声明项目许可"
+    );
+    for dep in [
+        "anyhow",
+        "axum",
+        "clap",
+        "criterion",
+        "hex",
+        "proptest",
+        "rand",
+        "reqwest",
+        "serde",
+        "serde_json",
+        "sha1",
+        "sha2",
+        "tempfile",
+        "thiserror",
+        "tokio",
+        "tokio-stream",
+        "tokio-util",
+        "toml",
+        "tower-http",
+        "tracing",
+        "tracing-subscriber",
+        "url",
+        "libfuzzer-sys",
+        "vue",
+        "naive-ui",
+        "pinia",
+        "vite",
+        "typescript",
+        "vue-tsc",
+        "@vitejs/plugin-vue",
+        "@playwright/test",
+    ] {
+        assert!(licenses.contains(dep), "docs/licenses.md 应列出依赖 {dep}");
+    }
+    let readme = include_str!("../../../README.md");
+    for doc in [
+        "docs/user-guide.md",
+        "docs/api.md",
+        "docs/protocols.md",
+        "docs/architecture.md",
+        "docs/security.md",
+        "docs/interop.md",
+        "docs/benchmarks.md",
+        "docs/licenses.md",
+        "docs/plan.md",
+        "CHANGELOG.md",
+    ] {
+        assert!(readme.contains(doc), "README 应链接文档 {doc}");
+    }
+}
