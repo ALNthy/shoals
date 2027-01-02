@@ -23,6 +23,7 @@ pub mod socks5;
 pub mod storage;
 pub mod tracker;
 pub mod udp_tracker;
+pub mod utp;
 pub mod v2;
 pub mod webseed;
 

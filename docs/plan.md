@@ -71,7 +71,7 @@
 | M9 | magnet（BEP 9/10） | 2–3 天 | 仅验收标准 |
 | M10 | DHT + UDP tracker + PEX | 4–6 天 | 仅验收标准 |
 
-> 实现状态（2027-01-02）：M0–M10 已全部实现并通过 v0.5 验收（`cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`、`web` 的 `vue-tsc --noEmit` + `npm run build`、ignored 的 rqbit 互通测试 6 项全部通过）；2027-01-01 M11（pause/resume）、M12（守护进程做种，含 `--no-seed`）、M13（文件选择/优先级/顺序下载）、M14（限速）、M15（队列与并发上限）、M16（多 tracker tier）、M17（断点缓存 fastresume）、M18（IPv6 与通告地址）、M19（Fast 扩展）、M20（LSD 与端口映射）、M21（web seed）、2027-01-02 M22（SOCKS5 代理）、M23（BEP 52 v2/hybrid）、M24（MSE 加密）已完成并通过验收（同上命令 + rqbit 互通 8 项；v0.6 与 v0.7 已完成，v0.8 进行中（M23–M24 已完成））；后续规划见 §9 路线图（v0.6–v1.0）。
+> 实现状态（2027-01-02）：M0–M10 已全部实现并通过 v0.5 验收（`cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`、`web` 的 `vue-tsc --noEmit` + `npm run build`、ignored 的 rqbit 互通测试 6 项全部通过）；2027-01-01 M11（pause/resume）、M12（守护进程做种，含 `--no-seed`）、M13（文件选择/优先级/顺序下载）、M14（限速）、M15（队列与并发上限）、M16（多 tracker tier）、M17（断点缓存 fastresume）、M18（IPv6 与通告地址）、M19（Fast 扩展）、M20（LSD 与端口映射）、M21（web seed）、2027-01-02 M22（SOCKS5 代理）、M23（BEP 52 v2/hybrid）、M24（MSE 加密）、M25（uTP）已完成并通过验收（同上命令 + rqbit 互通 8 项；v0.6 与 v0.7 已完成，v0.8 进行中（M23–M25 已完成））；后续规划见 §9 路线图（v0.6–v1.0）。
 
 估算假设：熟悉 Rust、每天 4–6 小时、含测试；仅作相对参考。
 
@@ -694,6 +694,25 @@ Have: 0-1
 - 已知限制（权威记录）：仅实现 MSE/PE 的 RC4 模式（不支持 AES 等其它模式；RC4 为兼容 MSE 必需的弱流密码）；MSE 仅覆盖 peer TCP 连接与 magnet 元数据 peer 连接，HTTP(S)/UDP tracker、DHT、LSD、web seed、`btd probe`、`btd peers` 不加密；入站始终同时接受明文与 RC4，不提供强制入站加密开关；`Enabled` 回退会新建 TCP 重连，失败尝试与回退尝试各受 `handshake_timeout` 约束；对端发送非明文协议头的非法握手可能等到握手超时才关闭；768 位 DH 模幂为固定 12 limb 纯 Rust 实现，未做常数时间加固（理论本地计时侧信道）；不支持 uTP 加密与加密通道内其它扩展差异；未与真实 libtorrent 客户端联测（已用独立实现交叉验证双向 RC4 与明文选择握手）；`--encrypt` 只控制出站，不影响入站接受策略。
 - 验收命令：`cargo fmt --all --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo test --workspace`；`cd web && npm ci && npm run typecheck && npm run build`；`cargo test -p btd --test rqbit_interop -- --ignored --test-threads=1`。
 
+### M25 任务单：uTP（BEP 29，v0.8）
+
+- 依赖：不新增 crate（复用 `tokio::net::UdpSocket` 与 `rand`；uTP 协议、状态机与拥塞控制全部自实现于新建 `btd-core/src/utp.rs`）。
+- 评估与裁剪（歧义点）：
+  - 端口策略：uTP 使用独立 UDP 套接字，默认端口与 `--port` 同号（`--utp-port` 可覆盖，`0` 随机），不与 DHT/LSD 共享 UDP 套接字（DHT 仍用自身 UDP 端口；同端口冲突时启动报错）；uTP 仅 IPv4（绑定 `0.0.0.0`），IPv6 候选仍走 TCP。
+  - 出站与并存：`--utp`（默认关闭）启用 uTP；出站连接优先 uTP，失败/超时（含 SYN 超时）回退 TCP；SOCKS5 模式下跳过 uTP 直接走 TCP 代理；单 torrent 监听时同时绑定 TCP 与 UDP uTP 并在同一事件循环接受两类入站；`btd serve` 共享监听本里程碑未接入 uTP（不暴露 `--utp`，仍 TCP-only）；magnet 元数据获取、`probe`、`peers`、tracker 仍走 TCP。
+  - 裁剪：不实现自动 MTU 探测（最大负载 1200 字节，超时降到 150 且不恢复）、不实现 Nagle/延迟 ACK（收到数据即回 ACK，可与数据包捎带）、SACK 最多 512 包位、不实现延迟 ACK 定时器与 CUBIC/AES 等扩展。
+- 模块 `btd-core/src/utp.rs`：
+  - 头部/报文：20 字节 v1 头编解码（类型/版本、conn_id、时间戳与延迟字段、窗口、seq/ack）、未知扩展跳过、Selective ACK 扩展生成/解析；u16 序列号回绕比较；
+  - `UtpEndpoint`：UDP 套接字复用器（连接表按 `(对端地址, 接收 conn_id)` 索引、`connect` 出站、`accept` 入站队列、后台驱动任务处理收包/发包/定时器）；`UtpStream` 实现 `AsyncRead + AsyncWrite`（接收缓冲 1 MiB 并通过 `wnd_size` 通告，发送缓冲 1 MiB 背压，`shutdown`/`Drop` 触发 FIN）；
+  - 状态机：ST_SYN → ST_STATE（SYN-ACK）→ 已连接 ST_DATA/ST_STATE 双向传输 → ST_FIN 优雅关闭 / ST_RESET 强制关闭；连接 ID 遵循 BEP 29：发起方 SYN 使用 `base`、后续使用 `base+1`，响应方发送 `base`、接收 `base+1`；SYN 消耗一个序列号，SYN-ACK 用 ST_STATE 不消耗序列号；乱序重排（上限 1024 包）、重复/过旧包丢弃并回 ACK、FIN 乱序等待、FIN 确认；
+  - 重传与超时：RTT/RTTVAR 估计与 `rto = max(rtt + 4*rttvar, 500ms)`（初始 `initial_rto=1000ms`），连续超时指数退避；3 次重复 ACK 或 SACK 确认 ≥3 个后续包快速重传；超时重传全部未确认包并把窗口/最大包降到 150 字节；连续超时超过 8 次判定连接失败；SYN 重试上限 4 次且受 `connect_timeout`（默认 3s）约束；
+  - LEDBAT：以对端回传的 `timestamp_difference_microseconds` 为样本，维护最近 2 分钟滑动最小基准（样本数上限 4096），`our_delay = sample - base`，目标延迟 100ms，按 BEP 29 公式 `scaled_gain = 1 MSS * delay_factor * window_factor` 调整窗口（上限 1 MiB、下限 150 字节）；丢包窗口减半；超时窗口坍缩到最小包长。
+- peer 集成：新增 `PeerIo`（`Tcp(TcpStream)` / `Utp(UtpStream)`）实现 `AsyncRead + AsyncWrite`，握手、MSE 与消息层统一在 `PeerIo` 上并通过 `tokio::io::split` 拆分读写半部；`InboundConnection.stream` 改为 `PeerIo`，新增 `InboundConnection::utp`；`EngineConfig` 新增 `utp_enabled`（默认 false）、`utp_port`、`utp_config`；`run()` 启用时绑定 `UtpEndpoint`（监听场景同时接收 uTP 入站并 spawn 入站任务）；出站 `connect_peer_transport` 先尝试 uTP 失败回退 TCP；`btd serve` 入站连接包装 `PeerIo::Tcp` 保持原行为。
+- CLI：`btd download` 新增 `--utp`、`--utp-port <PORT>`（`requires = "utp"`，默认端口同 `--port`，0 随机；违反为用法错误退出 2）；`btd serve` 未新增 uTP 参数。
+- 测试：utp 单测（头部往返/非法版本类型/未知扩展跳过/SACK 扩展、序列号回绕、RTT 公式、LEDBAT 低延迟增长/高延迟缩小/2 分钟滑动基准/丢包减半/超时坍缩、连接 ID 规则、回环连接+双向传输+FIN、UDP 代理丢包/重排/重复仍完整交付、连接超时失败、全部数据丢失最终超时报错）；engine（无 TCP 监听的 uTP-only 做种端 → uTP 下载端回环下载（明文与 `forced` MSE 各一次）、uTP 对端无响应时回退 TCP 下载）；CLI（仅 uTP 的两进程下载、`--utp-port` 缺 `--utp` 用法错误、`--help` 列出新参数）；既有 TCP 测试与 rqbit 互通不回归。
+- 已知限制（权威记录）：uTP 仅 IPv4（IPv6 仍走 TCP）；`btd serve` 共享监听未接入 uTP 且未暴露 `--utp`；magnet 元数据获取、`probe`、`peers`、tracker 仍走 TCP；启用 `--utp` 时对 TCP-only 对端需等待 uTP 连接超时（默认约 3s）后才回退 TCP；SOCKS5 模式下禁用 uTP（全走 TCP 代理）；uTP 与 DHT 各自使用独立 UDP 套接字，同端口配置会绑定失败；不实现自动 MTU 探测（固定 1200，超时后固定 150）、无 Nagle/延迟 ACK、SACK 最多 512 包位、无 CUBIC/AES 等扩展；可叠加 MSE 加密（字节流层透明），但未做 uTP 与真实第三方客户端（如 rqbit 实验性 uTP）互通测试；未实现 UDP 端口映射；收发缓冲各 1 MiB 固定上限。
+- 验收命令：`cargo fmt --all --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo test --workspace`；`cd web && npm ci && npm run typecheck && npm run build`；`cargo test -p btd --test rqbit_interop -- --ignored --test-threads=1`。
+
 ## 7. 主要风险
 
 - `info_hash` 取错字节 → M1 固定向量 + 独立实现交叉核对。
@@ -781,7 +800,7 @@ Have: 0-1
 - **M24 MSE 加密**（3–5 天，2027-01-02 已完成）
   - 范围：PE 握手与 RC4 流加密；出站策略（禁用/尽力/强制）、入站同时接受明文与加密；握手失败回退明文。
   - 验收：mock 对端加密/明文双通；策略开关测试；明文互通不回归。
-- **M25 uTP（BEP 29）**（5–8 天）
+- **M25 uTP（BEP 29）**（5–8 天，2027-01-02 已完成）
   - 范围：UDP 传输（状态机、重传/超时、LEDBAT 拥塞控制）与 TCP 并存；端口复用策略在任务单定。开工前先评估并给出裁剪方案（可后置到 v1.0 之后）。
   - 验收：本地回环 uTP 下载；丢包/乱序 mock 测试；TCP 路径不回归。
 - **M26 性能与磁盘 I/O**（4–6 天）

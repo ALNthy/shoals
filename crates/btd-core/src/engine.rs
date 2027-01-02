@@ -129,6 +129,13 @@ pub struct EngineConfig {
     /// 出站 MSE/PE 加密策略（M24）：默认 [`crate::mse::EncryptionPolicy::Disabled`]（明文）；
     /// `Enabled` 先尝试 MSE、失败回退明文重连；`Forced` 仅加密。入站始终同时接受明文与加密。
     pub encryption: crate::mse::EncryptionPolicy,
+    /// 是否启用 uTP（M25，BEP 29）：默认 false（仅 TCP）。启用后出站优先 uTP（失败/超时回退 TCP），
+    /// 监听时同时绑定 UDP uTP 端口；共享监听注入模式（`btd serve`）下仅作纯出站端点。
+    pub utp_enabled: bool,
+    /// uTP UDP 端口（`None` = 与 `listen_port` 相同；`0` = 系统分配随机端口）。
+    pub utp_port: Option<u16>,
+    /// uTP 端点配置（超时/包长；测试可缩短超时）。
+    pub utp_config: crate::utp::UtpConfig,
     /// DHT（BEP 5，M10）配置；`None` 表示不启用 DHT。
     pub dht: Option<crate::dht::DhtConfig>,
     /// 是否启用 PEX（BEP 11 `ut_pex`，M10）：出站连接声明并收发 PEX，主循环周期分享已知 peer。
@@ -183,6 +190,9 @@ impl Default for EngineConfig {
             web_seed_timeout: Duration::from_secs(10),
             socks5: None,
             encryption: crate::mse::EncryptionPolicy::Disabled,
+            utp_enabled: false,
+            utp_port: None,
+            utp_config: crate::utp::UtpConfig::default(),
             dht: None,
             pex_enabled: true,
             pex_interval: Duration::from_secs(60),
@@ -565,8 +575,8 @@ struct PeerRuntime {
 
 /// 一条入站连接：TCP 流、对端地址，以及共享监听已完成 MSE 路由阶段时的状态（M24）。
 pub struct InboundConnection {
-    /// 入站 TCP 流（明文，或尚未完成的 MSE 加密握手流）。
-    pub stream: tokio::net::TcpStream,
+    /// 入站传输流：TCP（明文或 MSE 加密握手）或 uTP（M25）。
+    pub stream: crate::peer::conn::PeerIo,
     /// 对端地址。
     pub addr: SocketAddr,
     /// 共享监听已完成的 MSE 响应方路由阶段（含 `info_hash`）；`None` 表示由入站任务
@@ -575,10 +585,19 @@ pub struct InboundConnection {
 }
 
 impl InboundConnection {
-    /// 未预协商 MSE 的普通入站连接（由入站任务自行检测明文/加密）。
+    /// 未预协商 MSE 的普通 TCP 入站连接（由入站任务自行检测明文/加密）。
     pub fn plain(stream: tokio::net::TcpStream, addr: SocketAddr) -> Self {
         Self {
-            stream,
+            stream: crate::peer::conn::PeerIo::Tcp(stream),
+            addr,
+            mse: None,
+        }
+    }
+
+    /// 未预协商 MSE 的 uTP 入站连接（M25）。
+    pub fn utp(stream: crate::utp::UtpStream, addr: SocketAddr) -> Self {
+        Self {
+            stream: crate::peer::conn::PeerIo::Utp(stream),
             addr,
             mse: None,
         }
@@ -885,6 +904,7 @@ impl TorrentEngine {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .take();
+        let injected_inbound = injected.is_some();
         let (mut inbound_rx, mut accept_task, mut accept_enabled, claimed_port) =
             match (injected, self.config.listen_port) {
                 (Some((streams, port)), _) => {
@@ -930,6 +950,66 @@ impl TorrentEngine {
                     (inbound_rx, None, false, tracker::DEFAULT_PORT)
                 }
             };
+
+        // ---- uTP 端点（M25，默认关闭）：出站优先 uTP，监听时同时接受 uTP 入站 ----
+        let mut utp_endpoint: Option<crate::utp::UtpEndpoint> = None;
+        let mut utp_accept_rx: Option<mpsc::UnboundedReceiver<crate::utp::UtpStream>> = None;
+        if self.config.utp_enabled {
+            let listen_utp = !injected_inbound
+                && (self.config.listen_port.is_some() || self.config.utp_port.is_some());
+            let port = self
+                .config
+                .utp_port
+                .unwrap_or(if self.config.listen_port.is_some() {
+                    claimed_port
+                } else {
+                    0
+                });
+            let bind_addr = SocketAddr::from(([0, 0, 0, 0], port));
+            let endpoint = crate::utp::UtpEndpoint::bind_with_config(
+                bind_addr,
+                self.config.utp_config.clone(),
+            )
+            .await
+            .map_err(|source| EngineError::Listen {
+                addr: bind_addr,
+                source,
+            })?;
+            if listen_utp {
+                tracing::info!(
+                    info_hash = %info_hash_hex,
+                    port = endpoint.local_addr().port(),
+                    "uTP 监听已启动"
+                );
+                let (tx, rx) = mpsc::unbounded_channel::<crate::utp::UtpStream>();
+                let accept_endpoint = endpoint.clone();
+                let accept_cancel = aux_cancel.clone();
+                tokio::spawn(async move {
+                    loop {
+                        tokio::select! {
+                            biased;
+                            _ = accept_cancel.cancelled() => break,
+                            accepted = accept_endpoint.accept() => match accepted {
+                                Ok(stream) => {
+                                    if tx.send(stream).is_err() {
+                                        break;
+                                    }
+                                }
+                                Err(_) => break,
+                            },
+                        }
+                    }
+                });
+                utp_accept_rx = Some(rx);
+            } else {
+                tracing::info!(
+                    info_hash = %info_hash_hex,
+                    port = endpoint.local_addr().port(),
+                    "uTP 已启用（仅出站）"
+                );
+            }
+            utp_endpoint = Some(endpoint);
+        }
 
         // ---- LSD 与端口映射（M20，默认关闭）：失败不影响下载 ----
         let mut lsd_peers_rx: Option<mpsc::UnboundedReceiver<Vec<SocketAddr>>> = None;
@@ -1153,6 +1233,7 @@ impl TorrentEngine {
                     let have_rx = have_tx.subscribe();
                     let event_tx = peer_event_tx.clone();
                     let cancel = cancel.clone();
+                    let utp_endpoint = utp_endpoint.clone();
                     tokio::spawn(async move {
                         crate::peer::conn::run_peer_task(
                             peer,
@@ -1160,6 +1241,7 @@ impl TorrentEngine {
                             metainfo,
                             own_peer_id,
                             config,
+                            utp_endpoint,
                             piece_cmd_tx,
                             have_rx,
                             directive_rx,
@@ -1241,6 +1323,50 @@ impl TorrentEngine {
                         }
                         // 入站通道关闭（共享监听路由被注销 / 监听任务结束）：不再轮询该分支。
                         None => accept_enabled = false,
+                    }
+                }
+                accepted = recv_utp_inbound(&mut utp_accept_rx) => {
+                    match accepted {
+                        Some(stream) => {
+                            let addr = stream.remote_addr();
+                            if inbound_peers.len() >= self.config.max_inbound_peers {
+                                tracing::debug!(info_hash = %info_hash_hex, peer = %addr, "入站 uTP 连接已达上限，拒绝");
+                                drop(stream);
+                            } else {
+                                let peer = next_peer_id;
+                                next_peer_id += 1;
+                                let (directive_tx, directive_rx) =
+                                    mpsc::unbounded_channel::<InboundDirective>();
+                                inbound_peers.insert(peer, directive_tx);
+                                let metainfo = Arc::clone(&self.metainfo);
+                                let own_peer_id = self.config.peer_id;
+                                let config = self.config.clone();
+                                let piece_cmd_tx = piece_cmd_tx.clone();
+                                let storage = Arc::clone(&self.storage);
+                                let have_rx = have_tx.subscribe();
+                                let event_tx = inbound_event_tx.clone();
+                                let progress = Arc::clone(&self.progress);
+                                let cancel = cancel.clone();
+                                tokio::spawn(async move {
+                                    crate::peer::conn::run_inbound_task(
+                                        peer,
+                                        InboundConnection::utp(stream, addr),
+                                        metainfo,
+                                        own_peer_id,
+                                        config,
+                                        piece_cmd_tx,
+                                        storage,
+                                        have_rx,
+                                        directive_rx,
+                                        event_tx,
+                                        progress,
+                                        cancel,
+                                    )
+                                    .await;
+                                });
+                            }
+                        }
+                        None => utp_accept_rx = None,
                     }
                 }
                 event = inbound_event_rx.recv() => {
@@ -1532,6 +1658,16 @@ async fn recv_dht_peers(
 }
 
 /// 等待 LSD 发现的 peer 列表；未启用 LSD（`rx` 为 `None`）时永远挂起。
+/// 等待下一条 uTP 入站连接；未启用 uTP 监听时永远挂起（供 `select!` 分支使用）。
+async fn recv_utp_inbound(
+    rx: &mut Option<mpsc::UnboundedReceiver<crate::utp::UtpStream>>,
+) -> Option<crate::utp::UtpStream> {
+    match rx {
+        Some(rx) => rx.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
 async fn recv_lsd_peers(
     rx: &mut Option<mpsc::UnboundedReceiver<Vec<SocketAddr>>>,
 ) -> Option<Vec<SocketAddr>> {
@@ -5627,5 +5763,101 @@ mod tests {
             .expect("做种退出超时")
             .expect("任务不应 panic");
         assert!(result.is_ok());
+    }
+
+    // ---------- M25：uTP（BEP 29） ----------
+
+    fn utp_test_config() -> crate::utp::UtpConfig {
+        crate::utp::UtpConfig {
+            initial_rto: Duration::from_millis(20),
+            min_rto: Duration::from_millis(10),
+            max_rto: Duration::from_millis(200),
+            connect_timeout: Duration::from_millis(300),
+            max_payload: 1000,
+            initial_cwnd: 4000,
+        }
+    }
+
+    #[tokio::test]
+    async fn utp_loopback_download_plaintext_and_forced_mse() {
+        let data = sample_data(40_000);
+        let meta = make_metainfo(16384, &data);
+        let seed_dir = tempfile::tempdir().expect("创建种子目录失败");
+        std::fs::write(seed_dir.path().join("file.bin"), &data).expect("写入预置文件失败");
+        let utp_port = pick_free_udp_port();
+        let mut seed_config = test_config(Vec::new());
+        // 不监听 TCP：只有 uTP 可连，确保下载确实走 uTP。
+        seed_config.listen_port = None;
+        seed_config.peer_id = [0x51; 20];
+        seed_config.seed_after_complete = true;
+        seed_config.utp_enabled = true;
+        seed_config.utp_port = Some(utp_port);
+        seed_config.utp_config = utp_test_config();
+        let seeder = TorrentEngine::new(meta.clone(), seed_dir.path(), seed_config)
+            .await
+            .expect("创建 uTP 做种引擎失败");
+        let seed_cancel = CancellationToken::new();
+        let seed_task_cancel = seed_cancel.clone();
+        let seed_task = tokio::spawn(async move { seeder.run(seed_task_cancel).await });
+        // 等待 uTP 端点绑定完成（本地回环，SYN 重传也会兜底）。
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        let peer_addr: SocketAddr = ([127, 0, 0, 1], utp_port).into();
+        for policy in [EncryptionPolicy::Disabled, EncryptionPolicy::Forced] {
+            let leech_dir = tempfile::tempdir().expect("创建下载目录失败");
+            let mut leech_config = test_config(vec![peer_addr]);
+            leech_config.utp_enabled = true;
+            leech_config.utp_config = utp_test_config();
+            leech_config.encryption = policy;
+            let result = tokio::time::timeout(
+                Duration::from_secs(10),
+                run_engine(meta.clone(), leech_dir.path(), leech_config),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("policy={policy:?} uTP 下载超时"))
+            .unwrap_or_else(|err| panic!("policy={policy:?} uTP 下载失败：{err:?}"));
+            assert_eq!(result.downloaded_pieces, 3);
+            assert_eq!(
+                std::fs::read(leech_dir.path().join("file.bin")).expect("读回文件失败"),
+                data,
+                "policy={policy:?}"
+            );
+        }
+
+        seed_cancel.cancel();
+        let result = tokio::time::timeout(Duration::from_secs(5), seed_task)
+            .await
+            .expect("做种退出超时")
+            .expect("做种任务不应 panic");
+        assert!(result.is_ok());
+    }
+
+    #[tokio::test]
+    async fn utp_connect_falls_back_to_tcp_peer() {
+        let data = sample_data(40_000);
+        let meta = make_metainfo(16384, &data);
+        let (tcp_addr, stats) = spawn_mock_seeder(
+            meta.clone(),
+            Arc::new(data.clone()),
+            MockBehavior::default(),
+        )
+        .await;
+        let dir = tempfile::tempdir().expect("创建临时目录失败");
+        let mut config = test_config(vec![tcp_addr]);
+        config.utp_enabled = true;
+        config.utp_config = utp_test_config();
+        let result = tokio::time::timeout(
+            Duration::from_secs(10),
+            run_engine(meta, dir.path(), config),
+        )
+        .await
+        .expect("uTP 失败回退 TCP 下载超时")
+        .expect("uTP 无响应对端时应回退 TCP 完成下载");
+        assert_eq!(result.downloaded_pieces, 3);
+        assert_eq!(
+            std::fs::read(dir.path().join("file.bin")).expect("读回文件失败"),
+            data
+        );
+        assert!(!stats.lock().expect("锁").requests.is_empty());
     }
 }

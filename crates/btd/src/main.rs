@@ -179,6 +179,12 @@ struct DownloadArgs {
     /// 出站 MSE/PE 加密策略（M24）：disabled（默认）/enabled（尽力，失败回退明文）/forced（强制）
     #[arg(long, value_name = "POLICY", value_enum, default_value = "disabled")]
     encrypt: EncryptArg,
+    /// 启用 uTP（M25，BEP 29）：出站优先 uTP（失败回退 TCP），监听时同时绑定 UDP uTP 端口
+    #[arg(long)]
+    utp: bool,
+    /// uTP UDP 监听端口（默认与 --port 同号；0 由系统分配随机端口；需与 --utp 同时使用）
+    #[arg(long, value_name = "PORT", requires = "utp")]
+    utp_port: Option<u16>,
     /// 启用 DHT（BEP 5）的 UDP 监听端口（0 表示由系统分配随机端口）
     #[arg(long)]
     dht_port: Option<u16>,
@@ -447,6 +453,8 @@ fn cmd_download(args: &DownloadArgs) -> Result<()> {
             proxy
         }),
         encryption: args.encrypt.into(),
+        utp_enabled: args.utp,
+        utp_port: args.utp_port,
         rate_limits: RateLimitHandles {
             download: (args.max_down > 0).then(|| Arc::new(RateLimiter::new(args.max_down))),
             upload: (args.max_up > 0).then(|| Arc::new(RateLimiter::new(args.max_up))),

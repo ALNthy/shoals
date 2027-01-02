@@ -7,11 +7,14 @@
 //!   入站同时接受明文与 MSE 加密连接。
 
 use std::collections::HashMap;
+use std::io;
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
-use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio::time::{Instant, timeout};
@@ -29,6 +32,7 @@ use crate::peer::handshake::{self, Handshake, HandshakeError};
 use crate::peer::message::{self, Message, MessageError};
 use crate::piece::{BlockRequest, PeerId};
 use crate::storage::Storage;
+use crate::utp::UtpEndpoint;
 
 /// probe 参数。
 #[derive(Debug, Clone)]
@@ -90,6 +94,69 @@ pub enum ProbeError {
     /// 消息层协议错误（长度超限、结构长度不符、读 IO 错误等）。
     #[error("协议错误：{0}")]
     Protocol(#[from] MessageError),
+}
+
+/// peer 连接的底层传输流（M25：TCP 与 uTP 并存）。
+///
+/// 对上层握手、MSE 与消息编解码只暴露统一的 `AsyncRead + AsyncWrite`：TCP 走现有字节流，
+/// uTP 走 `utp::UtpStream`（UDP 上的可靠有序流）。
+pub enum PeerIo {
+    /// TCP 连接（直连或 SOCKS5 代理隧道）。
+    Tcp(TcpStream),
+    /// uTP 连接（UDP，BEP 29）。
+    Utp(crate::utp::UtpStream),
+}
+
+impl From<TcpStream> for PeerIo {
+    fn from(stream: TcpStream) -> Self {
+        Self::Tcp(stream)
+    }
+}
+
+impl From<crate::utp::UtpStream> for PeerIo {
+    fn from(stream: crate::utp::UtpStream) -> Self {
+        Self::Utp(stream)
+    }
+}
+
+impl AsyncRead for PeerIo {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Tcp(stream) => Pin::new(stream).poll_read(cx, buf),
+            Self::Utp(stream) => Pin::new(stream).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for PeerIo {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        data: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        match self.get_mut() {
+            Self::Tcp(stream) => Pin::new(stream).poll_write(cx, data),
+            Self::Utp(stream) => Pin::new(stream).poll_write(cx, data),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Tcp(stream) => Pin::new(stream).poll_flush(cx),
+            Self::Utp(stream) => Pin::new(stream).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Tcp(stream) => Pin::new(stream).poll_shutdown(cx),
+            Self::Utp(stream) => Pin::new(stream).poll_shutdown(cx),
+        }
+    }
 }
 
 /// 单连接探测：连接 → 发握手 → 读握手 → 收集消息。
@@ -193,6 +260,46 @@ async fn send_peer_message<W: AsyncWrite + Unpin>(
     }
 }
 
+/// 建立出站 peer 传输流：M25 启用 uTP 且未使用 SOCKS5 时优先 uTP，失败/超时回退 TCP；
+/// SOCKS5（TCP 代理）路径直接走 TCP。
+async fn connect_peer_transport(
+    addr: SocketAddr,
+    config: &EngineConfig,
+    utp: Option<&UtpEndpoint>,
+) -> Result<PeerIo, String> {
+    if config.socks5.is_none() && !addr.is_ipv6() {
+        if let Some(endpoint) = utp {
+            match timeout(config.connect_timeout, endpoint.connect(addr)).await {
+                Ok(Ok(stream)) => {
+                    return Ok(PeerIo::Utp(stream));
+                }
+                Ok(Err(err)) => {
+                    tracing::debug!(peer = %addr, error = %err, "uTP 连接失败，回退 TCP");
+                }
+                Err(_) => {
+                    tracing::debug!(peer = %addr, "uTP 连接超时，回退 TCP");
+                }
+            }
+        }
+    }
+    let connect_result = timeout(config.connect_timeout, async {
+        match &config.socks5 {
+            Some(proxy) => crate::socks5::connect(proxy, addr, config.connect_timeout)
+                .await
+                .map_err(|err| err.to_string()),
+            None => TcpStream::connect(addr)
+                .await
+                .map_err(|err| err.to_string()),
+        }
+    })
+    .await;
+    match connect_result {
+        Ok(Ok(stream)) => Ok(PeerIo::Tcp(stream)),
+        Ok(Err(err)) => Err(err),
+        Err(_) => Err("连接超时".to_string()),
+    }
+}
+
 /// 下载用的每连接任务入口（M5 多 peer）。
 ///
 /// 负责连接、握手、消息状态机与流水线，通过通道与 PieceManager actor 和引擎主循环协作；
@@ -204,6 +311,7 @@ pub(crate) async fn run_peer_task(
     metainfo: Arc<Metainfo>,
     own_peer_id: [u8; 20],
     config: EngineConfig,
+    utp: Option<UtpEndpoint>,
     piece_cmd_tx: mpsc::Sender<PieceCommand>,
     have_rx: broadcast::Receiver<u32>,
     directive_rx: mpsc::UnboundedReceiver<PeerDirective>,
@@ -216,6 +324,7 @@ pub(crate) async fn run_peer_task(
         &metainfo,
         own_peer_id,
         &config,
+        utp.as_ref(),
         &piece_cmd_tx,
         have_rx,
         directive_rx,
@@ -234,6 +343,7 @@ async fn run_peer_session(
     metainfo: &Metainfo,
     own_peer_id: [u8; 20],
     config: &EngineConfig,
+    utp: Option<&UtpEndpoint>,
     piece_cmd_tx: &mpsc::Sender<PieceCommand>,
     mut have_rx: broadcast::Receiver<u32>,
     mut directive_rx: mpsc::UnboundedReceiver<PeerDirective>,
@@ -261,22 +371,12 @@ async fn run_peer_session(
         result = async {
             let mut use_mse = policy != EncryptionPolicy::Disabled;
             loop {
-                let connect_result = timeout(config.connect_timeout, async {
-                    match &config.socks5 {
-                        Some(proxy) => crate::socks5::connect(proxy, addr, config.connect_timeout)
-                            .await
-                            .map_err(|err| err.to_string()),
-                        None => TcpStream::connect(addr).await.map_err(|err| err.to_string()),
-                    }
-                })
-                .await;
-                let mut stream = match connect_result {
-                    Ok(Ok(stream)) => stream,
-                    Ok(Err(err)) => {
+                let mut stream = match connect_peer_transport(addr, config, utp).await {
+                    Ok(stream) => stream,
+                    Err(err) => {
                         tracing::debug!(peer = %addr, error = %err, "连接 peer 失败");
                         return Err(());
                     }
-                    Err(_) => return Err(()),
                 };
                 let attempt = timeout(config.handshake_timeout, async {
                     if use_mse {
@@ -340,7 +440,7 @@ async fn run_peer_session(
         ..
     } = negotiated;
     let remote_fast = remote_handshake.supports_fast();
-    let (read_half, write_half) = stream.into_split();
+    let (read_half, write_half) = tokio::io::split(stream);
     let mut reader = Rc4Reader::new(read_half, recv, leftover);
     let mut writer = Rc4Writer::new(write_half, send);
 
@@ -781,7 +881,7 @@ pub(crate) async fn run_inbound_task(
         ..
     } = negotiated;
     let remote_fast = remote_handshake.supports_fast();
-    let (read_half, write_half) = stream.into_split();
+    let (read_half, write_half) = tokio::io::split(stream);
     let mut reader = Rc4Reader::new(read_half, recv, leftover);
     let mut writer = Rc4Writer::new(write_half, send);
 

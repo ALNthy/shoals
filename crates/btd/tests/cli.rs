@@ -1039,6 +1039,8 @@ fn download_help_lists_rate_limit_flags() {
         "--socks5-user",
         "--socks5-password",
         "--encrypt",
+        "--utp",
+        "--utp-port",
     ] {
         assert!(
             stdout.contains(flag),
@@ -1852,5 +1854,118 @@ fn invalid_encrypt_policy_is_usage_error() {
     assert!(
         stderr.contains("sometimes"),
         "stderr 应指出非法值：{stderr}"
+    );
+}
+
+// ---------- M25：uTP（BEP 29） ----------
+
+#[test]
+fn download_two_processes_over_utp_only() {
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    let data = sample_data(40_000);
+    let torrent = build_real_torrent("utp.bin", &data, 16384);
+    let dir = tempfile::tempdir().expect("创建临时目录失败");
+    let seed_dir = dir.path().join("seed");
+    let out_dir = dir.path().join("out");
+    std::fs::create_dir_all(&seed_dir).expect("创建种子目录失败");
+    std::fs::write(seed_dir.join("utp.bin"), &data).expect("写入预置文件失败");
+    let torrent_path = write_torrent(&dir, "utp.torrent", &torrent);
+    let utp_port = {
+        let socket = std::net::UdpSocket::bind(("127.0.0.1", 0)).expect("绑定空闲 UDP 端口失败");
+        socket.local_addr().expect("地址").port()
+    };
+
+    // 做种端只把 uTP 监听在固定端口（--port 0 使 TCP 端口随机，不可能是 utp_port），
+    // 下载端只能通过 uTP 连接。
+    let mut child = Command::new(env!("CARGO_BIN_EXE_btd"))
+        .args([
+            "download",
+            &torrent_path,
+            "--out",
+            seed_dir.to_str().expect("路径应为 UTF-8"),
+            "--port",
+            "0",
+            "--seed",
+            "--utp",
+            "--utp-port",
+            &utp_port.to_string(),
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("启动 uTP 做种进程失败");
+    let stderr = child.stderr.take().expect("应捕获 stderr");
+    let (line_tx, line_rx) = mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        let reader = BufReader::new(stderr);
+        for line in reader.lines().map_while(Result::ok) {
+            if line_tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut ready = false;
+    while Instant::now() < deadline && !ready {
+        match line_rx.recv_timeout(Duration::from_millis(200)) {
+            Ok(line) if line.contains("uTP 监听已启动") => {
+                assert!(
+                    line.contains(&format!("port={utp_port}")),
+                    "uTP 日志应包含端口：{line}"
+                );
+                ready = true;
+            }
+            Ok(_) => {}
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    assert!(ready, "未在 10 秒内看到 uTP 监听日志");
+
+    let out_text = out_dir.to_str().expect("路径应为 UTF-8");
+    let (code, stdout, stderr) = run(&[
+        "download",
+        &torrent_path,
+        "--out",
+        out_text,
+        "--port",
+        "0",
+        "--peer",
+        &format!("127.0.0.1:{utp_port}"),
+        "--utp",
+    ]);
+    let _ = child.kill();
+    let _ = child.wait();
+    assert_eq!(code, Some(0), "uTP 回环下载应成功，stderr：\n{stderr}");
+    assert_eq!(
+        std::fs::read(out_dir.join("utp.bin")).expect("应生成 utp.bin"),
+        data
+    );
+    assert_eq!(
+        stdout,
+        format!("Downloaded utp.bin (40000 bytes, 3 pieces) to {out_text}\n")
+    );
+}
+
+#[test]
+fn utp_port_without_utp_is_usage_error() {
+    let dir = tempfile::tempdir().expect("创建临时目录失败");
+    let out = dir.path().to_str().expect("路径应为 UTF-8");
+    let (code, _, stderr) = run(&[
+        "download",
+        "missing.torrent",
+        "--out",
+        out,
+        "--utp-port",
+        "6881",
+    ]);
+    assert_eq!(code, Some(2), "--utp-port 需配合 --utp：{stderr}");
+    assert!(
+        stderr.contains("--utp"),
+        "stderr 应提示缺少 --utp：{stderr}"
     );
 }

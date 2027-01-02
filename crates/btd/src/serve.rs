@@ -815,7 +815,7 @@ async fn dispatch_inbound(mut stream: TcpStream, addr: SocketAddr, router: Inbou
     match router.route_by_req2(&req2) {
         Some((info_hash, tx)) => {
             let conn = InboundConnection {
-                stream,
+                stream: btd_core::peer::conn::PeerIo::Tcp(stream),
                 addr,
                 mse: Some(InboundMse {
                     responder,
