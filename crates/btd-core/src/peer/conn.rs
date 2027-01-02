@@ -238,13 +238,26 @@ async fn run_peer_session(
     // 1. 连接与握手（失败计入连接退避，不发 Connected 事件）。
     // 取消（暂停/移除/关闭）时立即中断连接与握手并关闭套接字：否则沉默的对端会一直占着
     // 连接直到 connect/handshake 超时，暂停后仍有残留连接与流量。
-    let stream = tokio::select! {
+    // M22：配置了 SOCKS5 时 TCP 连接经代理（CONNECT），否则直连。
+    let connect_result = tokio::select! {
         biased;
         _ = cancel.cancelled() => return PeerCloseKind::DialFailed,
-        result = timeout(config.connect_timeout, TcpStream::connect(addr)) => match result {
-            Ok(Ok(stream)) => stream,
-            _ => return PeerCloseKind::DialFailed,
-        },
+        result = timeout(config.connect_timeout, async {
+            match &config.socks5 {
+                Some(proxy) => crate::socks5::connect(proxy, addr, config.connect_timeout)
+                    .await
+                    .map_err(|err| err.to_string()),
+                None => TcpStream::connect(addr).await.map_err(|err| err.to_string()),
+            }
+        }) => result,
+    };
+    let stream = match connect_result {
+        Ok(Ok(stream)) => stream,
+        Ok(Err(err)) => {
+            tracing::debug!(peer = %addr, error = %err, "连接 peer 失败");
+            return PeerCloseKind::DialFailed;
+        }
+        Err(_) => return PeerCloseKind::DialFailed,
     };
     let (mut reader, mut writer) = stream.into_split();
     let handshake_result = tokio::select! {

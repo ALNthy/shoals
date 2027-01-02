@@ -62,6 +62,7 @@ pub(crate) async fn run_web_seed(
     piece_cmd_tx: mpsc::Sender<PieceCommand>,
     mut have_rx: broadcast::Receiver<u32>,
     timeout: Duration,
+    socks5: Option<crate::socks5::Socks5Proxy>,
     cancel: CancellationToken,
 ) {
     let mut sources: Vec<SeedSource> = urls
@@ -80,7 +81,9 @@ pub(crate) async fn run_web_seed(
     if sources.is_empty() {
         return;
     }
-    let Ok(client) = crate::tracker::build_http_client(crate::CONNECT_TIMEOUT) else {
+    let Ok(client) =
+        crate::tracker::build_http_client_with_proxy(crate::CONNECT_TIMEOUT, socks5.as_ref())
+    else {
         return;
     };
     let peer = WEB_SEED_PEER_ID;

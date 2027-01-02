@@ -1035,6 +1035,9 @@ fn download_help_lists_rate_limit_flags() {
         "--lsd",
         "--portmap",
         "--portmap-gateway",
+        "--socks5",
+        "--socks5-user",
+        "--socks5-password",
     ] {
         assert!(
             stdout.contains(flag),
@@ -1055,6 +1058,9 @@ fn serve_help_lists_rate_limit_flags() {
         "--ipv4-only",
         "--announce-ip",
         "--announce-port",
+        "--socks5",
+        "--socks5-user",
+        "--socks5-password",
     ] {
         assert!(
             stdout.contains(flag),
@@ -1531,4 +1537,30 @@ fn download_two_processes_interoperate_via_dht_only() {
         std::fs::read(leech_dir.join("dht.bin")).expect("读回下载文件失败"),
         data
     );
+}
+
+#[test]
+fn socks5_credentials_require_pair() {
+    let (code, _, stderr) = run(&[
+        "download",
+        "missing.torrent",
+        "--socks5",
+        "127.0.0.1:1080",
+        "--socks5-user",
+        "u",
+    ]);
+    assert_eq!(
+        code,
+        Some(2),
+        "缺少 --socks5-password 应为用法错误：{stderr}"
+    );
+    assert!(stderr.contains("--socks5-password"), "{stderr}");
+
+    let (code, _, stderr) = run(&["serve", "--socks5-user", "u"]);
+    assert_eq!(
+        code,
+        Some(2),
+        "未给 --socks5 时凭据参数应为用法错误：{stderr}"
+    );
+    assert!(stderr.contains("--socks5"), "{stderr}");
 }

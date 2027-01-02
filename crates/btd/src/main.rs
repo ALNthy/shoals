@@ -146,6 +146,15 @@ struct DownloadArgs {
     /// NAT-PMP 网关地址（默认 192.168.1.1:5351）
     #[arg(long, value_name = "ADDR")]
     portmap_gateway: Option<SocketAddr>,
+    /// 出站 SOCKS5 代理地址（peer 连接与 HTTP(S) tracker/web seed 经代理；UDP tracker 跳过）
+    #[arg(long, value_name = "ADDR")]
+    socks5: Option<SocketAddr>,
+    /// SOCKS5 用户名（需与 --socks5-password 同时给出）
+    #[arg(long, requires_all = ["socks5", "socks5_password"])]
+    socks5_user: Option<String>,
+    /// SOCKS5 密码（需与 --socks5-user 同时给出）
+    #[arg(long, requires_all = ["socks5", "socks5_user"])]
+    socks5_password: Option<String>,
     /// 启用 DHT（BEP 5）的 UDP 监听端口（0 表示由系统分配随机端口）
     #[arg(long)]
     dht_port: Option<u16>,
@@ -404,6 +413,13 @@ fn cmd_download(args: &DownloadArgs) -> Result<()> {
                 SocketAddr::from(([192, 168, 1, 1], btd_core::portmap::NATPMP_PORT))
             });
             btd_core::portmap::PortMapConfig::new(0, gateway)
+        }),
+        socks5: args.socks5.map(|addr| {
+            let mut proxy = btd_core::socks5::Socks5Proxy::new(addr);
+            if let (Some(user), Some(pass)) = (&args.socks5_user, &args.socks5_password) {
+                proxy = proxy.with_credentials(user.clone(), pass.clone());
+            }
+            proxy
         }),
         rate_limits: RateLimitHandles {
             download: (args.max_down > 0).then(|| Arc::new(RateLimiter::new(args.max_down))),

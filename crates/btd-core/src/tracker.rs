@@ -363,12 +363,24 @@ pub fn generate_peer_id() -> [u8; 20] {
 ///
 /// 多个 announce 可复用同一个客户端；单次请求的总超时在 [`announce`] 中按 `--timeout` 设置。
 pub fn build_http_client(connect_timeout: Duration) -> Result<reqwest::Client, TrackerError> {
-    reqwest::Client::builder()
+    build_http_client_with_proxy(connect_timeout, None)
+}
+
+/// 构造 HTTP 客户端（M22）：可选经 SOCKS5 代理（`socks5h://`，DNS 由代理解析）。
+///
+/// 未给出代理时与 [`build_http_client`] 完全等价。
+pub fn build_http_client_with_proxy(
+    connect_timeout: Duration,
+    proxy: Option<&crate::socks5::Socks5Proxy>,
+) -> Result<reqwest::Client, TrackerError> {
+    let mut builder = reqwest::Client::builder()
         .user_agent(concat!("btd/", env!("CARGO_PKG_VERSION")))
         .connect_timeout(connect_timeout)
-        .redirect(reqwest::redirect::Policy::limited(MAX_REDIRECTS))
-        .build()
-        .map_err(TrackerError::http)
+        .redirect(reqwest::redirect::Policy::limited(MAX_REDIRECTS));
+    if let Some(proxy) = proxy {
+        builder = builder.proxy(reqwest::Proxy::all(proxy.url()).map_err(TrackerError::http)?);
+    }
+    builder.build().map_err(TrackerError::http)
 }
 
 /// 向单个 http(s) tracker 发起一次 announce（HTTP GET）并解析响应。

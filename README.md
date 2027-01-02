@@ -29,12 +29,12 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo run -p btd -- --help
 ```
 
-子命令：`info`、`peers`、`probe`、`download`（多 peer、多文件、续传、入站与做种、magnet、DHT/UDP tracker/PEX、文件选择/优先级/顺序下载、限速、多 tracker tier、IPv6、Fast 扩展、LSD、端口映射、web seed）、`serve`（本地守护进程 + HTTP API + Web）——均已实现。
+子命令：`info`、`peers`、`probe`、`download`（多 peer、多文件、续传、入站与做种、magnet、DHT/UDP tracker/PEX、文件选择/优先级/顺序下载、限速、多 tracker tier、IPv6、Fast 扩展、LSD、端口映射、web seed、SOCKS5 代理）、`serve`（本地守护进程 + HTTP API + Web）——均已实现。
 
 下载（M5：多 peer、多文件、续传；M8：入站监听与做种；M9：magnet；M10：DHT/UDP tracker/PEX；M12：多 tracker tier（BEP 12）、`--tracker` 追加；M13：`--sequential` 顺序下载）：
 
 ```bash
-cargo run -p btd -- download <torrent|magnet> --out <dir> [--peer 127.0.0.1:6881 ...] [--port 6881] [--seed] [--sequential] [--max-down <B/s>] [--max-up <B/s>] [--tracker <URL> ...] [--ipv4-only] [--announce-ip <IP>] [--announce-port <PORT>] [--lsd] [--portmap] [--portmap-gateway <ADDR>] [--dht-port <port>] [--dht-bootstrap <addr> ...]
+cargo run -p btd -- download <torrent|magnet> --out <dir> [--peer 127.0.0.1:6881 ...] [--port 6881] [--seed] [--sequential] [--max-down <B/s>] [--max-up <B/s>] [--tracker <URL> ...] [--ipv4-only] [--announce-ip <IP>] [--announce-port <PORT>] [--lsd] [--portmap] [--portmap-gateway <ADDR>] [--dht-port <port>] [--dht-bootstrap <addr> ...] [--socks5 <ADDR>] [--socks5-user <USER> --socks5-password <PASS>]
 ```
 
 - `<torrent>` 也可以是 `magnet:?xt=urn:btih:<40 位 hex 或 32 位 base32>[&tr=...][&dn=...]`（M9）：先通过 BEP 10 扩展握手 + BEP 9 `ut_metadata` 从 `--peer` 或 tracker 返回的 peer 拉取 info 原始字节（16 KiB 分块；拼接后 SHA-1 必须等于 `btih`，错误 metadata 被拒绝并尝试下一个 peer），成功后把重建的 `.torrent` 保存到 `<out>/<name>.torrent`，再走与普通 `.torrent` 相同的下载/做种流程；`dn` 仅作展示，v2（`btmh`）不支持；
@@ -51,6 +51,7 @@ cargo run -p btd -- download <torrent|magnet> --out <dir> [--peer 127.0.0.1:6881
 - 端口映射（M20）：`--portmap` 启用 NAT-PMP（`--portmap-gateway` 默认 `192.168.1.1:5351`）与 UPnP IGD 的 TCP 映射（获取、半租期续期、退出/取消时释放/删除）；默认关闭，失败不影响下载；
 - DHT（M10，BEP 5）：`--dht-port <port>`（`0` 随机）或 `--dht-bootstrap <addr>`（可重复）任一给出即启用；UDP 监听端口记录在日志字段 `dht_port` 中；自动周期 `get_peers`/`announce_peer`，发现的 peer 加入候选（启用 DHT 时即使 tracker 都失败也不会因无候选立即报 `NoPeers`）；简化实现：仅 IPv4；默认通告地址为本机 BT 监听端口的 `127.0.0.1`（可用 `--announce-ip`/`--announce-port` 覆盖，DHT 仍仅 IPv4）；
 - web seed（M21，BEP 19）：自动使用 torrent 的 `url-list`（http/https）作为 HTTP Range 下载源，与 peer 共享 picker/租约/SHA-1 校验不变量（不重复下载同一 piece）；多源轮换、单源连续失败退避（200ms 起、5s 封顶）并 3 次失败禁用，源错误/慢速/截断时回退真实 peer，全部源禁用后退出；
+- SOCKS5 代理（M22）：`--socks5 <ADDR>` 让出站 peer 连接、HTTP(S) tracker 与 web seed 经代理（`--socks5-user`/`--socks5-password` 可选且需成对，RFC 1929 认证；HTTP 使用 `socks5h://` 由代理解析域名）；启用后 `udp://` tracker 被跳过、DHT 仅显式配置时直连，LSD/端口映射/入站连接不代理；
 - UDP tracker（M10，BEP 15）：tracker URL 支持 `udp://host:port/announce`（connect + announce，超时重试 3 次，错误包按失败处理）；
 - Fast 扩展（M19，BEP 6）：握手声明 fast 位；支持 `HaveAll`/`HaveNone`（全拥有/全无时替代 bitfield）、`SuggestPiece`/`AllowedFast` 解码忽略、`RejectRequest`（被拒绝的块退回重排，租约到期前不再向同一 peer 重试同一块，避免死循环）；
 - PEX（M10，BEP 11）：出站连接默认置扩展位并发送只声明 `ut_pex` 的 BEP 10 扩展握手，收到对端 PEX 的 `added` 列表即加入候选并拨号；默认每 60s 把已知未拉黑候选（排除对端自身）发送给声明了 `ut_pex` 的对端；
@@ -59,7 +60,7 @@ cargo run -p btd -- download <torrent|magnet> --out <dir> [--peer 127.0.0.1:6881
 ## 守护进程与 HTTP API（serve）
 
 ```bash
-cargo run -p btd -- serve --port 3030 --listen-port 6881 --out <dir> [--no-seed] [--max-down <B/s>] [--max-up <B/s>] [--max-active-downloads N] [--max-active-seeds N] [--ipv4-only] [--announce-ip <IP>] [--announce-port <PORT>]
+cargo run -p btd -- serve --port 3030 --listen-port 6881 --out <dir> [--no-seed] [--max-down <B/s>] [--max-up <B/s>] [--max-active-downloads N] [--max-active-seeds N] [--ipv4-only] [--announce-ip <IP>] [--announce-port <PORT>] [--socks5 <ADDR>] [--socks5-user <USER> --socks5-password <PASS>]
 ```
 
 - HTTP 只监听 `127.0.0.1`（默认端口 3030；`--port 0` 由系统分配）；`--out` 为默认下载目录；同时托管 `web/dist` 静态资源（未知路径回退 `index.html`）。启动时 stderr 打印 `listening on http://127.0.0.1:<port>` 与 `bt listening on 0.0.0.0:<port>`。
@@ -117,13 +118,14 @@ cargo test -p btd --test rqbit_interop -- --ignored --test-threads=1
 
 ## 已知限制
 
-> 面向使用者的摘要；完整语义与验收口径以 `docs/plan.md` §6 M11–M20 任务单的「已知限制」与 §9 路线图为准。
+> 面向使用者的摘要；完整语义与验收口径以 `docs/plan.md` §6 M11–M22 任务单的「已知限制」与 §9 路线图为准。
 
-- **尚未实现（路线图）**：SOCKS5 代理、v2/hybrid（BEP 52）、MSE、uTP、配置与会话持久化、远程访问与鉴权、fuzz、发布产物等见 `docs/plan.md` §9。
+- **尚未实现（路线图）**：v2/hybrid（BEP 52）、MSE、uTP、配置与会话持久化、远程访问与鉴权、fuzz、发布产物等见 `docs/plan.md` §9。
 - **守护进程与状态**：重启 `btd serve` 不保留任何状态（torrent 列表、文件选择、暂停/排队、限速、队列与全局设置均在内存中，M27 持久化）；`btd serve` 未暴露 `--lsd`/`--portmap` 开关；暂停/删除等待任务结束最多 5s，tracker `stopped` 最长 20s 在后台收尾；暂停做种/恢复会重校验并再次广播 `completed`。
 - **文件选择/优先级/顺序**：跨文件边界 piece 会向 `Skip` 文件写入边界字节（纯 `Skip` 文件不创建）；`high` 优先级仅 core/API 可用（Web 只有 normal/skip 勾选，CLI 无文件选择参数）；`--sequential` 仅 `btd download`；选择变更会取消并重启任务，`error` 状态更新返回 409；serve 的 `progress` 以选中 piece 覆盖字节为分母，`total_bytes` 仍是整个 torrent 大小。
 - **限速、队列与断点缓存**：限速单位为字节/秒（Web 用 KB/s 取整）；上传限速只作用于入站做种，协议控制帧与 magnet 元数据交换不计费，动态调整最多 50ms 生效；队列并发上限默认 0 = 不限；fastresume 无法检测「大小与 mtime 均未变化」的替换，缓存文件位于输出目录（M27 统一到状态目录），每个 piece 落盘后额外一次小文件原子写；限速吞吐测试为真实计时 ±15%，极端负载下 CI 可能抖动。
 - **web seed**：仅 `http://`/`https://` 源，不校验 `Content-Range`/ETag/If-Range；`200`（源忽略 Range）会读取完整响应体再切片；单任务在途块上限 4，所有源共享同一伪 peer 身份；源失败退避期间仍持有其 piece 租约，真实 peer 需等源被禁用或租约到期后接手。
+- **SOCKS5 代理**：仅 TCP CONNECT（无 UDP ASSOCIATE/BIND），启用后 `udp://` tracker 被静默跳过；DHT 仅显式配置时直连、不经代理；LSD/端口映射/入站连接不代理；peer 目标不做本地域名解析；凭据仅支持 RFC 1929 1–255 字节；代理建连失败按普通连接失败重试（debug 日志）；`--socks5-password` 会出现在进程命令行中。
 - **协议细节**：多 tracker tier 层内为顺序轮换（非随机洗牌），`--tracker` 每项为独立新层，周期阶段全部失败会退避重试而非退出；DHT 仅 IPv4（BEP 32 后置）、默认通告 `127.0.0.1`（用 `--announce-ip` 覆盖）、节点状态不持久化；PEX 仅 IPv4；LSD 未发下线通告且组播 6771 未设 `SO_REUSEADDR`（同机多实例可能冲突，仅日志）；NAT-PMP 不查外部地址且仅 TCP，UPnP 为简化实现（仅 IPv4 IGD 基本映射，未在真实路由器验证）；Fast 的 `SuggestPiece`/`AllowedFast` 仅解码忽略、`reject` 记录随租约到期清除；magnet 仅 v1 `btih`（不支持 v2 `btmh`）；不支持非 UTF-8 `encoding`、`total_length == 0` 拒绝；Windows 长路径（>260）为已知限制。
 - **Web 与测试**：Web 无浏览器 E2E（仅 `vue-tsc` + build 与 serve API 测试），无 `high` 优先级控件、搜索/排序、peers/trackers 详情、深色主题/i18n；`web/dist` 未内嵌进二进制（需从工作目录托管）；rqbit 互通 7 项为 `#[ignore]` 手动测试；尚无 fuzz、`cargo audit`、性能基准与 24h soak。
 

@@ -71,7 +71,7 @@
 | M9 | magnet（BEP 9/10） | 2–3 天 | 仅验收标准 |
 | M10 | DHT + UDP tracker + PEX | 4–6 天 | 仅验收标准 |
 
-> 实现状态（2027-01-01）：M0–M10 已全部实现并通过 v0.5 验收（`cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`、`web` 的 `vue-tsc --noEmit` + `npm run build`、ignored 的 rqbit 互通测试 6 项全部通过）；2027-01-01 M11（pause/resume）、M12（守护进程做种，含 `--no-seed`）、M13（文件选择/优先级/顺序下载）、M14（限速）、M15（队列与并发上限）、M16（多 tracker tier）、M17（断点缓存 fastresume）、M18（IPv6 与通告地址）、M19（Fast 扩展）、M20（LSD 与端口映射）、M21（web seed）已完成并通过验收（同上命令 + rqbit 互通 7 项；v0.6 已完成，v0.7 进行中（M18–M21 已完成））；后续规划见 §9 路线图（v0.6–v1.0）。
+> 实现状态（2027-01-02）：M0–M10 已全部实现并通过 v0.5 验收（`cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`、`web` 的 `vue-tsc --noEmit` + `npm run build`、ignored 的 rqbit 互通测试 6 项全部通过）；2027-01-01 M11（pause/resume）、M12（守护进程做种，含 `--no-seed`）、M13（文件选择/优先级/顺序下载）、M14（限速）、M15（队列与并发上限）、M16（多 tracker tier）、M17（断点缓存 fastresume）、M18（IPv6 与通告地址）、M19（Fast 扩展）、M20（LSD 与端口映射）、M21（web seed）、2027-01-02 M22（SOCKS5 代理）已完成并通过验收（同上命令 + rqbit 互通 7 项；v0.6 与 v0.7 已完成）；后续规划见 §9 路线图（v0.6–v1.0）。
 
 估算假设：熟悉 Rust、每天 4–6 小时、含测试；仅作相对参考。
 
@@ -654,6 +654,16 @@ Have: 0-1
 - 已知限制（权威记录）：仅 `http://`/`https://` 源；不校验 `Content-Range`/ETag/If-Range；`200` 整文件切片会读取完整响应体；所有源共享同一个伪 peer 身份（单任务在途上限 4，未按源单独限流）；web seed 失败退避期间持有 piece 租约（真实 peer 需等待全部源禁用/租约到期后接手）。
 - 验收命令：`cargo fmt --all --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo test --workspace`；`cd web && npm ci && npm run typecheck && npm run build`；`cargo test -p btd --test rqbit_interop -- --ignored --test-threads=1`。
 
+### M22 任务单：SOCKS5 代理（v0.7）
+
+- 新增 `btd_core::socks5`：`Socks5Proxy`（`addr` + 可选 `username`/`password`；`url()` 生成 `socks5h://` URL，凭据 percent-encode）；自实现 RFC 1928 CONNECT（仅 TCP，目标地址 IPv4/IPv6，解析 IPv4/IPv6/域名 atyp 回复并校验）与 RFC 1929 用户名密码认证；`Socks5Error` 枚举（Io/Timeout/Protocol/NoAcceptableMethod/AuthenticationRequired/AuthenticationFailed(u8)/Reply(u8)）；整次建连受 `timeout` 约束。
+- 依赖：`btd-core` 的 `reqwest` 增加 `socks` feature（内部自带代理实现，不新增 crate 依赖）。
+- 出站路径：peer 拨号经 `socks5::connect`（受 `connect_timeout` 约束，取消立即返回 `DialFailed`）；HTTP(S) tracker 与 web seed 使用 `build_http_client_with_proxy` 的 `socks5h://` 代理 URL（域名由代理解析）；UDP tracker 在启用 SOCKS5 时从 `tracker_tiers` 过滤跳过（不实现 UDP ASSOCIATE）；DHT 仅在显式配置时仍直连；LSD/端口映射为本地局域网发现不做代理。
+- CLI：`btd download` 与 `btd serve` 新增 `--socks5 <ADDR>`、`--socks5-user <USER>`、`--socks5-password <PASS>`；凭据参数必须成对且依赖 `--socks5`（clap `requires_all`，违反时为用法错误退出码 2）。
+- 测试：mock SOCKS5 服务器单测（无认证/用户名密码、IPv4 与域名目标、拒绝码与认证失败、URL 格式化）；引擎集成测试（peer 与 HTTP tracker 经代理、UDP tracker 被跳过返回 `NoPeers` 且不产生 TCP 代理连接）；未启用时既有测试零回归；CLI `--help` 列出新参数与成对校验测试。
+- 已知限制（权威记录）：仅 TCP CONNECT（无 UDP ASSOCIATE/BIND）；启用后所有 `udp://` tracker 被静默跳过；DHT 仅显式配置时直连、不经代理；LSD、NAT-PMP、UPnP 与入站连接不代理；peer 目标由 tracker/DHT/PEX 以 `SocketAddr` 提供，不经代理解析域名；凭据只支持 RFC 1929 1–255 字节；代理建连失败只记 debug 日志并按普通连接失败重试；`--socks5-password` 会出现在进程命令行参数中。
+- 验收命令：`cargo fmt --all --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo test --workspace`；`cd web && npm ci && npm run typecheck && npm run build`；`cargo test -p btd --test rqbit_interop -- --ignored --test-threads=1`。
+
 ## 7. 主要风险
 
 - `info_hash` 取错字节 → M1 固定向量 + 独立实现交叉核对。
@@ -729,7 +739,7 @@ Have: 0-1
 - **M21 web seed（BEP 19）**（3–5 天，2027-01-01 已完成）
   - 范围：解析 `url-list`；HTTP(S) Range 下载（并发上限、重试/降权）与 peer 下载共享 picker，遵守「SHA-1 通过才写盘/标记/广播」不变量；同一 piece 不重复下载。
   - 验收：本地 HTTP mock 源单独与混合下载；源错误/慢速/截断时回退；rqbit 互通不回归。
-- **M22 SOCKS5 代理**（2–3 天）
+- **M22 SOCKS5 代理**（2–3 天，2027-01-02 已完成）
   - 范围：出站 TCP（peer、HTTP(S) tracker）经 SOCKS5；DHT UDP 是否经 SOCKS5 UDP ASSOCIATE 由任务单定；`--socks5`（含可选认证）。
   - 验收：本地 mock SOCKS5 测试；未启用时路径不变；错误信息清晰。
 

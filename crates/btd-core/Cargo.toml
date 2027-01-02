@@ -8,7 +8,7 @@ license.workspace = true
 [dependencies]
 hex = "0.4"
 rand = "0.8"
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "socks"] }
 sha1 = "0.10"
 thiserror = "2"
 tokio = { version = "1", features = ["net", "time", "rt", "io-util", "macros"] }

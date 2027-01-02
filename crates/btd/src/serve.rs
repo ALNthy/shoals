@@ -102,6 +102,15 @@ pub(crate) struct ServeArgs {
     /// 向 tracker/DHT 通告的本端端口（M18；默认使用实际监听端口）
     #[arg(long, value_name = "PORT")]
     pub(crate) announce_port: Option<u16>,
+    /// 出站 SOCKS5 代理地址（peer 连接与 HTTP(S) tracker/web seed 经代理；UDP tracker 跳过）
+    #[arg(long, value_name = "ADDR")]
+    pub(crate) socks5: Option<SocketAddr>,
+    /// SOCKS5 用户名（需与 --socks5-password 同时给出）
+    #[arg(long, requires_all = ["socks5", "socks5_password"])]
+    pub(crate) socks5_user: Option<String>,
+    /// SOCKS5 密码（需与 --socks5-user 同时给出）
+    #[arg(long, requires_all = ["socks5", "socks5_user"])]
+    pub(crate) socks5_password: Option<String>,
     /// 默认下载目录（相对路径的文件下载到此目录；不存在时在添加 torrent 时创建）
     #[arg(long)]
     pub(crate) out: PathBuf,
@@ -109,6 +118,13 @@ pub(crate) struct ServeArgs {
 
 /// `btd serve` 入口：绑定 HTTP 与共享 BT 监听、启动 Session、托管 `web/dist`，等待 Ctrl-C 优雅退出。
 pub(crate) fn cmd_serve(args: &ServeArgs) -> anyhow::Result<()> {
+    let socks5 = args.socks5.map(|addr| {
+        let mut proxy = btd_core::socks5::Socks5Proxy::new(addr);
+        if let (Some(user), Some(pass)) = (&args.socks5_user, &args.socks5_password) {
+            proxy = proxy.with_credentials(user.clone(), pass.clone());
+        }
+        proxy
+    });
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -137,6 +153,7 @@ pub(crate) fn cmd_serve(args: &ServeArgs) -> anyhow::Result<()> {
             args.ipv4_only,
             args.announce_ip,
             args.announce_port,
+            socks5,
         )?;
         run_server(listener, session, PathBuf::from(WEB_DIST_DIR), async {
             let _ = tokio::signal::ctrl_c().await;
@@ -966,6 +983,7 @@ impl Session {
         ipv4_only: bool,
         announce_ip: Option<IpAddr>,
         announce_port: Option<u16>,
+        socks5: Option<btd_core::socks5::Socks5Proxy>,
     ) -> anyhow::Result<Self> {
         let bt_port = bt_listener
             .local_addr()
@@ -997,6 +1015,7 @@ impl Session {
             ipv4_only,
             announce_ip,
             announce_port,
+            socks5,
         ));
         Ok(Self {
             cmd_tx,
@@ -1219,6 +1238,7 @@ async fn session_actor(
     ipv4_only: bool,
     announce_ip: Option<IpAddr>,
     announce_port: Option<u16>,
+    socks5: Option<btd_core::socks5::Socks5Proxy>,
 ) {
     let mut entries: BTreeMap<u64, Entry> = BTreeMap::new();
     let mut next_id: u64 = 1;
@@ -1258,6 +1278,7 @@ async fn session_actor(
                             ipv4_only,
                             announce_ip,
                             announce_port,
+                            socks5: socks5.clone(),
                             rate_limits: RateLimitHandles {
                                 download: Some(Arc::clone(&download_limit)),
                                 upload: Some(Arc::clone(&upload_limit)),
@@ -2256,6 +2277,7 @@ mod tests {
             0,
             0,
             false,
+            None,
             None,
             None,
         )
@@ -4394,6 +4416,7 @@ mod tests {
             0,
             0,
             false,
+            None,
             None,
             None,
         )

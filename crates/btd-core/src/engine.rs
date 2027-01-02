@@ -125,6 +125,8 @@ pub struct EngineConfig {
     pub web_seed_enabled: bool,
     /// 单个 web seed HTTP Range 请求超时（M21，默认 10s）。
     pub web_seed_timeout: Duration,
+    /// 出站 SOCKS5 代理（M22）：peer 连接与 HTTP(S) tracker/web seed 请求经代理；默认 None。
+    pub socks5: Option<crate::socks5::Socks5Proxy>,
     /// DHT（BEP 5，M10）配置；`None` 表示不启用 DHT。
     pub dht: Option<crate::dht::DhtConfig>,
     /// 是否启用 PEX（BEP 11 `ut_pex`，M10）：出站连接声明并收发 PEX，主循环周期分享已知 peer。
@@ -177,6 +179,7 @@ impl Default for EngineConfig {
             port_mapping: None,
             web_seed_enabled: true,
             web_seed_timeout: Duration::from_secs(10),
+            socks5: None,
             dht: None,
             pex_enabled: true,
             pex_interval: Duration::from_secs(60),
@@ -1008,19 +1011,27 @@ impl TorrentEngine {
                 piece_cmd_tx.clone(),
                 have_tx.subscribe(),
                 self.config.web_seed_timeout,
+                self.config.socks5.clone(),
                 aux_cancel.clone(),
             )));
             web_seed_alive = true;
         }
 
         // tracker 任务（有 tracker 时才启动；M16 使用保留的 BEP 12 tier 结构）。
-        let tracker_tiers = if !self.metainfo.tracker_tiers.is_empty() {
+        let mut tracker_tiers = if !self.metainfo.tracker_tiers.is_empty() {
             self.metainfo.tracker_tiers.clone()
         } else if !self.metainfo.trackers.is_empty() {
             vec![self.metainfo.trackers.clone()]
         } else {
             Vec::new()
         };
+        // M22：启用 SOCKS5 时仅 TCP 经代理；UDP tracker（BEP 15）不支持走代理，直接跳过。
+        if self.config.socks5.is_some() {
+            for tier in &mut tracker_tiers {
+                tier.retain(|url| !crate::udp_tracker::is_udp_scheme(url));
+            }
+            tracker_tiers.retain(|tier| !tier.is_empty());
+        }
         let mut tracker_alive = !tracker_tiers.is_empty();
         let mut tracker_cmd_tx: Option<mpsc::Sender<TrackerCommand>> = None;
         let mut tracker_handle: Option<tokio::task::JoinHandle<()>> = None;
@@ -1043,6 +1054,7 @@ impl TorrentEngine {
                 self.config.announce_interval_override,
                 self.config.tracker_retry_initial,
                 self.config.tracker_retry_max,
+                self.config.socks5.clone(),
                 cmd_rx,
                 tracker_event_tx,
             ));
@@ -1826,10 +1838,13 @@ async fn tracker_task(
     interval_override: Option<Duration>,
     retry_initial: Duration,
     retry_max: Duration,
+    socks5: Option<crate::socks5::Socks5Proxy>,
     mut cmd_rx: mpsc::Receiver<TrackerCommand>,
     event_tx: mpsc::UnboundedSender<TrackerEvent>,
 ) {
-    let Ok(client) = tracker::build_http_client(tracker::CONNECT_TIMEOUT) else {
+    let Ok(client) =
+        tracker::build_http_client_with_proxy(tracker::CONNECT_TIMEOUT, socks5.as_ref())
+    else {
         let _ = event_tx.send(TrackerEvent::AllFailed);
         return;
     };
@@ -4449,6 +4464,153 @@ mod tests {
         assert!(
             peer_pieces.iter().all(|index| *index != 0),
             "peer 不应重复下载已由 web seed 独占的 piece0"
+        );
+    }
+
+    // ---------- M22 SOCKS5 代理 ----------
+
+    /// 极简 SOCKS5 转发 mock（无认证；支持 IPv4 与域名目标），返回地址与 CONNECT 目标记录。
+    async fn spawn_socks5_forwarder() -> (SocketAddr, Arc<Mutex<Vec<SocketAddr>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("绑定 mock SOCKS5 失败");
+        let addr = listener.local_addr().expect("地址");
+        let recorded: Arc<Mutex<Vec<SocketAddr>>> = Arc::new(Mutex::new(Vec::new()));
+        let recorded_listener = Arc::clone(&recorded);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let recorded = Arc::clone(&recorded_listener);
+                tokio::spawn(async move {
+                    let mut head = [0u8; 2];
+                    if stream.read_exact(&mut head).await.is_err() || head[0] != 0x05 {
+                        return;
+                    }
+                    let mut methods = vec![0u8; head[1] as usize];
+                    if stream.read_exact(&mut methods).await.is_err()
+                        || stream.write_all(&[0x05, 0x00]).await.is_err()
+                    {
+                        return;
+                    }
+                    let mut req = [0u8; 4];
+                    if stream.read_exact(&mut req).await.is_err() {
+                        return;
+                    }
+                    let target = match req[3] {
+                        0x01 => {
+                            let mut raw = [0u8; 6];
+                            if stream.read_exact(&mut raw).await.is_err() {
+                                return;
+                            }
+                            SocketAddr::from((
+                                [raw[0], raw[1], raw[2], raw[3]],
+                                u16::from_be_bytes([raw[4], raw[5]]),
+                            ))
+                        }
+                        0x03 => {
+                            let mut len = [0u8; 1];
+                            if stream.read_exact(&mut len).await.is_err() {
+                                return;
+                            }
+                            let mut host = vec![0u8; len[0] as usize];
+                            let mut port = [0u8; 2];
+                            if stream.read_exact(&mut host).await.is_err()
+                                || stream.read_exact(&mut port).await.is_err()
+                            {
+                                return;
+                            }
+                            let Ok(ip) = std::str::from_utf8(&host)
+                                .ok()
+                                .and_then(|text| text.parse().ok())
+                                .ok_or(())
+                            else {
+                                return;
+                            };
+                            SocketAddr::new(ip, u16::from_be_bytes(port))
+                        }
+                        _ => return,
+                    };
+                    recorded.lock().expect("锁").push(target);
+                    let Ok(mut upstream) = TcpStream::connect(target).await else {
+                        let _ = stream
+                            .write_all(&[0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                            .await;
+                        return;
+                    };
+                    if stream
+                        .write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                    let _ = tokio::io::copy_bidirectional(&mut stream, &mut upstream).await;
+                });
+            }
+        });
+        (addr, recorded)
+    }
+
+    #[tokio::test]
+    async fn socks5_routes_peer_and_http_tracker_and_skips_udp_tracker() {
+        let data = sample_data(1000);
+        let meta_base = make_metainfo(16384, &data);
+        let (seeder_addr, _seeder_stats) = spawn_mock_seeder(
+            meta_base.clone(),
+            Arc::new(data.clone()),
+            MockBehavior::default(),
+        )
+        .await;
+        let (tracker_url, tracker_recorded) = spawn_mock_tracker(vec![seeder_addr], 1800).await;
+        let (proxy_addr, targets) = spawn_socks5_forwarder().await;
+        let mut meta = meta_base;
+        meta.trackers = vec![tracker_url.clone()];
+        let dir = tempfile::tempdir().expect("创建临时目录失败");
+        let mut config = test_config(Vec::new());
+        config.socks5 = Some(crate::socks5::Socks5Proxy::new(proxy_addr));
+        let stats = run_engine(meta, dir.path(), config)
+            .await
+            .expect("经 SOCKS5 代理下载应成功");
+        assert_eq!(stats.downloaded_pieces, 1);
+        assert_eq!(
+            std::fs::read(dir.path().join("file.bin")).expect("读回失败"),
+            data
+        );
+        assert!(!tracker_recorded.lock().expect("锁").is_empty());
+        let tracker_addr: SocketAddr = tracker_url
+            .strip_prefix("http://")
+            .and_then(|rest| rest.split('/').next())
+            .and_then(|addr| addr.parse().ok())
+            .expect("解析 tracker 地址");
+        let targets_snapshot = targets.lock().expect("锁").clone();
+        assert!(
+            targets_snapshot.contains(&seeder_addr),
+            "peer 连接应经 SOCKS5：{targets_snapshot:?}"
+        );
+        assert!(
+            targets_snapshot.contains(&tracker_addr),
+            "HTTP tracker 应经 SOCKS5：{targets_snapshot:?}"
+        );
+
+        // 启用 SOCKS5 时 UDP tracker 被跳过（不直连、不经 TCP 代理），无其他候选则 NoPeers。
+        let data2 = sample_data(1000);
+        let mut udp_meta = make_metainfo(16384, &data2);
+        udp_meta.trackers = vec!["udp://tracker.example.invalid:6969/announce".to_string()];
+        let before = targets_snapshot.len();
+        let dir2 = tempfile::tempdir().expect("创建临时目录失败");
+        let mut config2 = test_config(Vec::new());
+        config2.socks5 = Some(crate::socks5::Socks5Proxy::new(proxy_addr));
+        let result = run_engine(udp_meta, dir2.path(), config2).await;
+        assert!(
+            matches!(result, Err(EngineError::NoPeers)),
+            "UDP tracker 在 SOCKS5 模式下应跳过：{result:?}"
+        );
+        assert_eq!(
+            targets.lock().expect("锁").len(),
+            before,
+            "UDP tracker 不应产生代理 TCP 连接"
         );
     }
 }

@@ -18,6 +18,7 @@ pub mod piece;
 pub mod portmap;
 pub mod rate;
 pub mod resume;
+pub mod socks5;
 pub mod storage;
 pub mod tracker;
 pub mod udp_tracker;
