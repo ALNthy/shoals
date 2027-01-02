@@ -21,6 +21,7 @@ pub mod resume;
 pub mod storage;
 pub mod tracker;
 pub mod udp_tracker;
+pub mod webseed;
 
 pub use error::{Error, Result};
 

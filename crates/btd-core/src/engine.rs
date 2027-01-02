@@ -121,6 +121,10 @@ pub struct EngineConfig {
     pub lsd: Option<crate::lsd::LsdConfig>,
     /// NAT-PMP/UPnP 端口映射（M20）；`None` = 关闭。
     pub port_mapping: Option<crate::portmap::PortMapConfig>,
+    /// 是否启用 web seed（BEP 19，M21；仅当 `Metainfo::url_list` 非空时生效）。默认 true。
+    pub web_seed_enabled: bool,
+    /// 单个 web seed HTTP Range 请求超时（M21，默认 10s）。
+    pub web_seed_timeout: Duration,
     /// DHT（BEP 5，M10）配置；`None` 表示不启用 DHT。
     pub dht: Option<crate::dht::DhtConfig>,
     /// 是否启用 PEX（BEP 11 `ut_pex`，M10）：出站连接声明并收发 PEX，主循环周期分享已知 peer。
@@ -171,6 +175,8 @@ impl Default for EngineConfig {
             announce_port: None,
             lsd: None,
             port_mapping: None,
+            web_seed_enabled: true,
+            web_seed_timeout: Duration::from_secs(10),
             dht: None,
             pex_enabled: true,
             pex_interval: Duration::from_secs(60),
@@ -990,6 +996,23 @@ impl TorrentEngine {
             self.resume.clone(),
         ));
 
+        // web seed（BEP 19，M21）：url-list 作为伪 peer 注入 PieceManager，与真实 peer 共享
+        // picker/租约/校验不变量；源全部连续失败后被禁用并注销、任务退出（真实 peer 接手，
+        // 无其他候选时引擎按 NoPeers 失败）。
+        let mut web_seed_handle: Option<tokio::task::JoinHandle<()>> = None;
+        let mut web_seed_alive = false;
+        if !seeding && self.config.web_seed_enabled && !self.metainfo.url_list.is_empty() {
+            web_seed_handle = Some(tokio::spawn(crate::webseed::run_web_seed(
+                Arc::clone(&self.metainfo),
+                self.metainfo.url_list.clone(),
+                piece_cmd_tx.clone(),
+                have_tx.subscribe(),
+                self.config.web_seed_timeout,
+                aux_cancel.clone(),
+            )));
+            web_seed_alive = true;
+        }
+
         // tracker 任务（有 tracker 时才启动；M16 使用保留的 BEP 12 tier 结构）。
         let tracker_tiers = if !self.metainfo.tracker_tiers.is_empty() {
             self.metainfo.tracker_tiers.clone()
@@ -1109,6 +1132,7 @@ impl TorrentEngine {
                 && !manager.has_future_candidates()
                 && !tracker_alive
                 && dht_cancel.is_none()
+                && !web_seed_alive
             {
                 stop_all_connections(&peers, &inbound_peers, &mut accept_task);
                 stop_dht(&dht_cancel);
@@ -1363,7 +1387,15 @@ impl TorrentEngine {
                     }
                 }
                 _ = ticker.tick() => {
-                    // 仅用于驱动退避到期的重试拨号（下一轮循环顶部会拨号）。
+                    // 驱动退避到期的重试拨号；同时检测 web seed 任务是否已退出（M21）。
+                    if web_seed_alive
+                        && web_seed_handle
+                            .as_ref()
+                            .is_some_and(|handle| handle.is_finished())
+                    {
+                        web_seed_alive = false;
+                        web_seed_handle = None;
+                    }
                 }
             }
         }
@@ -1916,6 +1948,7 @@ mod tests {
             }],
             trackers: Vec::new(),
             tracker_tiers: Vec::new(),
+            url_list: Vec::new(),
             private: false,
         }
     }
@@ -1953,6 +1986,7 @@ mod tests {
             ],
             trackers: Vec::new(),
             tracker_tiers: Vec::new(),
+            url_list: Vec::new(),
             private: false,
         }
     }
@@ -3507,6 +3541,7 @@ mod tests {
             ],
             trackers: Vec::new(),
             tracker_tiers: Vec::new(),
+            url_list: Vec::new(),
             private: false,
         }
     }
@@ -3541,6 +3576,7 @@ mod tests {
             ],
             trackers: Vec::new(),
             tracker_tiers: Vec::new(),
+            url_list: Vec::new(),
             private: false,
         }
     }
@@ -4232,6 +4268,187 @@ mod tests {
         assert!(
             stats.lock().expect("锁").requests.len() >= 2,
             "reject 后应重新请求同一块"
+        );
+    }
+
+    // ---------- M21 web seed（BEP 19） ----------
+
+    #[derive(Clone, Copy)]
+    enum SeedMode {
+        Normal,
+        Error,
+        Truncate,
+        Slow(Duration),
+        OnlyFirstPiece,
+    }
+
+    /// 本地 HTTP web seed mock：支持 Range 请求（206）；按 `mode` 注入错误/慢速/截断/仅首块。
+    async fn spawn_web_seed_server(
+        data: Arc<Vec<u8>>,
+        mode: SeedMode,
+    ) -> (String, Arc<Mutex<Vec<(usize, usize)>>>) {
+        let recorded: Arc<Mutex<Vec<(usize, usize)>>> = Arc::new(Mutex::new(Vec::new()));
+        let handler_recorded = Arc::clone(&recorded);
+        let app = axum::Router::new().fallback(move |headers: axum::http::HeaderMap| {
+            let data = Arc::clone(&data);
+            let recorded = Arc::clone(&handler_recorded);
+            async move {
+                let range = headers
+                    .get("range")
+                    .and_then(|value| value.to_str().ok())
+                    .and_then(|value| value.strip_prefix("bytes="))
+                    .and_then(|value| value.split_once('-'))
+                    .and_then(|(start, end)| {
+                        Some((start.parse::<usize>().ok()?, end.parse::<usize>().ok()?))
+                    });
+                let Some((start, end)) = range else {
+                    return (axum::http::StatusCode::BAD_REQUEST, Vec::new());
+                };
+                if let Ok(mut guard) = recorded.lock() {
+                    guard.push((start, end));
+                }
+                match mode {
+                    SeedMode::Error => {
+                        return (axum::http::StatusCode::INTERNAL_SERVER_ERROR, Vec::new());
+                    }
+                    SeedMode::Slow(delay) => tokio::time::sleep(delay).await,
+                    SeedMode::OnlyFirstPiece if start >= 16384 => {
+                        return (axum::http::StatusCode::NOT_FOUND, Vec::new());
+                    }
+                    SeedMode::Normal | SeedMode::Truncate | SeedMode::OnlyFirstPiece => {}
+                }
+                let end_inclusive = end.min(data.len().saturating_sub(1));
+                let mut body = if start <= end_inclusive {
+                    data[start..=end_inclusive].to_vec()
+                } else {
+                    Vec::new()
+                };
+                if matches!(mode, SeedMode::Truncate) {
+                    body.truncate(body.len() / 2);
+                }
+                (axum::http::StatusCode::PARTIAL_CONTENT, body)
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("绑定 web seed mock 失败");
+        let addr = listener.local_addr().expect("获取地址失败");
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (format!("http://{addr}/"), recorded)
+    }
+
+    #[tokio::test]
+    async fn web_seed_alone_downloads_each_block_once() {
+        let data = sample_data(40000);
+        let mut meta = make_metainfo(16384, &data);
+        let (url, recorded) = spawn_web_seed_server(Arc::new(data.clone()), SeedMode::Normal).await;
+        meta.url_list = vec![url];
+        let dir = tempfile::tempdir().expect("创建临时目录失败");
+        let stats = run_engine(meta, dir.path(), test_config(Vec::new()))
+            .await
+            .expect("web seed 单独下载应成功");
+        assert_eq!(stats.downloaded_pieces, 3);
+        assert_eq!(
+            std::fs::read(dir.path().join("file.bin")).expect("读回失败"),
+            data
+        );
+        let mut ranges = recorded.lock().expect("锁").clone();
+        ranges.sort_unstable();
+        assert_eq!(
+            ranges,
+            vec![(0, 16383), (16384, 32767), (32768, 39999)],
+            "每个块应恰好请求一次（同一 piece 不重复下载）"
+        );
+    }
+
+    #[tokio::test]
+    async fn web_seed_error_slow_truncate_fall_back_to_peer() {
+        let data = sample_data(1000);
+        for mode in [
+            SeedMode::Error,
+            SeedMode::Slow(Duration::from_millis(300)),
+            SeedMode::Truncate,
+        ] {
+            let meta_base = make_metainfo(16384, &data);
+            let (peer_addr, _peer_stats) = spawn_mock_seeder(
+                meta_base.clone(),
+                Arc::new(data.clone()),
+                MockBehavior::default(),
+            )
+            .await;
+            let (url, _recorded) = spawn_web_seed_server(Arc::new(data.clone()), mode).await;
+            let mut meta = meta_base;
+            meta.url_list = vec![url];
+            let dir = tempfile::tempdir().expect("创建临时目录失败");
+            let mut config = test_config(vec![peer_addr]);
+            config.web_seed_timeout = Duration::from_millis(100);
+            let stats = run_engine(meta, dir.path(), config)
+                .await
+                .expect("web seed 失败后应回退 peer 完成下载");
+            assert_eq!(stats.downloaded_pieces, 1);
+            assert_eq!(
+                std::fs::read(dir.path().join("file.bin")).expect("读回失败"),
+                data
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn web_seed_and_peer_share_picker_without_duplicate_piece() {
+        let data = sample_data(40000);
+        let meta_base = make_metainfo(16384, &data);
+        let (peer_addr, peer_stats) = spawn_mock_seeder(
+            meta_base.clone(),
+            Arc::new(data.clone()),
+            MockBehavior {
+                available_pieces: Some(vec![1, 2]),
+                ..MockBehavior::default()
+            },
+        )
+        .await;
+        let (url, recorded) =
+            spawn_web_seed_server(Arc::new(data.clone()), SeedMode::OnlyFirstPiece).await;
+        let mut meta = meta_base;
+        meta.url_list = vec![url];
+        let dir = tempfile::tempdir().expect("创建临时目录失败");
+        let mut config = test_config(vec![peer_addr]);
+        config.web_seed_timeout = Duration::from_millis(300);
+        let stats = run_engine(meta, dir.path(), config)
+            .await
+            .expect("web seed + peer 混合下载应成功");
+        assert_eq!(stats.downloaded_pieces, 3);
+        assert_eq!(
+            std::fs::read(dir.path().join("file.bin")).expect("读回失败"),
+            data
+        );
+        // piece0 只能由 web seed 提供且恰好拉取一次；peer 补齐 piece1/2 且不重复 piece0。
+        let first_piece_bytes: usize = recorded
+            .lock()
+            .expect("锁")
+            .iter()
+            .filter(|(start, _)| *start < 16384)
+            .map(|(start, end)| end - start + 1)
+            .sum();
+        assert_eq!(
+            first_piece_bytes, 16384,
+            "piece0 应恰好经 web seed 拉取一次"
+        );
+        let peer_pieces: Vec<u32> = peer_stats
+            .lock()
+            .expect("锁")
+            .requests
+            .iter()
+            .map(|(index, _, _)| *index)
+            .collect();
+        assert!(
+            peer_pieces.contains(&1) && peer_pieces.contains(&2),
+            "peer 应补齐 piece1/2：{peer_pieces:?}"
+        );
+        assert!(
+            peer_pieces.iter().all(|index| *index != 0),
+            "peer 不应重复下载已由 web seed 独占的 piece0"
         );
     }
 }

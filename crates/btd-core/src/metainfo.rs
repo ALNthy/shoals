@@ -80,6 +80,9 @@ pub struct Metainfo {
     /// tracker 列表；`announce` 总位于第一层最前，同一 URL 只保留首次出现的层。
     /// 无 tracker 时为空。
     pub tracker_tiers: Vec<Vec<String>>,
+    /// web seed URL 列表（BEP 19 `url-list`，M21）：`url-list` 可为单个字节串或字节串列表；
+    /// 保留原始顺序；仅 `http://`/`https://` 源会在下载时使用。无该字段时为空。
+    pub url_list: Vec<String>,
     /// 是否私有 torrent（`info.private == 1`）。
     pub private: bool,
 }
@@ -224,6 +227,12 @@ pub enum Error {
         /// 具体原因。
         reason: &'static str,
     },
+    /// `url-list`（web seed，BEP 19）字段无效（类型错误、空字符串或非 UTF-8）。
+    #[error("url-list 无效：{reason}")]
+    InvalidUrlList {
+        /// 具体原因。
+        reason: &'static str,
+    },
 }
 
 /// 解析 `.torrent` 文件的原始字节，得到校验通过的 [`Metainfo`]。
@@ -269,6 +278,7 @@ pub fn from_bytes(input: &[u8]) -> crate::Result<Metainfo> {
         .into());
     }
     let (trackers, tracker_tiers) = parse_trackers(&root)?;
+    let url_list = parse_url_list(&root)?;
     // 仅当 info.private 是整数 1 时视为私有；其它取值（含缺失、非整数）一律为 false。
     let private = matches!(info.get(b"private"), Some(node) if node.as_integer() == Some(1));
 
@@ -283,6 +293,7 @@ pub fn from_bytes(input: &[u8]) -> crate::Result<Metainfo> {
         files,
         trackers,
         tracker_tiers,
+        url_list,
         private,
     })
 }
@@ -552,6 +563,42 @@ fn parse_trackers(root: &Node) -> Result<(Vec<String>, Vec<Vec<String>>), Error>
         }
     }
     Ok((trackers, tiers))
+}
+
+/// 解析 `url-list`（BEP 19 web seed，M21）：支持单个字节串或字节串列表；校验非空与 UTF-8。
+fn parse_url_list(root: &Node) -> Result<Vec<String>, Error> {
+    let Some(node) = root.get(b"url-list") else {
+        return Ok(Vec::new());
+    };
+    if let Some(bytes) = node.as_bytes() {
+        return Ok(vec![url_list_string(bytes)?]);
+    }
+    let Some(list) = node.as_list() else {
+        return Err(Error::InvalidUrlList {
+            reason: "url-list 必须是字节串或列表",
+        });
+    };
+    let mut urls = Vec::with_capacity(list.len());
+    for item in list {
+        let bytes = item.as_bytes().ok_or(Error::InvalidUrlList {
+            reason: "url-list 的每一项必须是字节串",
+        })?;
+        urls.push(url_list_string(bytes)?);
+    }
+    Ok(urls)
+}
+
+/// 校验单个 web seed URL 字节串：非空且合法 UTF-8。
+fn url_list_string(bytes: &[u8]) -> Result<String, Error> {
+    let text = std::str::from_utf8(bytes).map_err(|_| Error::InvalidUrlList {
+        reason: "url-list 不是合法 UTF-8",
+    })?;
+    if text.is_empty() {
+        return Err(Error::InvalidUrlList {
+            reason: "url-list 不能为空",
+        });
+    }
+    Ok(text.to_string())
 }
 
 /// 校验单个 tracker 节点：必须是合法 UTF-8 的非空字节串。
@@ -1728,5 +1775,50 @@ mod tests {
         // 全部 Skip：没有需要的 piece。
         let all_skip = vec![FilePriority::Skip; m.files.len()];
         assert_eq!(m.needed_pieces(&all_skip).count(), 0);
+    }
+
+    #[test]
+    fn url_list_single_and_list_are_parsed() {
+        let single = Node::dict(vec![
+            ("info", single_info("a.bin", 1000, 16384, 1)),
+            ("url-list", Node::bytes("http://seed.invalid/files/")),
+        ]);
+        assert_eq!(
+            from_bytes(&single.encode()).expect("解析").url_list,
+            vec!["http://seed.invalid/files/".to_string()]
+        );
+        let list = Node::dict(vec![
+            ("info", single_info("a.bin", 1000, 16384, 1)),
+            (
+                "url-list",
+                Node::list(vec![
+                    Node::bytes("https://a.invalid/"),
+                    Node::bytes("http://b.invalid/x/"),
+                ]),
+            ),
+        ]);
+        assert_eq!(
+            from_bytes(&list.encode()).expect("解析").url_list,
+            vec![
+                "https://a.invalid/".to_string(),
+                "http://b.invalid/x/".to_string()
+            ]
+        );
+        let empty = Node::dict(vec![
+            ("info", single_info("a.bin", 1000, 16384, 1)),
+            ("url-list", Node::list(vec![Node::bytes("")])),
+        ]);
+        assert!(matches!(
+            from_bytes(&empty.encode()),
+            Err(crate::Error::Metainfo(Error::InvalidUrlList { .. }))
+        ));
+        let bad_type = Node::dict(vec![
+            ("info", single_info("a.bin", 1000, 16384, 1)),
+            ("url-list", Node::integer(1)),
+        ]);
+        assert!(matches!(
+            from_bytes(&bad_type.encode()),
+            Err(crate::Error::Metainfo(Error::InvalidUrlList { .. }))
+        ));
     }
 }

@@ -854,6 +854,7 @@ mod tests {
             }],
             trackers: Vec::new(),
             tracker_tiers: Vec::new(),
+            url_list: Vec::new(),
             private: false,
         }
     }

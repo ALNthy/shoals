@@ -71,7 +71,7 @@
 | M9 | magnet（BEP 9/10） | 2–3 天 | 仅验收标准 |
 | M10 | DHT + UDP tracker + PEX | 4–6 天 | 仅验收标准 |
 
-> 实现状态（2027-01-01）：M0–M10 已全部实现并通过 v0.5 验收（`cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`、`web` 的 `vue-tsc --noEmit` + `npm run build`、ignored 的 rqbit 互通测试 6 项全部通过）；2027-01-01 M11（pause/resume）、M12（守护进程做种，含 `--no-seed`）、M13（文件选择/优先级/顺序下载）、M14（限速）、M15（队列与并发上限）、M16（多 tracker tier）、M17（断点缓存 fastresume）、M18（IPv6 与通告地址）、M19（Fast 扩展）、M20（LSD 与端口映射）已完成并通过验收（同上命令 + rqbit 互通 7 项；v0.6 已完成，v0.7 进行中（M18–M20 已完成））；后续规划见 §9 路线图（v0.6–v1.0）。
+> 实现状态（2027-01-01）：M0–M10 已全部实现并通过 v0.5 验收（`cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`、`web` 的 `vue-tsc --noEmit` + `npm run build`、ignored 的 rqbit 互通测试 6 项全部通过）；2027-01-01 M11（pause/resume）、M12（守护进程做种，含 `--no-seed`）、M13（文件选择/优先级/顺序下载）、M14（限速）、M15（队列与并发上限）、M16（多 tracker tier）、M17（断点缓存 fastresume）、M18（IPv6 与通告地址）、M19（Fast 扩展）、M20（LSD 与端口映射）、M21（web seed）已完成并通过验收（同上命令 + rqbit 互通 7 项；v0.6 已完成，v0.7 进行中（M18–M21 已完成））；后续规划见 §9 路线图（v0.6–v1.0）。
 
 估算假设：熟悉 Rust、每天 4–6 小时、含测试；仅作相对参考。
 
@@ -644,6 +644,16 @@ Have: 0-1
 - 测试：LSD 回环 mock 收发（alive 通告格式、同 info_hash 发现 peer、不同 info_hash 忽略、BT-SEARCH 来源与单播回复、畸形报文忽略）；NAT-PMP mock 网关（请求字节布局、响应解析、续期至少一次、取消发送 lifetime=0 释放）；UPnP `controlURL` 解析与 SOAP 请求体；关闭开关时既有测试零回归；CLI `--help` 列出新参数。
 - 验收命令：`cargo fmt --all --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo test --workspace`；`cd web && npm ci && npm run typecheck && npm run build`；`cargo test -p btd --test rqbit_interop -- --ignored --test-threads=1`。
 
+### M21 任务单：web seed（BEP 19，v0.7）
+
+- 元数据：`Metainfo` 新增 `url_list: Vec<String>`，解析顶层 `url-list`（单个字节串或字节串列表；非空、UTF-8 校验；非法类型/空串返回 `Error::InvalidUrlList`）。
+- 引擎：`EngineConfig.web_seed_enabled`（默认 true）/`web_seed_timeout`（默认 10s）；`url_list` 含 `http://`/`https://` 源且非做种阶段时启动 `webseed::run_web_seed` 任务。
+- 下载模型：web seed 以固定伪 peer `WEB_SEED_PEER_ID`（位图全 1）注入 `PieceManager`，与真实 peer 共享 picker、租约、endgame 与「SHA-1 通过才写盘/标记/广播 have」不变量；正常模式下同一 piece 由租约保证只被一个 peer（含伪 peer）下载；在途块上限 4；块经 HTTP `Range` 拉取，跨文件块按文件分段请求拼接；`206` 要求精确长度，`200`（源忽略 Range）按整文件切片；长度不符/非 2xx/超时按失败处理。
+- 失败与回退：多源按轮换顺序尝试；单源失败按连续失败次数退避（200ms 起指数增长、5s 封顶），连续失败 3 次禁用；块失败退回 `Pending`；全部源禁用后任务注销伪 peer 退出（释放租约与在途块，真实 peer 立即接手；无其他候选时引擎按 `NoPeers` 失败）；引擎用 `is_finished` 感知任务结束并解除 `NoPeers` 等待；`CancelOnDrop` 子令牌保证引擎结束/取消时停止任务。
+- 测试：`url-list` 单串/列表/非法类型/空串解析；`file_url` 路径拼装与 percent-encode；退避与源轮换单测；本地 axum HTTP mock：web seed 单独下载（每块恰好请求一次、数据一致）、错误/慢速/截断源回退真实 peer 完成、web seed + peer 混合（piece0 仅 web seed 且只拉一次、peer 补齐其余且不重复）；rqbit 互通不回归。
+- 已知限制（权威记录）：仅 `http://`/`https://` 源；不校验 `Content-Range`/ETag/If-Range；`200` 整文件切片会读取完整响应体；所有源共享同一个伪 peer 身份（单任务在途上限 4，未按源单独限流）；web seed 失败退避期间持有 piece 租约（真实 peer 需等待全部源禁用/租约到期后接手）。
+- 验收命令：`cargo fmt --all --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo test --workspace`；`cd web && npm ci && npm run typecheck && npm run build`；`cargo test -p btd --test rqbit_interop -- --ignored --test-threads=1`。
+
 ## 7. 主要风险
 
 - `info_hash` 取错字节 → M1 固定向量 + 独立实现交叉核对。
@@ -716,7 +726,7 @@ Have: 0-1
 - **M20 LSD 与端口映射**（3–5 天，2027-01-01 已完成）
   - 范围：LSD（BEP 14）与 UPnP/NAT-PMP 端口映射（获取、续期、释放），均可开关；映射失败不影响下载。
   - 验收：本机/回环 mock 测试（LSD 收发、NAT 报文与续期）；关闭开关零副作用。
-- **M21 web seed（BEP 19）**（3–5 天）
+- **M21 web seed（BEP 19）**（3–5 天，2027-01-01 已完成）
   - 范围：解析 `url-list`；HTTP(S) Range 下载（并发上限、重试/降权）与 peer 下载共享 picker，遵守「SHA-1 通过才写盘/标记/广播」不变量；同一 piece 不重复下载。
   - 验收：本地 HTTP mock 源单独与混合下载；源错误/慢速/截断时回退；rqbit 互通不回归。
 - **M22 SOCKS5 代理**（2–3 天）
