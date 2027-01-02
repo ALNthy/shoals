@@ -692,72 +692,130 @@ pub struct ResolvedMetadata {
     pub torrent_bytes: Vec<u8>,
 }
 
+/// 同时尝试的候选 peer 数（M28 适配：公网磁力候选可达性参差，并发拉取 metadata 避免被
+/// 不可达 peer 的连接超时逐个拖满整体预算）。
+const FETCH_CONCURRENCY: usize = 16;
+
 /// 从 magnet 链接获取元数据并构造 [`Metainfo`]。
 ///
-/// 候选 peer 顺序：`options.extra_peers` 在前，随后是 magnet 的 `tr` tracker announce 结果
-/// （http(s) 与 udp:// 均支持；尽力而为、忽略失败）；若以上候选都不可用或全部拉取失败，
-/// 且 `options.dht` 为 `Some` 且磁力链接含 `btih`（非 v2-only），再执行一次 DHT
-/// `get_peers`（最长 `options.dht_timeout`；M28 适配）尝试新发现的 peer。
-/// 依次尝试每个 peer 拉取 `info` 原始字节；拼接后的 SHA-1 必须等于 magnet 的 info_hash，
-/// 否则该 peer 的 metadata 被拒绝并尝试下一个。
+/// 候选 peer 来自两阶段（M28 适配）：
+/// 1. `options.extra_peers` 与 magnet 的 `tr` tracker announce 结果（http(s) 与 udp:// 均支持；
+///    尽力而为、忽略失败）合并为一组，**并发**尝试（每组最多 [`FETCH_CONCURRENCY`] 个同时）；
+/// 2. 若阶段 1 没有候选或全部拉取失败，且 `options.dht` 为 `Some` 且磁力链接含 `btih`
+///    （非 v2-only），执行一次 DHT `get_peers`（最长 `options.dht_timeout`，发现首批 peer 后
+///    提前返回）并对新发现的 peer 再进行一轮并发尝试。
+///
+/// 每个 peer 拉取 `info` 原始字节；拼接后的 SHA-1 必须等于 magnet 的 info_hash，否则该
+/// peer 的 metadata 被拒绝；任一 peer 成功即返回并取消其余尝试。
 ///
 /// # 错误
 /// - 没有任何候选 peer（含未启用 DHT 或 DHT 也未发现 peer）：[`MagnetError::NoPeers`]；
 /// - 单个 peer 失败记入 [`MagnetError::FetchFailed`]；metadata 哈希不匹配为 [`MagnetError::HashMismatch`]；
-///   全部 peer 失败时返回最后一个错误；
+///   全部 peer 失败时返回最近一次失败错误；
 /// - metadata 不是合法 info 字典：[`MagnetError::InvalidMetadata`]。
 pub async fn resolve_metadata(
     link: &MagnetLink,
     options: &MagnetOptions,
 ) -> Result<ResolvedMetadata, MagnetError> {
-    let mut candidates: Vec<SocketAddr> = Vec::new();
+    let mut first: Vec<SocketAddr> = Vec::new();
     let mut seen: HashSet<SocketAddr> = HashSet::new();
     for &addr in &options.extra_peers {
         if seen.insert(addr) {
-            candidates.push(addr);
+            first.push(addr);
         }
     }
     if !link.trackers.is_empty() {
         for addr in discover_peers(link, options).await {
             if seen.insert(addr) {
-                candidates.push(addr);
+                first.push(addr);
             }
         }
     }
-
-    let mut last_error: Option<MagnetError> = None;
-    for addr in candidates {
-        match fetch_from_peer(addr, link, options).await {
-            Ok(fetched) => return build_resolved(&fetched, link),
-            Err(err) => {
-                tracing::debug!(peer = %addr, error = %err, "从 peer 获取 metadata 失败");
-                last_error = Some(err);
-            }
-        }
-    }
-    // M28 适配：额外/tracker 候选不可用或全部失败时，经 DHT 再找一轮候选 peer（仅 v1/btih；
-    // v2-only 磁力链接没有 btih，DHT get_peers 无法按 info_hash 查询，跳过）。
-    if let Some(dht) = &options.dht {
-        if !link.v2_only {
-            let announce_peer = SocketAddr::from((Ipv4Addr::LOCALHOST, options.port));
-            let discovered =
-                crate::dht::lookup_peers(dht, link.info_hash, announce_peer, options.dht_timeout)
+    match fetch_any_candidate(first, link, options).await {
+        Ok(fetched) => build_resolved(&fetched, link),
+        Err(mut last_error) => {
+            // M28 适配：额外/tracker 候选不可用或全部失败时，经 DHT 再找一轮候选 peer（仅
+            // v1/btih；v2-only 磁力链接没有 btih，DHT get_peers 无法按 info_hash 查询，跳过）。
+            if let Some(dht) = &options.dht {
+                if !link.v2_only {
+                    let announce_peer = SocketAddr::from((Ipv4Addr::LOCALHOST, options.port));
+                    let discovered = crate::dht::lookup_peers(
+                        dht,
+                        link.info_hash,
+                        announce_peer,
+                        options.dht_timeout,
+                    )
                     .await;
-            for addr in discovered {
-                if !seen.insert(addr) {
-                    continue;
-                }
-                match fetch_from_peer(addr, link, options).await {
-                    Ok(fetched) => return build_resolved(&fetched, link),
-                    Err(err) => {
-                        tracing::debug!(peer = %addr, error = %err, "从 DHT 发现的 peer 获取 metadata 失败");
-                        last_error = Some(err);
+                    tracing::debug!(
+                        peers = discovered.len(),
+                        trackers = link.trackers.len(),
+                        "magnet 经 DHT 查找到候选 peer"
+                    );
+                    let more: Vec<SocketAddr> = discovered
+                        .into_iter()
+                        .filter(|addr| seen.insert(*addr))
+                        .collect();
+                    match fetch_any_candidate(more, link, options).await {
+                        Ok(fetched) => return build_resolved(&fetched, link),
+                        Err(err) => {
+                            if err.is_some() {
+                                last_error = err;
+                            }
+                        }
                     }
                 }
             }
+            Err(last_error.unwrap_or(MagnetError::NoPeers))
         }
     }
-    Err(last_error.unwrap_or(MagnetError::NoPeers))
+}
+
+/// 并发尝试一组候选 peer 拉取 metadata（M28 适配）：同时最多 [`FETCH_CONCURRENCY`] 个
+/// 任务，任一成功立即取消其余并返回；全部失败时返回最近一次失败错误（无候选返回 `Err(None)`）。
+async fn fetch_any_candidate(
+    candidates: Vec<SocketAddr>,
+    link: &MagnetLink,
+    options: &MagnetOptions,
+) -> Result<FetchedMetadata, Option<MagnetError>> {
+    if candidates.is_empty() {
+        return Err(None);
+    }
+    let link = std::sync::Arc::new(link.clone());
+    let options = std::sync::Arc::new(options.clone());
+    let mut pending = candidates.into_iter();
+    let mut set = tokio::task::JoinSet::new();
+    let mut last_error: Option<MagnetError> = None;
+    loop {
+        while set.len() < FETCH_CONCURRENCY {
+            let Some(addr) = pending.next() else {
+                break;
+            };
+            let link = std::sync::Arc::clone(&link);
+            let options = std::sync::Arc::clone(&options);
+            set.spawn(async move {
+                let result = fetch_from_peer(addr, &link, &options).await;
+                (addr, result)
+            });
+        }
+        let Some(joined) = set.join_next().await else {
+            break;
+        };
+        match joined {
+            Ok((_addr, Ok(fetched))) => {
+                // 任一 peer 成功即取消其余并发尝试。
+                set.abort_all();
+                return Ok(fetched);
+            }
+            Ok((addr, Err(err))) => {
+                tracing::debug!(peer = %addr, error = %err, "从 peer 获取 metadata 失败");
+                last_error = Some(err);
+            }
+            Err(join_err) => {
+                tracing::debug!(error = %join_err, "metadata 拉取任务异常退出");
+            }
+        }
+    }
+    Err(last_error)
 }
 
 /// 从单个 peer 取回的 metadata（info 原始字节 + v2 piece layers）。

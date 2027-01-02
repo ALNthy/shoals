@@ -15,7 +15,7 @@
 //! 简化点：只支持 IPv4 compact 节点/peer；`announce_peer` 通告的 peer 同时登记在本地 store
 //! （使本地互通场景无需完整的 Kademlia 收敛）；不实现路由表的节点驱逐与桶分裂。
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -47,8 +47,13 @@ pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
 /// 默认的 lookup/announce 周期。
 pub const DEFAULT_LOOKUP_INTERVAL: Duration = Duration::from_secs(60);
 
-/// 每轮 lookup 最多查询的节点数。
-const LOOKUP_MAX_NODES: usize = 32;
+/// 每轮 lookup 最多查询的节点数（M28 适配：并行迭代后提高上限，公网更易收敛到持有目标
+/// info_hash 的节点）。
+const LOOKUP_MAX_NODES: usize = 64;
+/// 每批并行发送 `get_peers` 的节点数（M28 适配：公网部分节点不响应，足够大的并发可加速收敛）。
+const LOOKUP_FANOUT: usize = 16;
+/// 候选节点池上限（M28 适配；超出后不再接纳新节点，避免被恶意/海量 nodes 撑大）。
+const LOOKUP_MAX_CANDIDATES: usize = 128;
 
 /// 单个 info_hash 在 peer store 中最多保存的 peer 数。
 const PEER_STORE_LIMIT: usize = 100;
@@ -539,12 +544,13 @@ pub async fn spawn_dht(
     })
 }
 
-/// 对单个 info_hash 执行一次 DHT `get_peers`/`announce_peer` 查询并返回发现的 peer（M28 适配：
+/// 对单个 info_hash 执行一次 DHT `get_peers` 查询并返回发现的 peer（M28 适配：
 /// 无 tracker 的磁力链接在元数据获取阶段经 DHT 发现候选 peer）。
 ///
 /// 与 [`spawn_dht`] 不同，本函数不常驻：临时绑定 `config.listen_port`（0 = 随机）的 UDP socket，
-/// 在 `timeout` 内完成一轮 lookup/announce（或超时）后关闭任务并返回期间发现的 peer
-/// （去重、保留首次出现顺序；超时时保留查询过程中通过 progress 实时上报的 peer）。
+/// 在 `timeout` 内做一轮并行迭代 lookup（[`lookup_and_announce`]），**一旦通过 progress 收到
+/// 首批 peer 后只再等一个短暂收集窗口（300 ms）即提前结束并返回**，把剩余时间留给元数据拉取；
+/// 未发现 peer 时等满 `timeout` 返回空。关闭临时任务后返回去重、保留首次出现顺序的 peer。
 /// `bootstrap` 为空且路由表为空时立即返回空列表。绑定失败返回空列表（仅 IPv4，同 [`spawn_dht`]）。
 pub async fn lookup_peers(
     config: &DhtConfig,
@@ -574,11 +580,34 @@ pub async fn lookup_peers(
         cancel.clone(),
         config.token_rotate_interval,
     ));
+    // 外层 future 被取消（例如 HTTP 请求超时）时也要停止临时 server 任务，避免泄漏。
+    struct DhtCleanup {
+        cancel: CancellationToken,
+        abort: tokio::task::AbortHandle,
+    }
+    impl Drop for DhtCleanup {
+        fn drop(&mut self) {
+            self.cancel.cancel();
+            self.abort.abort();
+        }
+    }
+    let _cleanup = DhtCleanup {
+        cancel: cancel.clone(),
+        abort: server.abort_handle(),
+    };
+    let started = tokio::time::Instant::now();
     let (progress_tx, mut progress_rx) = mpsc::unbounded_channel::<Vec<SocketAddr>>();
     let mut tid_counter: u32 = rand::random();
-    let outcome = tokio::time::timeout(
-        timeout,
-        lookup_and_announce(
+    let mut discovered: Vec<SocketAddr> = Vec::new();
+    let push_peers = |chunk: Vec<SocketAddr>, discovered: &mut Vec<SocketAddr>| {
+        for peer in chunk {
+            if !discovered.contains(&peer) {
+                discovered.push(peer);
+            }
+        }
+    };
+    {
+        let mut lookup = Box::pin(lookup_and_announce(
             &socket,
             &state,
             &mut responses_rx,
@@ -588,25 +617,46 @@ pub async fn lookup_peers(
             config.request_timeout,
             &mut tid_counter,
             Some(&progress_tx),
-        ),
-    )
-    .await;
-    let mut discovered: Vec<SocketAddr> = Vec::new();
-    // 超时也保留已实时上报的 peer；再合并 lookup 的完整返回值并去重。
-    while let Ok(chunk) = progress_rx.try_recv() {
-        for peer in chunk {
-            if !discovered.contains(&peer) {
-                discovered.push(peer);
+        ));
+        let deadline = tokio::time::Instant::now() + timeout;
+        // M28 适配：首批 peer 到达后继续收集一段时间（公网多数候选不可连，需要足够多的候选
+        // 供并发拉取）；最多再等 `GRACE_AFTER_FIRST`，或收满 `MIN_PEERS` 个后再等 `GRACE_FULL`
+        // 即提前返回（把时间留给元数据拉取）。
+        const MIN_PEERS: usize = 16;
+        const GRACE_AFTER_FIRST: Duration = Duration::from_millis(1500);
+        const GRACE_FULL: Duration = Duration::from_millis(200);
+        let mut grace_deadline: Option<tokio::time::Instant> = None;
+        loop {
+            let wait_until = grace_deadline.unwrap_or(deadline);
+            if tokio::time::Instant::now() >= wait_until {
+                break;
+            }
+            tokio::select! {
+                biased;
+                result = &mut lookup => {
+                    push_peers(result, &mut discovered);
+                    break;
+                }
+                chunk = progress_rx.recv() => {
+                    if let Some(chunk) = chunk {
+                        push_peers(chunk, &mut discovered);
+                        let now = tokio::time::Instant::now();
+                        grace_deadline.get_or_insert(now + GRACE_AFTER_FIRST);
+                        if discovered.len() >= MIN_PEERS {
+                            let short = now + GRACE_FULL;
+                            grace_deadline = Some(grace_deadline.map_or(short, |cur| cur.min(short)));
+                        }
+                    }
+                }
+                _ = tokio::time::sleep_until(wait_until) => break,
             }
         }
     }
-    if let Ok(found) = outcome {
-        for peer in found {
-            if !discovered.contains(&peer) {
-                discovered.push(peer);
-            }
-        }
-    }
+    tracing::debug!(
+        peers = discovered.len(),
+        elapsed_ms = started.elapsed().as_millis(),
+        "DHT 一次性查找结束"
+    );
     cancel.cancel();
     let _ = server.await;
     discovered
@@ -790,52 +840,28 @@ fn next_tid(counter: &mut u32) -> Vec<u8> {
     counter.to_be_bytes().to_vec()
 }
 
-/// 发送一个 KRPC 查询并等待匹配事务 id 的响应；错误响应/超时返回 `None`。
-async fn send_query_wait(
-    socket: &UdpSocket,
-    responses_rx: &mut mpsc::UnboundedReceiver<(SocketAddr, KrpcMessage)>,
-    addr: SocketAddr,
-    transaction: Vec<u8>,
-    packet: &[u8],
-    request_timeout: Duration,
-) -> Option<KrpcMessage> {
-    if socket.send_to(packet, addr).await.is_err() {
-        return None;
+/// 两个 20 字节节点 id 的 XOR 距离（按字节字典序比较即 Kademlia 距离序）。
+fn xor20(a: &NodeId, b: &NodeId) -> [u8; 20] {
+    let mut out = [0u8; 20];
+    for (dst, (x, y)) in out.iter_mut().zip(a.iter().zip(b.iter())) {
+        *dst = x ^ y;
     }
-    let deadline = tokio::time::Instant::now() + request_timeout;
-    loop {
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if remaining.is_zero() {
-            return None;
-        }
-        match tokio::time::timeout(remaining, responses_rx.recv()).await {
-            Ok(Some((src, msg))) => match &msg {
-                KrpcMessage::Response { transaction: t, .. }
-                    if src == addr && t == &transaction =>
-                {
-                    return Some(msg);
-                }
-                KrpcMessage::Error {
-                    transaction: t,
-                    code,
-                    message,
-                } if t == &transaction => {
-                    tracing::debug!(peer = %addr, code, message = %message, "DHT 返回错误");
-                    return None;
-                }
-                _ => continue,
-            },
-            Ok(None) | Err(_) => return None,
-        }
-    }
+    out
 }
 
-/// 一轮 lookup + announce：对 `info_hash` 做 `get_peers` 查询（bootstrap 与路由表候选），
-/// 收集 peers 与 token；向返回 token 的节点 `announce_peer` 通告 `announce_peer`；
-/// 并在本地 peer store 登记（使本地互通场景无需完整 Kademlia 收敛）。返回发现的 peers。
+/// 一轮并行迭代 lookup + announce（M28 适配：按 XOR 距离从候选池中每批最多 [`LOOKUP_FANOUT`]
+/// 个节点并发 `get_peers`，避免顺序等待慢/不响应节点拖满查找时间）。
 ///
-/// `progress` 为 `Some` 时，每发现一个新 peer 立即发送一条只含该 peer 的消息（M28 适配：
-/// 引擎与 magnet 元数据获取可边查边试，无需等待整轮 lookup 完成）。
+/// 1. 候选池来自 bootstrap（id 未知，优先查询）与路由表最近节点；
+/// 2. 每批选择距离 `info_hash` 最近的未查询候选（最多 `LOOKUP_FANOUT` 个）并发发送
+///    `get_peers`，等待响应至多 `request_timeout`（本批全部响应后提前结束）；
+/// 3. 响应中的 `values` 即 peer，`nodes` 加入路由表与候选池，`token` 记录；最多查询
+///    [`LOOKUP_MAX_NODES`] 个节点、候选池最多 [`LOOKUP_MAX_CANDIDATES`] 个；
+/// 4. 最后向返回 token 的节点（最多 `K_BUCKET` 个）并发发送 `announce_peer`（至多等一个
+///    `request_timeout`，尽力而为），并在本地 peer store 登记 `announce_peer`。
+///
+/// 返回去重后的 peer（保留首次出现顺序）。`progress` 为 `Some` 时每发现一个新 peer 立即发送
+/// 一条只含该 peer 的消息（引擎与 magnet 元数据获取可边查边试，无需等待整轮结束）。
 #[allow(clippy::too_many_arguments)]
 async fn lookup_and_announce(
     socket: &UdpSocket,
@@ -854,92 +880,135 @@ async fn lookup_and_announce(
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         guard.node_id
     };
-    let mut queue: VecDeque<SocketAddr> = VecDeque::new();
-    let mut queued: HashSet<SocketAddr> = HashSet::new();
+    // 候选池：addr -> 已知 node id（bootstrap 为 None，作为未知 id 优先查询）。
+    let mut candidates: HashMap<SocketAddr, Option<NodeId>> = HashMap::new();
     for addr in bootstrap {
-        if queued.insert(*addr) {
-            queue.push_back(*addr);
-        }
+        candidates.entry(*addr).or_insert(None);
     }
     {
         let guard = state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         for node in guard.routing.closest(info_hash, K_BUCKET) {
-            if queued.insert(node.addr) {
-                queue.push_back(node.addr);
-            }
+            candidates.entry(node.addr).or_insert(Some(node.id));
         }
     }
-
     let mut queried: HashSet<SocketAddr> = HashSet::new();
     let mut discovered: Vec<SocketAddr> = Vec::new();
     let mut discovered_set: HashSet<SocketAddr> = HashSet::new();
     let mut tokens: Vec<(SocketAddr, Vec<u8>)> = Vec::new();
 
-    while let Some(addr) = queue.pop_front() {
-        if queried.len() >= LOOKUP_MAX_NODES {
+    while queried.len() < LOOKUP_MAX_NODES {
+        // 选择本批节点：未知 id（bootstrap）key 为全 0 → 排最前；已知 id 按 XOR 距离升序。
+        let mut pool: Vec<(SocketAddr, [u8; 20])> = candidates
+            .iter()
+            .filter(|(addr, _)| !queried.contains(*addr))
+            .map(|(addr, id)| {
+                let key = match id {
+                    Some(id) => xor20(id, info_hash),
+                    None => [0u8; 20],
+                };
+                (*addr, key)
+            })
+            .collect();
+        pool.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+        pool.truncate(LOOKUP_FANOUT);
+        if pool.is_empty() {
             break;
         }
-        if !queried.insert(addr) {
-            continue;
-        }
-        let tid = next_tid(tid_counter);
-        let packet = build_query(
-            &tid,
-            "get_peers",
-            vec![
-                ("id", Node::bytes(node_id)),
-                ("info_hash", Node::bytes(*info_hash)),
-            ],
-        );
-        let Some(KrpcMessage::Response { values, .. }) =
-            send_query_wait(socket, responses_rx, addr, tid, &packet, request_timeout).await
-        else {
-            continue;
-        };
-        // 记录响应者节点。
-        if let Some(id) = values.get(b"id").and_then(bytes20) {
-            let mut guard = state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            guard.routing.insert(id, addr);
-        }
-        if let Some(token) = values.get(b"token").and_then(Node::as_bytes) {
-            tokens.push((addr, token.to_vec()));
-        }
-        if let Some(list) = values.get(b"values").and_then(Node::as_list) {
-            for entry in list {
-                if let Some(peer) = entry.as_bytes().and_then(decode_peer) {
-                    if discovered_set.insert(peer) {
-                        discovered.push(peer);
-                        if let Some(tx) = progress {
-                            let _ = tx.send(vec![peer]);
-                        }
-                    }
-                }
+
+        // 并发发送本批 get_peers。
+        let mut pending: HashMap<Vec<u8>, SocketAddr> = HashMap::new();
+        for (addr, _) in &pool {
+            queried.insert(*addr);
+            let tid = next_tid(tid_counter);
+            let packet = build_query(
+                &tid,
+                "get_peers",
+                vec![
+                    ("id", Node::bytes(node_id)),
+                    ("info_hash", Node::bytes(*info_hash)),
+                ],
+            );
+            if socket.send_to(&packet, addr).await.is_ok() {
+                pending.insert(tid, *addr);
             }
         }
-        if let Some(nodes) = values.get(b"nodes").and_then(Node::as_bytes) {
-            if let Ok(decoded) = decode_nodes(nodes) {
-                let mut guard = state
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                for (id, node_addr) in decoded {
-                    guard.routing.insert(id, node_addr);
-                    if queued.insert(node_addr)
-                        && !queried.contains(&node_addr)
-                        && queried.len() + queue.len() < LOOKUP_MAX_NODES
-                    {
-                        queue.push_back(node_addr);
+        let deadline = tokio::time::Instant::now() + request_timeout;
+        while !pending.is_empty() {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            match tokio::time::timeout(remaining, responses_rx.recv()).await {
+                Ok(Some((src, msg))) => match msg {
+                    KrpcMessage::Response {
+                        transaction,
+                        values,
+                    } if pending.get(&transaction) == Some(&src) => {
+                        pending.remove(&transaction);
+                        // 记录响应者节点。
+                        if let Some(id) = values.get(b"id").and_then(bytes20) {
+                            {
+                                let mut guard = state
+                                    .lock()
+                                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                                guard.routing.insert(id, src);
+                            }
+                            candidates.insert(src, Some(id));
+                        }
+                        if let Some(token) = values.get(b"token").and_then(Node::as_bytes) {
+                            tokens.push((src, token.to_vec()));
+                        }
+                        if let Some(list) = values.get(b"values").and_then(Node::as_list) {
+                            for entry in list {
+                                if let Some(peer) = entry.as_bytes().and_then(decode_peer) {
+                                    if discovered_set.insert(peer) {
+                                        discovered.push(peer);
+                                        if let Some(tx) = progress {
+                                            let _ = tx.send(vec![peer]);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(nodes) = values.get(b"nodes").and_then(Node::as_bytes) {
+                            if let Ok(decoded) = decode_nodes(nodes) {
+                                let mut guard = state
+                                    .lock()
+                                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                                for (id, node_addr) in decoded {
+                                    guard.routing.insert(id, node_addr);
+                                    let known = candidates.contains_key(&node_addr);
+                                    if known
+                                        || (candidates.len() < LOOKUP_MAX_CANDIDATES
+                                            && !queried.contains(&node_addr))
+                                    {
+                                        candidates.insert(node_addr, Some(id));
+                                    }
+                                }
+                            }
+                        }
                     }
-                }
+                    KrpcMessage::Error {
+                        transaction,
+                        code,
+                        message,
+                    } if pending.get(&transaction) == Some(&src) => {
+                        pending.remove(&transaction);
+                        tracing::debug!(peer = %src, code, message = %message, "DHT 返回错误");
+                    }
+                    _ => {}
+                },
+                Ok(None) => break,
+                Err(_) => break,
             }
         }
     }
 
-    // 向返回 token 的节点通告自身（最多 K 个）。
+    // 向返回 token 的节点并发通告自身（最多 K 个；至多等一个请求超时，尽力而为）。
     let port = announce_peer.port();
+    let mut pending_announce: HashMap<Vec<u8>, SocketAddr> = HashMap::new();
     for (addr, token) in tokens.into_iter().take(K_BUCKET) {
         let tid = next_tid(tid_counter);
         let packet = build_query(
@@ -953,7 +1022,29 @@ async fn lookup_and_announce(
                 ("implied_port", Node::integer(0)),
             ],
         );
-        let _ = send_query_wait(socket, responses_rx, addr, tid, &packet, request_timeout).await;
+        if socket.send_to(&packet, addr).await.is_ok() {
+            pending_announce.insert(tid, addr);
+        }
+    }
+    let deadline = tokio::time::Instant::now() + request_timeout;
+    while !pending_announce.is_empty() {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        match tokio::time::timeout(remaining, responses_rx.recv()).await {
+            Ok(Some((src, msg))) => {
+                let transaction = match &msg {
+                    KrpcMessage::Response { transaction, .. }
+                    | KrpcMessage::Error { transaction, .. } => transaction,
+                    KrpcMessage::Query { .. } => continue,
+                };
+                if pending_announce.get(transaction) == Some(&src) {
+                    pending_announce.remove(transaction);
+                }
+            }
+            Ok(None) | Err(_) => break,
+        }
     }
     // 本地登记：本地节点可直接作为 get_peers 的响应者提供该 peer。
     {

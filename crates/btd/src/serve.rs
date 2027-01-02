@@ -95,8 +95,13 @@ const DEFAULT_DHT_BOOTSTRAP: &[&str] = &[
     "dht.transmissionbt.com:6881",
 ];
 /// 通过链接添加 torrent 时，magnet 元数据获取的整体超时（M28 适配网页添加 BT 链接；
-/// 容纳 tracker announce 与 DHT 查找各阶段的最长等待）。
+/// 容纳 tracker announce、DHT 查找与多个候选 peer 的拉取尝试）。
 const METADATA_RESOLVE_TIMEOUT: Duration = Duration::from_secs(60);
+/// 通过链接添加 torrent 时，magnet 对单个候选 peer 的连接/握手/请求超时（M28 适配：
+/// 公网大量候选 peer 不可达或超时，缩短单 peer 超时以便在整体预算内尝试更多 peer）。
+const MAGNET_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const MAGNET_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+const MAGNET_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 /// 通过链接添加 torrent 时，下载 `.torrent` URL 的整体超时（M28 适配）。
 const TORRENT_URL_FETCH_TIMEOUT: Duration = Duration::from_secs(20);
 /// 通过链接添加 torrent 时，链接输入的最大长度（字节）。
@@ -1554,6 +1559,9 @@ impl Session {
                 tracing::info!(bootstrap = ?bootstrap, "DHT 已启用（每任务随机 UDP 端口）");
                 let mut config = btd_core::dht::DhtConfig::new(0);
                 config.bootstrap = bootstrap;
+                // M28 适配：公网 DHT 节点通常 <500 ms 响应；1 s 超时让不响应节点更快出局，
+                // 并行迭代能在 20 s 的 DHT 查找预算内收敛到持有目标 info_hash 的节点。
+                config.request_timeout = Duration::from_millis(1000);
                 Some(config)
             }
         };
@@ -3133,6 +3141,9 @@ async fn add_torrent_link(
         options.port = state.session.bt_port;
         options.encryption = state.session.encryption;
         options.dht = state.session.dht.clone();
+        options.connect_timeout = MAGNET_CONNECT_TIMEOUT;
+        options.handshake_timeout = MAGNET_HANDSHAKE_TIMEOUT;
+        options.request_timeout = MAGNET_REQUEST_TIMEOUT;
         let resolved = tokio::time::timeout(
             METADATA_RESOLVE_TIMEOUT,
             btd_core::magnet::resolve_metadata(&parsed, &options),
