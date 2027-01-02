@@ -71,7 +71,7 @@
 | M9 | magnet（BEP 9/10） | 2–3 天 | 仅验收标准 |
 | M10 | DHT + UDP tracker + PEX | 4–6 天 | 仅验收标准 |
 
-> 实现状态（2027-01-02）：M0–M10 已全部实现并通过 v0.5 验收（`cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`、`web` 的 `vue-tsc --noEmit` + `npm run build`、ignored 的 rqbit 互通测试 6 项全部通过）；2027-01-01 M11（pause/resume）、M12（守护进程做种，含 `--no-seed`）、M13（文件选择/优先级/顺序下载）、M14（限速）、M15（队列与并发上限）、M16（多 tracker tier）、M17（断点缓存 fastresume）、M18（IPv6 与通告地址）、M19（Fast 扩展）、M20（LSD 与端口映射）、M21（web seed）、2027-01-02 M22（SOCKS5 代理）、M23（BEP 52 v2/hybrid）已完成并通过验收（同上命令 + rqbit 互通 8 项；v0.6 与 v0.7 已完成，v0.8 进行中（M23 已完成））；后续规划见 §9 路线图（v0.6–v1.0）。
+> 实现状态（2027-01-02）：M0–M10 已全部实现并通过 v0.5 验收（`cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`、`web` 的 `vue-tsc --noEmit` + `npm run build`、ignored 的 rqbit 互通测试 6 项全部通过）；2027-01-01 M11（pause/resume）、M12（守护进程做种，含 `--no-seed`）、M13（文件选择/优先级/顺序下载）、M14（限速）、M15（队列与并发上限）、M16（多 tracker tier）、M17（断点缓存 fastresume）、M18（IPv6 与通告地址）、M19（Fast 扩展）、M20（LSD 与端口映射）、M21（web seed）、2027-01-02 M22（SOCKS5 代理）、M23（BEP 52 v2/hybrid）、M24（MSE 加密）已完成并通过验收（同上命令 + rqbit 互通 8 项；v0.6 与 v0.7 已完成，v0.8 进行中（M23–M24 已完成））；后续规划见 §9 路线图（v0.6–v1.0）。
 
 估算假设：熟悉 Rust、每天 4–6 小时、含测试；仅作相对参考。
 
@@ -681,6 +681,19 @@ Have: 0-1
 - 已知限制（权威记录）：hybrid 走 v1 层且不实现 v2 升级握手（不加入 v2-only swarm；v2-only 对端互通未验证，rqbit 9.1 不支持纯 v2 torrent，仅验证 hybrid v1 层互通）；hybrid magnet 仅提供 btmh 时无法确定 v1 网络 hash（报错，需同时提供 btih）；peer 握手/tracker（含 UDP）/DHT/LSD/serve 路由/CLI 与 API 展示/fastresume 缓存仍使用 20 字节截断 hash（CLI/API 展示 40 hex，不显示完整 64 位 v2 hash）；BEP 52 hash 消息仅实现最小子集：客户端只请求 `base layer = piece layer`、`proof layers = 0` 且 ≤ 512 分块，入站做种连接仅响应同一 piece 层、`proof layers = 0`、长度 2..=512 的请求（不提供叶子层、proof 哈希与紧邻 piece 请求的强制响应规则），magnet v2 依赖对端支持该子集，单 piece 文件无需 hash request；不做按块 proof/部分 piece 验证；`piece length` 上限仍 256 MiB，v2 单 piece 大文件根计算与内存占用未做流式优化；file tree 非 UTF-8/不安全路径拒绝（不清洗/改名），仅识别 BEP 47 `p` 属性（`l`/`x`/`h` 忽略）；hybrid 进度 `total_bytes` 与目标字节按 v1 线性长度（含 padding 字节），padding 文件不进入文件列表/文件选择；`btd serve` 未新增 v2 展示字段；未与 libtorrent 等第三方 v2 客户端实测。
 - 验收命令：`cargo fmt --all --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo test --workspace`；`cd web && npm ci && npm run typecheck && npm run build`；`cargo test -p btd --test rqbit_interop -- --ignored --test-threads=1`。
 
+### M24 任务单：MSE 加密（v0.8）
+
+- 依赖：不新增 crate（复用 `sha1` 与 `rand`；RC4 与 768 位 DH 模幂为新建 `btd-core/src/mse.rs` 内的纯 Rust 定长实现，`#![forbid(unsafe_code)]`）。
+- 模块 `btd_core::mse`：`EncryptionPolicy`（`Disabled`/`Enabled`/`Forced`）；`Rc4`（标准 KSA/PRGA，每方向初始化后丢弃前 1024 字节）；`Rc4Reader`/`Rc4Writer`（包装 `AsyncRead`/`AsyncWrite`，透明加解密握手后的消息流）；768 位 DH 固定素数（与 libtorrent MSE 相同）+ 生成元 2、160 位随机私钥、96 字节大端公钥/共享密钥；SHA-1 派生 `keyA`/`keyB` RC4 密钥与 `req1`/`req2`/`req3` 同步/混淆哈希；完整 PE 握手（`Ya || PadA`、`Yb || PadB`、`sync_hash`、混淆 `req2` 哈希、`VC`、`crypto_provide/select`、`PadC/PadD`、`len(IA)`/`IA`）。
+- 协议行为：发起方 `Disabled`（默认）只走明文标准握手；`Enabled` 提供 RC4+明文（`0x03`），MSE 握手失败、超时或识别到明文对端握手头时重连回退明文；`Forced` 只提供 RC4（`0x02`）并要求选中 RC4，失败不回退；入站始终同时接受明文与 MSE，MSE 优先选 RC4（提供 `0x02` 时），否则按明文选择（`0x01`）继续（PE 握手仍用 RC4，此后消息流明文）。
+- 对等连接集成：`conn.rs` 出站握手与入站握手在拆分 `TcpStream` 前完成（入站先读 20 字节判断明文协议头/BT 或 MSE；全零非法前缀立即拒绝），之后用 `Rc4Reader`/`Rc4Writer`（可选 RC4）承载消息读写；出站 `PeerWriter` 以完整帧为单位加密，`have` 收尾等路径同样经过加密。
+- 共享监听（`btd serve`）：`InboundConnection` 携带可选 MSE 路由阶段状态；调度器对加密入站先完成响应方路由阶段（DH 公钥交换、找 `sync_hash`、解出 `HASH('req2', info_hash)`），按路由表匹配 torrent 后交给对应入站任务完成剩余握手（校验 info_hash）；明文路径保持 68 字节握手头窥视路由。
+- magnet：`MagnetOptions.encryption` 遵循同一出站策略与 `Enabled` 回退；加密流上继续 `ut_metadata` 与 BEP 52 `hash request`。
+- CLI：`btd download` 与 `btd serve` 新增 `--encrypt <disabled|enabled|forced>`（默认 `disabled`）；magnet 元数据获取与 serve 添加的 torrent 出站连接遵循该策略；`btd probe`/`btd peers`/tracker/HTTP web seed 不加密。
+- 测试：mse 单元测试（RC4 已知向量、DH 公钥/共享密钥参考向量与非法公钥拒绝、RC4/明文协商、双方向流加解密、预读字节与 `Rc4Writer` 部分写、明文对端识别、错误 info_hash 拒绝）；engine（`Enabled`/`Forced` 对 MSE mock 对端下载并协商 RC4；`Enabled` 对明文 mock 重连回退成功；`Forced` 对明文 mock 不回退并失败；入站同时接受明文与 MSE `Enabled`/`Forced` leecher，错误 info_hash 拒绝）；magnet（MSE 对端 `Forced`/`Enabled` 成功、`Enabled` 回退明文、`Forced` 拒绝明文）；serve（共享监听加密连接按 `req2` 路由并做种、未知 info_hash 拒绝）；CLI（`--encrypt` help/非法值退出 2、`--encrypt forced/enabled` 对 MSE mock 下载）；rqbit 明文互通不回归。
+- 已知限制（权威记录）：仅实现 MSE/PE 的 RC4 模式（不支持 AES 等其它模式；RC4 为兼容 MSE 必需的弱流密码）；MSE 仅覆盖 peer TCP 连接与 magnet 元数据 peer 连接，HTTP(S)/UDP tracker、DHT、LSD、web seed、`btd probe`、`btd peers` 不加密；入站始终同时接受明文与 RC4，不提供强制入站加密开关；`Enabled` 回退会新建 TCP 重连，失败尝试与回退尝试各受 `handshake_timeout` 约束；对端发送非明文协议头的非法握手可能等到握手超时才关闭；768 位 DH 模幂为固定 12 limb 纯 Rust 实现，未做常数时间加固（理论本地计时侧信道）；不支持 uTP 加密与加密通道内其它扩展差异；未与真实 libtorrent 客户端联测（已用独立实现交叉验证双向 RC4 与明文选择握手）；`--encrypt` 只控制出站，不影响入站接受策略。
+- 验收命令：`cargo fmt --all --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo test --workspace`；`cd web && npm ci && npm run typecheck && npm run build`；`cargo test -p btd --test rqbit_interop -- --ignored --test-threads=1`。
+
 ## 7. 主要风险
 
 - `info_hash` 取错字节 → M1 固定向量 + 独立实现交叉核对。
@@ -765,7 +778,7 @@ Have: 0-1
 - **M23 BEP 52 v2/hybrid**（5–8 天，2027-01-02 已完成）
   - 范围：v2 `.torrent`（`meta version 2`、file tree、merkle piece layers）与 hybrid 解析；v2 info_hash 与 magnet `btmh`；SHA-256 校验与存储偏移；hybrid 走 v1 层或双栈由任务单定；DHT v2（截断 info_hash）可选。
   - 验收：fixturegen 扩展生成 v2/hybrid 夹具；v2 与 hybrid 下载完成；错误 merkle 被拒；magnet v2 下载；与支持 v2 的对端互通（如有）。
-- **M24 MSE 加密**（3–5 天）
+- **M24 MSE 加密**（3–5 天，2027-01-02 已完成）
   - 范围：PE 握手与 RC4 流加密；出站策略（禁用/尽力/强制）、入站同时接受明文与加密；握手失败回退明文。
   - 验收：mock 对端加密/明文双通；策略开关测试；明文互通不回归。
 - **M25 uTP（BEP 29）**（5–8 天）

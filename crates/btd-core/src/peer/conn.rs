@@ -2,14 +2,16 @@
 //! - [`probe`] 单连接探测（M3）：连接 → 握手 → 收集 bitfield/have；
 //! - `run_peer_task` 下载用的每连接任务（M4/M5）：握手 → interested → unchoke → 流水线请求 →
 //!   收块交给 PieceManager → 广播 have；处理 keepalive、请求超时与空闲超时；
-//!   自 M10 起还支持 BEP 10 扩展握手与 BEP 11 PEX（`ut_pex`）收发。
+//!   自 M10 起还支持 BEP 10 扩展握手与 BEP 11 PEX（`ut_pex`）收发；
+//!   自 M24 起出站按 `EngineConfig::encryption` 执行 MSE/PE 握手与 RC4 流加密（失败回退明文），
+//!   入站同时接受明文与 MSE 加密连接。
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::io::{AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio::time::{Instant, timeout};
@@ -17,10 +19,11 @@ use tokio_util::sync::CancellationToken;
 
 use crate::BLOCK_SIZE;
 use crate::engine::{
-    EngineConfig, InboundDirective, InboundEvent, MAX_CONSECUTIVE_TIMEOUTS, PeerCloseKind,
-    PeerDirective, PeerEvent, PieceCommand, Progress,
+    EngineConfig, InboundConnection, InboundDirective, InboundEvent, MAX_CONSECUTIVE_TIMEOUTS,
+    PeerCloseKind, PeerDirective, PeerEvent, PieceCommand, Progress,
 };
 use crate::metainfo::Metainfo;
+use crate::mse::{self, EncryptionPolicy, MseError, Negotiated, Rc4Reader, Rc4Writer};
 use crate::peer::bitfield::{Bitfield, BitfieldError};
 use crate::peer::handshake::{self, Handshake, HandshakeError};
 use crate::peer::message::{self, Message, MessageError};
@@ -177,6 +180,8 @@ impl Drop for AbortOnDrop {
 }
 
 /// 发送一条消息并 flush（带写超时）；任何失败都按连接错误处理（返回值仅表示成功/失败）。
+///
+/// 写入器可以是明文 `OwnedWriteHalf`，也可以是带 RC4 的 [`Rc4Writer`]（M24）。
 async fn send_peer_message<W: AsyncWrite + Unpin>(
     writer: &mut W,
     message: &Message,
@@ -239,47 +244,105 @@ async fn run_peer_session(
     // 取消（暂停/移除/关闭）时立即中断连接与握手并关闭套接字：否则沉默的对端会一直占着
     // 连接直到 connect/handshake 超时，暂停后仍有残留连接与流量。
     // M22：配置了 SOCKS5 时 TCP 连接经代理（CONNECT），否则直连。
-    let connect_result = tokio::select! {
+    // M24：按 config.encryption 执行明文或 MSE 握手；enabled 在 MSE 失败/超时后重连回退明文。
+    let mut own_handshake = Handshake::new(metainfo.info_hash, own_peer_id);
+    // M19：置 fast 扩展位（BEP 6，reserved[7] |= 0x04）。
+    own_handshake.reserved[7] |= 0x04;
+    if config.pex_enabled {
+        // BEP 10：置扩展协议位（reserved[5] |= 0x10），随后发送扩展握手声明 ut_pex。
+        own_handshake.reserved[5] |= 0x10;
+    }
+    let own_bytes = own_handshake.encode();
+    let policy = config.encryption;
+
+    let (stream, negotiated) = match tokio::select! {
         biased;
         _ = cancel.cancelled() => return PeerCloseKind::DialFailed,
-        result = timeout(config.connect_timeout, async {
-            match &config.socks5 {
-                Some(proxy) => crate::socks5::connect(proxy, addr, config.connect_timeout)
-                    .await
-                    .map_err(|err| err.to_string()),
-                None => TcpStream::connect(addr).await.map_err(|err| err.to_string()),
+        result = async {
+            let mut use_mse = policy != EncryptionPolicy::Disabled;
+            loop {
+                let connect_result = timeout(config.connect_timeout, async {
+                    match &config.socks5 {
+                        Some(proxy) => crate::socks5::connect(proxy, addr, config.connect_timeout)
+                            .await
+                            .map_err(|err| err.to_string()),
+                        None => TcpStream::connect(addr).await.map_err(|err| err.to_string()),
+                    }
+                })
+                .await;
+                let mut stream = match connect_result {
+                    Ok(Ok(stream)) => stream,
+                    Ok(Err(err)) => {
+                        tracing::debug!(peer = %addr, error = %err, "连接 peer 失败");
+                        return Err(());
+                    }
+                    Err(_) => return Err(()),
+                };
+                let attempt = timeout(config.handshake_timeout, async {
+                    if use_mse {
+                        mse::initiate(
+                            &mut stream,
+                            &metainfo.info_hash,
+                            &own_bytes,
+                            &own_peer_id,
+                            policy,
+                        )
+                        .await
+                    } else {
+                        stream.write_all(&own_bytes).await?;
+                        stream.flush().await?;
+                        let remote = handshake::read_handshake(
+                            &mut stream,
+                            &metainfo.info_hash,
+                            &own_peer_id,
+                        )
+                        .await?;
+                        Ok::<Negotiated, MseError>(Negotiated::plaintext(remote))
+                    }
+                })
+                .await;
+                match attempt {
+                    Ok(Ok(negotiated)) => {
+                        if use_mse {
+                            tracing::debug!(peer = %addr, ?negotiated.mode, "MSE 握手完成");
+                        }
+                        break Ok((stream, negotiated));
+                    }
+                    Ok(Err(err)) => {
+                        if policy == EncryptionPolicy::Enabled && use_mse {
+                            tracing::debug!(peer = %addr, error = %err, "MSE 握手失败，回退明文重连");
+                            use_mse = false;
+                            continue;
+                        }
+                        tracing::debug!(peer = %addr, error = %err, "握手失败");
+                        return Err(());
+                    }
+                    Err(_) => {
+                        if policy == EncryptionPolicy::Enabled && use_mse {
+                            tracing::debug!(peer = %addr, "MSE 握手超时，回退明文重连");
+                            use_mse = false;
+                            continue;
+                        }
+                        return Err(());
+                    }
+                }
             }
-        }) => result,
+        } => result,
+    } {
+        Ok(value) => value,
+        Err(()) => return PeerCloseKind::DialFailed,
     };
-    let stream = match connect_result {
-        Ok(Ok(stream)) => stream,
-        Ok(Err(err)) => {
-            tracing::debug!(peer = %addr, error = %err, "连接 peer 失败");
-            return PeerCloseKind::DialFailed;
-        }
-        Err(_) => return PeerCloseKind::DialFailed,
-    };
-    let (mut reader, mut writer) = stream.into_split();
-    let handshake_result = tokio::select! {
-        biased;
-        _ = cancel.cancelled() => return PeerCloseKind::DialFailed,
-        result = timeout(config.handshake_timeout, async {
-            let mut own = Handshake::new(metainfo.info_hash, own_peer_id);
-            // M19：置 fast 扩展位（BEP 6，reserved[7] |= 0x04）。
-            own.reserved[7] |= 0x04;
-            if config.pex_enabled {
-                // BEP 10：置扩展协议位（reserved[5] |= 0x10），随后发送扩展握手声明 ut_pex。
-                own.reserved[5] |= 0x10;
-            }
-            writer.write_all(&own.encode()).await?;
-            writer.flush().await?;
-            handshake::read_handshake(&mut reader, &metainfo.info_hash, &own_peer_id).await
-        }) => result,
-    };
-    let remote_fast = match handshake_result {
-        Ok(Ok(remote_handshake)) => remote_handshake.supports_fast(),
-        _ => return PeerCloseKind::DialFailed,
-    };
+    let Negotiated {
+        remote_handshake,
+        send,
+        recv,
+        leftover,
+        ..
+    } = negotiated;
+    let remote_fast = remote_handshake.supports_fast();
+    let (read_half, write_half) = stream.into_split();
+    let mut reader = Rc4Reader::new(read_half, recv, leftover);
+    let mut writer = Rc4Writer::new(write_half, send);
 
     // 2. 已连接：通知引擎，并向 PieceManager 注册（初始可用位图为空）。
     let _ = event_tx.send(PeerEvent::Connected { peer, addr });
@@ -633,8 +696,7 @@ async fn run_peer_session(
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_inbound_task(
     peer: PeerId,
-    stream: TcpStream,
-    addr: SocketAddr,
+    conn: InboundConnection,
     metainfo: Arc<Metainfo>,
     own_peer_id: [u8; 20],
     config: EngineConfig,
@@ -647,34 +709,81 @@ pub(crate) async fn run_inbound_task(
     cancel: CancellationToken,
 ) {
     let info_hash_hex = hex::encode(metainfo.info_hash);
-    let (mut reader, mut writer) = stream.into_split();
+    let InboundConnection {
+        mut stream,
+        addr,
+        mse: routed_mse,
+    } = conn;
+    let mut own = Handshake::new(metainfo.info_hash, own_peer_id);
+    // M19：置 fast 扩展位（BEP 6）。
+    own.reserved[7] |= 0x04;
+    let own_bytes = own.encode();
 
-    // 1. 握手：双方各自发送握手并校验对方（info_hash 一致、不是自己连自己）。
+    // 1. 握手：入站同时接受明文与 MSE（M24）；共享监听已完成 MSE 路由阶段时直接续完握手。
+    //    明文对端由 BEP 3 发起方先发 68 字节握手；加密对端首字节不是协议头，按 MSE 响应方处理。
     // 取消（暂停/移除/关闭）时立即中断握手并关闭套接字，避免被沉默对端占用到握手超时。
-    let mut remote_fast = false;
-    let handshake_ok: bool = tokio::select! {
+    let handshake_result = tokio::select! {
         biased;
-        _ = cancel.cancelled() => false,
+        _ = cancel.cancelled() => None,
         result = timeout(config.handshake_timeout, async {
-            let mut own = Handshake::new(metainfo.info_hash, own_peer_id);
-            // M19：置 fast 扩展位（BEP 6）。
-            own.reserved[7] |= 0x04;
-            writer.write_all(&own.encode()).await?;
-            writer.flush().await?;
-            handshake::read_handshake(&mut reader, &metainfo.info_hash, &own_peer_id).await
-        }) => match result {
-            Ok(Ok(remote)) => {
-                remote_fast = remote.supports_fast();
-                true
+            if let Some(routed) = routed_mse {
+                if routed.info_hash != metainfo.info_hash {
+                    return Err(MseError::InfoHashMismatch);
+                }
+                routed
+                    .responder
+                    .finish(&mut stream, &metainfo.info_hash, &own_bytes, &own_peer_id)
+                    .await
+            } else {
+                let mut first = [0u8; 20];
+                stream.read_exact(&mut first).await?;
+                if mse::is_plaintext_handshake_prefix(&first) {
+                    // 明文：收到对端握手头后回送本端完整握手，再读剩余 48 字节。
+                    stream.write_all(&own_bytes).await?;
+                    stream.flush().await?;
+                    let mut rest = [0u8; handshake::HANDSHAKE_LEN - 20];
+                    stream.read_exact(&mut rest).await?;
+                    let mut full = [0u8; handshake::HANDSHAKE_LEN];
+                    full[..20].copy_from_slice(&first);
+                    full[20..].copy_from_slice(&rest);
+                    let remote = handshake::parse(&full, &metainfo.info_hash, &own_peer_id)?;
+                    Ok(Negotiated::plaintext(remote))
+                } else if first.iter().all(|&byte| byte == 0) {
+                    // 全零前缀既不是合法 MSE 公钥也不是 BT 协议头（例如全零非法握手）。
+                    Err(MseError::Protocol("非法握手头"))
+                } else {
+                    // MSE：first 是对端 96 字节 DH 公钥的前 20 字节。
+                    mse::accept(
+                        &mut stream,
+                        &metainfo.info_hash,
+                        &own_bytes,
+                        &own_peer_id,
+                        &first,
+                    )
+                    .await
+                }
             }
-            _ => false,
-        },
+        }) => Some(result),
     };
-    if !handshake_ok {
-        tracing::debug!(info_hash = %info_hash_hex, peer = %addr, "入站握手失败或已取消");
-        let _ = event_tx.send(InboundEvent::Closed { peer });
-        return;
-    }
+    let negotiated = match handshake_result {
+        Some(Ok(Ok(negotiated))) => negotiated,
+        _ => {
+            tracing::debug!(info_hash = %info_hash_hex, peer = %addr, "入站握手失败或已取消");
+            let _ = event_tx.send(InboundEvent::Closed { peer });
+            return;
+        }
+    };
+    let Negotiated {
+        remote_handshake,
+        send,
+        recv,
+        leftover,
+        ..
+    } = negotiated;
+    let remote_fast = remote_handshake.supports_fast();
+    let (read_half, write_half) = stream.into_split();
+    let mut reader = Rc4Reader::new(read_half, recv, leftover);
+    let mut writer = Rc4Writer::new(write_half, send);
 
     progress.peer_connected();
     tracing::info!(info_hash = %info_hash_hex, peer = %addr, "入站 peer 已连接");

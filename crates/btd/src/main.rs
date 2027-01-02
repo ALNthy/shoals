@@ -31,6 +31,27 @@ use serde::Serialize;
 use tokio_util::sync::CancellationToken;
 use tracing_subscriber::EnvFilter;
 
+/// MSE/PE 出站加密策略 CLI 值（M24）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub(crate) enum EncryptArg {
+    /// 禁用（默认）：出站只用明文握手
+    Disabled,
+    /// 尽力：先尝试 MSE，失败回退明文
+    Enabled,
+    /// 强制：只用 MSE/RC4，失败即断开
+    Forced,
+}
+
+impl From<EncryptArg> for btd_core::mse::EncryptionPolicy {
+    fn from(value: EncryptArg) -> Self {
+        match value {
+            EncryptArg::Disabled => Self::Disabled,
+            EncryptArg::Enabled => Self::Enabled,
+            EncryptArg::Forced => Self::Forced,
+        }
+    }
+}
+
 /// BitTorrent 下载器（CLI + 本地守护进程）。
 #[derive(Debug, Parser)]
 #[command(name = "btd", version, about)]
@@ -155,6 +176,9 @@ struct DownloadArgs {
     /// SOCKS5 密码（需与 --socks5-user 同时给出）
     #[arg(long, requires_all = ["socks5", "socks5_user"])]
     socks5_password: Option<String>,
+    /// 出站 MSE/PE 加密策略（M24）：disabled（默认）/enabled（尽力，失败回退明文）/forced（强制）
+    #[arg(long, value_name = "POLICY", value_enum, default_value = "disabled")]
+    encrypt: EncryptArg,
     /// 启用 DHT（BEP 5）的 UDP 监听端口（0 表示由系统分配随机端口）
     #[arg(long)]
     dht_port: Option<u16>,
@@ -364,6 +388,7 @@ fn cmd_download(args: &DownloadArgs) -> Result<()> {
         let mut options = MagnetOptions::new(tracker::generate_peer_id());
         options.port = args.port;
         options.extra_peers = args.peers.clone();
+        options.encryption = args.encrypt.into();
         let resolved = runtime
             .block_on(magnet::resolve_metadata(&link, &options))
             .context("从 magnet 链接获取 metadata 失败")?;
@@ -421,6 +446,7 @@ fn cmd_download(args: &DownloadArgs) -> Result<()> {
             }
             proxy
         }),
+        encryption: args.encrypt.into(),
         rate_limits: RateLimitHandles {
             download: (args.max_down > 0).then(|| Arc::new(RateLimiter::new(args.max_down))),
             upload: (args.max_up > 0).then(|| Arc::new(RateLimiter::new(args.max_up))),

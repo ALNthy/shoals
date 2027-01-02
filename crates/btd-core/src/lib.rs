@@ -12,6 +12,7 @@ pub mod error;
 pub mod lsd;
 pub mod magnet;
 pub mod metainfo;
+pub mod mse;
 pub mod peer;
 pub mod pex;
 pub mod piece;

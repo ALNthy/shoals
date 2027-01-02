@@ -653,6 +653,8 @@ pub struct MagnetOptions {
     pub request_timeout: Duration,
     /// 单次 tracker announce 的超时。
     pub announce_timeout: Duration,
+    /// 出站 MSE/PE 加密策略（M24）：默认 `Disabled`（明文）；`Enabled` 失败回退明文；`Forced` 仅加密。
+    pub encryption: crate::mse::EncryptionPolicy,
 }
 
 impl MagnetOptions {
@@ -666,6 +668,7 @@ impl MagnetOptions {
             handshake_timeout: HANDSHAKE_TIMEOUT,
             request_timeout: REQUEST_TIMEOUT,
             announce_timeout: tracker::DEFAULT_ANNOUNCE_TIMEOUT,
+            encryption: crate::mse::EncryptionPolicy::Disabled,
         }
     }
 }
@@ -842,28 +845,73 @@ async fn fetch_from_peer(
     let failed = |reason: String| MagnetError::FetchFailed { peer: addr, reason };
 
     // 1. 连接与标准握手：reserved[5] |= 0x10 声明扩展协议支持。
-    let stream = match timeout(options.connect_timeout, TcpStream::connect(addr)).await {
-        Ok(Ok(stream)) => stream,
-        Ok(Err(err)) => return Err(failed(format!("连接失败：{err}"))),
-        Err(_) => return Err(failed("连接超时".to_string())),
-    };
-    let (mut reader, mut writer) = stream.into_split();
+    //    M24：按 options.encryption 执行明文或 MSE 握手；enabled 在 MSE 失败/超时后重连回退明文。
     let mut own_handshake = Handshake::new(link.info_hash, options.peer_id);
     own_handshake.reserved[5] |= 0x10;
-    let handshake_result = timeout(options.handshake_timeout, async {
-        writer.write_all(&own_handshake.encode()).await?;
-        writer.flush().await?;
-        handshake::read_handshake(&mut reader, &link.info_hash, &options.peer_id).await
-    })
-    .await;
-    let remote_handshake = match handshake_result {
-        Ok(Ok(remote)) => remote,
-        Ok(Err(err)) => return Err(failed(format!("握手失败：{err}"))),
-        Err(_) => return Err(failed("握手超时".to_string())),
+    let own_bytes = own_handshake.encode();
+    let policy = options.encryption;
+    let mut use_mse = policy != crate::mse::EncryptionPolicy::Disabled;
+    let (mut reader, mut writer) = loop {
+        let mut stream = match timeout(options.connect_timeout, TcpStream::connect(addr)).await {
+            Ok(Ok(stream)) => stream,
+            Ok(Err(err)) => return Err(failed(format!("连接失败：{err}"))),
+            Err(_) => return Err(failed("连接超时".to_string())),
+        };
+        let attempt = if use_mse {
+            timeout(
+                options.handshake_timeout,
+                crate::mse::initiate(
+                    &mut stream,
+                    &link.info_hash,
+                    &own_bytes,
+                    &options.peer_id,
+                    policy,
+                ),
+            )
+            .await
+            .map(|result| result.map_err(|err| err.to_string()))
+        } else {
+            timeout(options.handshake_timeout, async {
+                stream
+                    .write_all(&own_bytes)
+                    .await
+                    .map_err(|err| err.to_string())?;
+                stream.flush().await.map_err(|err| err.to_string())?;
+                let remote =
+                    handshake::read_handshake(&mut stream, &link.info_hash, &options.peer_id)
+                        .await
+                        .map_err(|err| err.to_string())?;
+                Ok::<_, String>(crate::mse::Negotiated::plaintext(remote))
+            })
+            .await
+        };
+        match attempt {
+            Ok(Ok(negotiated)) => {
+                if !negotiated.remote_handshake.supports_extended() {
+                    return Err(failed("对端不支持扩展协议（BEP 10）".to_string()));
+                }
+                let (read_half, write_half) = stream.into_split();
+                break (
+                    crate::mse::Rc4Reader::new(read_half, negotiated.recv, negotiated.leftover),
+                    crate::mse::Rc4Writer::new(write_half, negotiated.send),
+                );
+            }
+            Ok(Err(reason)) => {
+                if policy == crate::mse::EncryptionPolicy::Enabled && use_mse {
+                    use_mse = false;
+                    continue;
+                }
+                return Err(failed(format!("握手失败：{reason}")));
+            }
+            Err(_) => {
+                if policy == crate::mse::EncryptionPolicy::Enabled && use_mse {
+                    use_mse = false;
+                    continue;
+                }
+                return Err(failed("握手超时".to_string()));
+            }
+        }
     };
-    if !remote_handshake.supports_extended() {
-        return Err(failed("对端不支持扩展协议（BEP 10）".to_string()));
-    }
 
     // 2. 发送本端扩展握手，等待对端扩展握手（忽略 bitfield/have/keepalive 等其它消息）。
     write_message_timeout(
@@ -1105,7 +1153,7 @@ mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};
 
-    use tokio::io::AsyncReadExt;
+    use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
     use tokio::net::TcpListener;
 
     use crate::peer::handshake::HANDSHAKE_LEN;
@@ -2062,5 +2110,185 @@ mod tests {
         assert!(resolved.metainfo.verify_piece(0, &data[..16384]));
         let parsed = metainfo::from_bytes(&resolved.torrent_bytes).expect("保存的 torrent 应合法");
         assert_eq!(parsed.version, metainfo::TorrentVersion::Hybrid);
+    }
+
+    // ---------- M24：magnet 元数据获取经 MSE ----------
+
+    /// 供测试用：在已建立的（明文或加密）连接上提供 ut_metadata 响应。
+    async fn serve_metadata_only<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+        reader: &mut R,
+        writer: &mut W,
+        metadata: &[u8],
+    ) {
+        let ext = build_extension_handshake(Some(metadata.len()));
+        if message::write_message(
+            writer,
+            &Message::Extended {
+                id: 0,
+                payload: ext,
+            },
+        )
+        .await
+        .is_err()
+        {
+            return;
+        }
+        let total_size = metadata.len();
+        loop {
+            let Ok(msg) = message::read_message(reader).await else {
+                break;
+            };
+            if let Message::Extended { id, payload } = msg {
+                if id == 0 {
+                    continue;
+                }
+                let Ok(UtMetadataMessage::Request { piece }) = parse_ut_metadata(&payload) else {
+                    continue;
+                };
+                let start = piece as usize * METADATA_PIECE_SIZE;
+                let response_payload = if start >= total_size {
+                    encode_ut_metadata_reject(piece)
+                } else {
+                    let end = (start + METADATA_PIECE_SIZE).min(total_size);
+                    encode_ut_metadata_data(piece, total_size, &metadata[start..end])
+                };
+                if message::write_message(
+                    writer,
+                    &Message::Extended {
+                        id: OUR_UT_METADATA_ID,
+                        payload: response_payload,
+                    },
+                )
+                .await
+                .is_err()
+                {
+                    return;
+                }
+            }
+        }
+    }
+
+    /// 启动支持多次连接的 mock peer：`mse == true` 要求 MSE（RC4）握手，否则明文握手。
+    async fn spawn_metadata_peer_loop(
+        info_hash: [u8; 20],
+        metadata: Vec<u8>,
+        mse: bool,
+    ) -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("绑定失败");
+        let addr = listener.local_addr().expect("获取地址失败");
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let metadata = metadata.clone();
+                tokio::spawn(async move {
+                    let peer_id = [0x99u8; 20];
+                    let mut own = Handshake::new(info_hash, peer_id);
+                    own.reserved[5] |= 0x10;
+                    let own_bytes = own.encode();
+                    let negotiated = if mse {
+                        match crate::mse::accept(&mut stream, &info_hash, &own_bytes, &peer_id, &[])
+                            .await
+                        {
+                            Ok(negotiated) => negotiated,
+                            Err(_) => return,
+                        }
+                    } else {
+                        let mut client_handshake = [0u8; HANDSHAKE_LEN];
+                        if stream.read_exact(&mut client_handshake).await.is_err() {
+                            return;
+                        }
+                        if stream.write_all(&own_bytes).await.is_err() {
+                            return;
+                        }
+                        crate::mse::Negotiated::plaintext(Handshake::new(info_hash, peer_id))
+                    };
+                    let (read_half, write_half) = stream.into_split();
+                    let mut reader =
+                        crate::mse::Rc4Reader::new(read_half, negotiated.recv, negotiated.leftover);
+                    let mut writer = crate::mse::Rc4Writer::new(write_half, negotiated.send);
+                    serve_metadata_only(&mut reader, &mut writer, &metadata).await;
+                });
+            }
+        });
+        addr
+    }
+
+    #[tokio::test]
+    async fn resolve_metadata_via_mse_peer_with_forced_and_enabled() {
+        let data = sample_metadata(1000);
+        let info_bytes = build_info_bytes("mse.bin", &data);
+        let info_hash: [u8; 20] = Sha1::digest(&info_bytes).into();
+        let addr = spawn_metadata_peer_loop(info_hash, info_bytes, true).await;
+        for policy in [
+            crate::mse::EncryptionPolicy::Forced,
+            crate::mse::EncryptionPolicy::Enabled,
+        ] {
+            let mut options = options_for(addr);
+            options.encryption = policy;
+            let link = MagnetLink {
+                info_hash,
+                info_hash_v2: None,
+                v2_only: false,
+                display_name: None,
+                trackers: Vec::new(),
+            };
+            let resolved = timeout(Duration::from_secs(5), resolve_metadata(&link, &options))
+                .await
+                .expect("解析超时")
+                .unwrap_or_else(|err| panic!("policy={policy:?} 应成功：{err:?}"));
+            assert_eq!(resolved.metainfo.name, "mse.bin");
+            assert_eq!(resolved.metainfo.info_hash, info_hash);
+            let parsed =
+                metainfo::from_bytes(&resolved.torrent_bytes).expect("保存的 torrent 应合法");
+            assert_eq!(parsed.info_hash, info_hash);
+        }
+    }
+
+    #[tokio::test]
+    async fn resolve_metadata_enabled_falls_back_to_plaintext_peer() {
+        let data = sample_metadata(1000);
+        let info_bytes = build_info_bytes("fallback.bin", &data);
+        let info_hash: [u8; 20] = Sha1::digest(&info_bytes).into();
+        let addr = spawn_metadata_peer_loop(info_hash, info_bytes, false).await;
+        let mut options = options_for(addr);
+        options.encryption = crate::mse::EncryptionPolicy::Enabled;
+        let link = MagnetLink {
+            info_hash,
+            info_hash_v2: None,
+            v2_only: false,
+            display_name: None,
+            trackers: Vec::new(),
+        };
+        let resolved = timeout(Duration::from_secs(5), resolve_metadata(&link, &options))
+            .await
+            .expect("解析超时")
+            .expect("enabled 策略应回退明文获取 metadata");
+        assert_eq!(resolved.metainfo.name, "fallback.bin");
+    }
+
+    #[tokio::test]
+    async fn resolve_metadata_forced_rejects_plaintext_peer() {
+        let data = sample_metadata(1000);
+        let info_bytes = build_info_bytes("reject.bin", &data);
+        let info_hash: [u8; 20] = Sha1::digest(&info_bytes).into();
+        let addr = spawn_metadata_peer_loop(info_hash, info_bytes, false).await;
+        let mut options = options_for(addr);
+        options.encryption = crate::mse::EncryptionPolicy::Forced;
+        let link = MagnetLink {
+            info_hash,
+            info_hash_v2: None,
+            v2_only: false,
+            display_name: None,
+            trackers: Vec::new(),
+        };
+        let result = timeout(Duration::from_secs(5), resolve_metadata(&link, &options))
+            .await
+            .expect("解析超时");
+        assert!(
+            matches!(result, Err(MagnetError::FetchFailed { .. })),
+            "forced 策略不应接受明文对端：{result:?}"
+        );
     }
 }

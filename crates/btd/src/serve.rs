@@ -44,6 +44,7 @@ use axum::routing::{get, patch, post};
 use axum::{Json, Router};
 use clap::Args;
 use serde::{Deserialize, Serialize};
+use tokio::io::AsyncReadExt;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio::task::JoinHandle;
@@ -52,8 +53,12 @@ use tokio_stream::wrappers::BroadcastStream;
 use tokio_util::sync::CancellationToken;
 use tower_http::services::{ServeDir, ServeFile};
 
-use btd_core::engine::{EngineConfig, EngineError, InboundListener, Progress, TorrentEngine};
+use btd_core::engine::{
+    EngineConfig, EngineError, InboundConnection, InboundListener, InboundMse, Progress,
+    TorrentEngine,
+};
 use btd_core::metainfo::{self, FileEntry, FilePriority, Metainfo};
+use btd_core::mse;
 use btd_core::peer::handshake;
 use btd_core::rate::{RateLimitHandles, RateLimiter};
 use btd_core::{HANDSHAKE_TIMEOUT, MAX_TORRENT_SIZE};
@@ -111,6 +116,9 @@ pub(crate) struct ServeArgs {
     /// SOCKS5 密码（需与 --socks5-user 同时给出）
     #[arg(long, requires_all = ["socks5", "socks5_user"])]
     pub(crate) socks5_password: Option<String>,
+    /// 出站 MSE/PE 加密策略（M24）：disabled（默认）/enabled（尽力，失败回退明文）/forced（强制）
+    #[arg(long, value_name = "POLICY", value_enum, default_value = "disabled")]
+    pub(crate) encrypt: crate::EncryptArg,
     /// 默认下载目录（相对路径的文件下载到此目录；不存在时在添加 torrent 时创建）
     #[arg(long)]
     pub(crate) out: PathBuf,
@@ -125,6 +133,7 @@ pub(crate) fn cmd_serve(args: &ServeArgs) -> anyhow::Result<()> {
         }
         proxy
     });
+    let encryption: btd_core::mse::EncryptionPolicy = args.encrypt.into();
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -154,6 +163,7 @@ pub(crate) fn cmd_serve(args: &ServeArgs) -> anyhow::Result<()> {
             args.announce_ip,
             args.announce_port,
             socks5,
+            encryption,
         )?;
         run_server(listener, session, PathBuf::from(WEB_DIST_DIR), async {
             let _ = tokio::signal::ctrl_c().await;
@@ -670,8 +680,8 @@ enum SessionCommand {
 // 共享 BT 监听与入站路由（M12）
 // ---------------------------------------------------------------------------
 
-/// 某条入站连接：`(TCP 流, 对端地址)`，经路由表投递给对应 torrent 的引擎。
-type InboundSender = mpsc::UnboundedSender<(TcpStream, SocketAddr)>;
+/// 某条入站连接（明文或已由调度器完成 MSE 路由阶段），经路由表投递给对应 torrent 的引擎。
+type InboundSender = mpsc::UnboundedSender<InboundConnection>;
 
 /// 共享 BT 监听的路由表：`info_hash → 对应 torrent 引擎的入站连接队列`。
 #[derive(Clone)]
@@ -710,6 +720,18 @@ impl InboundRouter {
             .get(info_hash)
             .cloned()
     }
+
+    /// 按 MSE 解出的 `HASH('req2', info_hash)` 查找匹配的 torrent（M24 加密入站路由）。
+    fn route_by_req2(&self, req2: &[u8; 20]) -> Option<([u8; 20], InboundSender)> {
+        let routes = self
+            .routes
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        routes
+            .iter()
+            .find(|(info_hash, _)| mse::req2_hash(info_hash) == *req2)
+            .map(|(info_hash, tx)| (*info_hash, tx.clone()))
+    }
 }
 
 /// 共享 BT 监听循环：accept 后把连接交给 [`dispatch_inbound`] 按 info_hash 路由。
@@ -736,39 +758,89 @@ async fn run_bt_listener(
 
 /// 窥视入站连接的首个 BT 握手，按 `info_hash` 路由到对应 torrent 的入站队列。
 ///
-/// 只窥视（peek）不消费字节：命中后握手仍由该 torrent 引擎的入站任务读取并校验；
-/// 握手不完整/超时、协议头非法、info_hash 未知或已释放时直接关闭连接。
-async fn dispatch_inbound(stream: TcpStream, addr: SocketAddr, router: InboundRouter) {
-    let mut header = [0u8; handshake::HANDSHAKE_LEN];
-    let read_ok = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
-        let mut filled = 0;
-        while filled < header.len() {
-            match stream.peek(&mut header[filled..]).await {
-                Ok(0) | Err(_) => return false,
-                Ok(n) => filled += n,
-            }
-        }
-        true
-    })
-    .await;
-    if !matches!(read_ok, Ok(true)) {
+/// 先窥视前 20 字节：若是明文协议头（`\x13BitTorrent protocol`）则继续窥视完整 68 字节握手头，
+/// 按其中 `info_hash` 路由（不消费字节，握手仍由 torrent 入站任务读取）；否则按 MSE/PE
+/// 加密连接处理（M24）：读入 20 字节前缀后完成响应方路由阶段（DH 公钥交换、找同步哈希、
+/// 解出 `HASH('req2', info_hash)`），匹配到 torrent 后把流与响应方状态投递给它的入站任务
+/// 完成剩余握手。握手不完整/超时、协议非法、info_hash 未知或已释放时直接关闭连接。
+async fn dispatch_inbound(mut stream: TcpStream, addr: SocketAddr, router: InboundRouter) {
+    // 1. 窥视前 20 字节，区分明文协议头与 MSE（加密握手首字节是随机 DH 公钥）。
+    let mut first = [0u8; 20];
+    let prefix_ok = tokio::time::timeout(HANDSHAKE_TIMEOUT, peek_exact(&stream, &mut first)).await;
+    if !matches!(prefix_ok, Ok(true)) {
         tracing::debug!(peer = %addr, "入站连接握手头读取失败或超时，关闭");
         return;
     }
-    // 握手头：pstrlen == 19（协议串长度）且协议串为 `BitTorrent protocol`（BEP 3）。
-    if header[0] != 19 || &header[1..20] != handshake::PROTOCOL.as_slice() {
-        tracing::debug!(peer = %addr, "入站连接不是 BT 握手，关闭");
+    if first[0] == 19 && &first[1..20] == handshake::PROTOCOL.as_slice() {
+        // 明文握手：继续窥视完整 68 字节（peek 不消费流，后续由入站任务重新读取）。
+        let mut header = [0u8; handshake::HANDSHAKE_LEN];
+        let full_ok =
+            tokio::time::timeout(HANDSHAKE_TIMEOUT, peek_exact(&stream, &mut header)).await;
+        if !matches!(full_ok, Ok(true)) {
+            tracing::debug!(peer = %addr, "入站连接明文握手不完整或超时，关闭");
+            return;
+        }
+        let mut info_hash = [0u8; 20];
+        info_hash.copy_from_slice(&header[28..48]);
+        match router.route(&info_hash) {
+            Some(tx) => {
+                if tx.send(InboundConnection::plain(stream, addr)).is_err() {
+                    tracing::debug!(peer = %addr, "入站连接投递失败（torrent 任务已结束）");
+                }
+            }
+            None => tracing::debug!(peer = %addr, "未知 info_hash 的入站连接，关闭"),
+        }
         return;
     }
-    let mut info_hash = [0u8; 20];
-    info_hash.copy_from_slice(&header[28..48]);
-    match router.route(&info_hash) {
-        Some(tx) => {
-            if tx.send((stream, addr)).is_err() {
+    // 全零前缀既不是合法 MSE DH 公钥也不是明文协议头（例如全零非法握手），立即关闭。
+    if first.iter().all(|&byte| byte == 0) {
+        tracing::debug!(peer = %addr, "入站连接握手头非法，关闭");
+        return;
+    }
+    // 2. MSE 加密连接：完成响应方路由阶段后按 req2 哈希匹配 torrent。
+    let routed = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
+        stream.read_exact(&mut first).await?;
+        let mut responder = mse::MseResponder::accept_public(&mut stream, &first).await?;
+        let req2 = responder.read_obfuscated_req2(&mut stream).await?;
+        Ok::<_, mse::MseError>((responder, req2))
+    })
+    .await;
+    let (responder, req2) = match routed {
+        Ok(Ok(value)) => value,
+        _ => {
+            tracing::debug!(peer = %addr, "入站连接 MSE 握手失败或超时，关闭");
+            return;
+        }
+    };
+    match router.route_by_req2(&req2) {
+        Some((info_hash, tx)) => {
+            let conn = InboundConnection {
+                stream,
+                addr,
+                mse: Some(InboundMse {
+                    responder,
+                    info_hash,
+                }),
+            };
+            if tx.send(conn).is_err() {
                 tracing::debug!(peer = %addr, "入站连接投递失败（torrent 任务已结束）");
             }
         }
-        None => tracing::debug!(peer = %addr, "未知 info_hash 的入站连接，关闭"),
+        None => tracing::debug!(peer = %addr, "未知 info_hash 的加密入站连接，关闭"),
+    }
+}
+
+/// 窥视并等待流中至少 `buf.len()` 字节（不消费）；超时/关闭由调用方处理。
+async fn peek_exact(stream: &TcpStream, buf: &mut [u8]) -> bool {
+    loop {
+        match stream.peek(buf).await {
+            Ok(0) | Err(_) => return false,
+            Ok(n) if n >= buf.len() => return true,
+            Ok(_) => {
+                // peek 在数据不足时可能只填充一部分；稍等后重试（从头重新窥视到 buf）。
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        }
     }
 }
 
@@ -859,7 +931,7 @@ fn start_entry_task(
 ) {
     entry.cancel = CancellationToken::new();
     entry.handle.set_state(TorrentState::Verifying);
-    let (inbound_tx, inbound_rx) = mpsc::unbounded_channel::<(TcpStream, SocketAddr)>();
+    let (inbound_tx, inbound_rx) = mpsc::unbounded_channel::<InboundConnection>();
     router.register(entry.metainfo.info_hash, inbound_tx);
     entry.join = Some(spawn_torrent(
         &entry.handle,
@@ -984,6 +1056,7 @@ impl Session {
         announce_ip: Option<IpAddr>,
         announce_port: Option<u16>,
         socks5: Option<btd_core::socks5::Socks5Proxy>,
+        encryption: btd_core::mse::EncryptionPolicy,
     ) -> anyhow::Result<Self> {
         let bt_port = bt_listener
             .local_addr()
@@ -1016,6 +1089,7 @@ impl Session {
             announce_ip,
             announce_port,
             socks5,
+            encryption,
         ));
         Ok(Self {
             cmd_tx,
@@ -1242,6 +1316,7 @@ async fn session_actor(
     announce_ip: Option<IpAddr>,
     announce_port: Option<u16>,
     socks5: Option<btd_core::socks5::Socks5Proxy>,
+    encryption: btd_core::mse::EncryptionPolicy,
 ) {
     let mut entries: BTreeMap<u64, Entry> = BTreeMap::new();
     let mut next_id: u64 = 1;
@@ -1283,6 +1358,7 @@ async fn session_actor(
                             announce_ip,
                             announce_port,
                             socks5: socks5.clone(),
+                            encryption,
                             rate_limits: RateLimitHandles {
                                 download: Some(Arc::clone(&download_limit)),
                                 upload: Some(Arc::clone(&upload_limit)),
@@ -1646,7 +1722,7 @@ fn spawn_torrent(
     config: &EngineConfig,
     cancel: &CancellationToken,
     events: &broadcast::Sender<SessionEvent>,
-    inbound_rx: mpsc::UnboundedReceiver<(TcpStream, SocketAddr)>,
+    inbound_rx: mpsc::UnboundedReceiver<InboundConnection>,
     bt_port: u16,
 ) -> JoinHandle<()> {
     tokio::spawn(run_torrent(
@@ -1672,7 +1748,7 @@ async fn run_torrent(
     config: EngineConfig,
     cancel: CancellationToken,
     events: broadcast::Sender<SessionEvent>,
-    inbound_rx: mpsc::UnboundedReceiver<(TcpStream, SocketAddr)>,
+    inbound_rx: mpsc::UnboundedReceiver<InboundConnection>,
     bt_port: u16,
 ) {
     if cancel.is_cancelled() {
@@ -2284,6 +2360,7 @@ mod tests {
             None,
             None,
             None,
+            btd_core::mse::EncryptionPolicy::Disabled,
         )
         .expect("启动 Session 失败");
         let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
@@ -4423,6 +4500,7 @@ mod tests {
             None,
             None,
             None,
+            btd_core::mse::EncryptionPolicy::Disabled,
         )
         .expect("启动 Session 失败");
         let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
@@ -4465,5 +4543,155 @@ mod tests {
             rebound_bt.is_ok(),
             "退出后共享 BT 端口应被释放：{rebound_bt:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn shared_listener_routes_and_serves_encrypted_peers() {
+        let server = start_test_server().await;
+        let client = reqwest::Client::new();
+        let data_a = sample_data(40_000, 91);
+        let data_b = sample_data(25_000, 92);
+        std::fs::write(server.out_dir.path().join("a.bin"), &data_a).expect("写入失败");
+        std::fs::write(server.out_dir.path().join("b.bin"), &data_b).expect("写入失败");
+        let torrent_a = build_torrent("a.bin", &data_a, 16384);
+        let torrent_b = build_torrent("b.bin", &data_b, 16384);
+        let hash_a = metainfo::from_bytes(&torrent_a).expect("A 合法").info_hash;
+        let hash_b = metainfo::from_bytes(&torrent_b).expect("B 合法").info_hash;
+        let created_a: serde_json::Value = upload(&client, &server.base, &torrent_a)
+            .await
+            .json()
+            .await
+            .expect("JSON");
+        let id_a = created_a["id"].as_u64().expect("id");
+        let created_b: serde_json::Value = upload(&client, &server.base, &torrent_b)
+            .await
+            .json()
+            .await
+            .expect("JSON");
+        let id_b = created_b["id"].as_u64().expect("id");
+        assert_eq!(
+            wait_for_state(&client, &server.base, id_a, "seeding").await["state"],
+            "seeding"
+        );
+        assert_eq!(
+            wait_for_state(&client, &server.base, id_b, "seeding").await["state"],
+            "seeding"
+        );
+
+        // MSE 加密连接按 HASH('req2', info_hash) 路由到对应 torrent 并正常做种。
+        for (hash, data, peer_id) in [
+            (hash_a, data_a.clone(), [0x22u8; 20]),
+            (hash_b, data_b.clone(), [0x33u8; 20]),
+        ] {
+            let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, server.bt_port))
+                .await
+                .expect("连接共享 BT 端口失败");
+            let local = Handshake::new(hash, peer_id).encode();
+            let negotiated = tokio::time::timeout(
+                Duration::from_secs(5),
+                btd_core::mse::initiate(
+                    &mut stream,
+                    &hash,
+                    &local,
+                    &peer_id,
+                    btd_core::mse::EncryptionPolicy::Enabled,
+                ),
+            )
+            .await
+            .expect("MSE 握手超时")
+            .expect("MSE 握手应成功");
+            assert_eq!(negotiated.mode, btd_core::mse::CryptoMode::Rc4);
+            assert_eq!(negotiated.remote_handshake.info_hash, hash);
+            let (read_half, write_half) = tokio::io::split(stream);
+            let mut reader =
+                btd_core::mse::Rc4Reader::new(read_half, negotiated.recv, negotiated.leftover);
+            let mut writer = btd_core::mse::Rc4Writer::new(write_half, negotiated.send);
+            // 应先收到声明拥有全部 piece 的 bitfield。
+            let bitfield = loop {
+                match tokio::time::timeout(
+                    Duration::from_secs(5),
+                    message::read_message(&mut reader),
+                )
+                .await
+                .expect("等待 bitfield 超时")
+                .expect("读取消息失败")
+                {
+                    Message::Bitfield(bytes) => break bytes,
+                    Message::KeepAlive => continue,
+                    other => panic!("期望 Bitfield，实际：{other:?}"),
+                }
+            };
+            assert!(!bitfield.is_empty() && bitfield[0] & 0x80 != 0);
+            message::write_message(&mut writer, &Message::Interested)
+                .await
+                .expect("发送 interested 失败");
+            loop {
+                match tokio::time::timeout(
+                    Duration::from_secs(5),
+                    message::read_message(&mut reader),
+                )
+                .await
+                .expect("等待 unchoke 超时")
+                .expect("读取消息失败")
+                {
+                    Message::Unchoke => break,
+                    Message::KeepAlive => continue,
+                    _ => {}
+                }
+            }
+            let first_len = data.len().min(16384) as u32;
+            message::write_message(
+                &mut writer,
+                &Message::Request {
+                    index: 0,
+                    begin: 0,
+                    length: first_len,
+                },
+            )
+            .await
+            .expect("发送 request 失败");
+            let block = loop {
+                match tokio::time::timeout(
+                    Duration::from_secs(5),
+                    message::read_message(&mut reader),
+                )
+                .await
+                .expect("等待 piece 超时")
+                .expect("读取消息失败")
+                {
+                    Message::Piece {
+                        index: 0,
+                        begin: 0,
+                        block,
+                    } => break block,
+                    Message::KeepAlive => continue,
+                    other => panic!("期望 Piece，实际：{other:?}"),
+                }
+            };
+            assert_eq!(block, data[..first_len as usize]);
+        }
+
+        // 未知 info_hash 的加密连接会被关闭（握手失败而不是挂起）。
+        let unknown = [0xEEu8; 20];
+        let peer_id = [0x44u8; 20];
+        let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, server.bt_port))
+            .await
+            .expect("连接共享 BT 端口失败");
+        let local = Handshake::new(unknown, peer_id).encode();
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            btd_core::mse::initiate(
+                &mut stream,
+                &unknown,
+                &local,
+                &peer_id,
+                btd_core::mse::EncryptionPolicy::Enabled,
+            ),
+        )
+        .await
+        .expect("未知 info_hash 的加密握手不应挂起");
+        assert!(result.is_err(), "未知 info_hash 的加密连接应失败");
+
+        server.stop().await;
     }
 }

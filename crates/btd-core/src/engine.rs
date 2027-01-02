@@ -126,6 +126,9 @@ pub struct EngineConfig {
     pub web_seed_timeout: Duration,
     /// 出站 SOCKS5 代理（M22）：peer 连接与 HTTP(S) tracker/web seed 请求经代理；默认 None。
     pub socks5: Option<crate::socks5::Socks5Proxy>,
+    /// 出站 MSE/PE 加密策略（M24）：默认 [`crate::mse::EncryptionPolicy::Disabled`]（明文）；
+    /// `Enabled` 先尝试 MSE、失败回退明文重连；`Forced` 仅加密。入站始终同时接受明文与加密。
+    pub encryption: crate::mse::EncryptionPolicy,
     /// DHT（BEP 5，M10）配置；`None` 表示不启用 DHT。
     pub dht: Option<crate::dht::DhtConfig>,
     /// 是否启用 PEX（BEP 11 `ut_pex`，M10）：出站连接声明并收发 PEX，主循环周期分享已知 peer。
@@ -179,6 +182,7 @@ impl Default for EngineConfig {
             web_seed_enabled: true,
             web_seed_timeout: Duration::from_secs(10),
             socks5: None,
+            encryption: crate::mse::EncryptionPolicy::Disabled,
             dht: None,
             pex_enabled: true,
             pex_interval: Duration::from_secs(60),
@@ -559,8 +563,38 @@ struct PeerRuntime {
     connected: bool,
 }
 
-/// 共享监听（M12）按 `info_hash` 路由后注入的入站连接流：`(TCP 流, 对端地址)`。
-pub type InboundStreams = mpsc::UnboundedReceiver<(tokio::net::TcpStream, SocketAddr)>;
+/// 一条入站连接：TCP 流、对端地址，以及共享监听已完成 MSE 路由阶段时的状态（M24）。
+pub struct InboundConnection {
+    /// 入站 TCP 流（明文，或尚未完成的 MSE 加密握手流）。
+    pub stream: tokio::net::TcpStream,
+    /// 对端地址。
+    pub addr: SocketAddr,
+    /// 共享监听已完成的 MSE 响应方路由阶段（含 `info_hash`）；`None` 表示由入站任务
+    /// 自行检测明文/MSE 并完成握手（单 torrent 监听或共享监听的明文连接）。
+    pub mse: Option<InboundMse>,
+}
+
+impl InboundConnection {
+    /// 未预协商 MSE 的普通入站连接（由入站任务自行检测明文/加密）。
+    pub fn plain(stream: tokio::net::TcpStream, addr: SocketAddr) -> Self {
+        Self {
+            stream,
+            addr,
+            mse: None,
+        }
+    }
+}
+
+/// 共享监听已完成 MSE 路由阶段、待对应 torrent 入站任务完成握手的连接状态。
+pub struct InboundMse {
+    /// 已完成「读公钥/回公钥/找 sync_hash/解出 req2 哈希」的 MSE 响应方状态。
+    pub responder: crate::mse::MseResponder,
+    /// 由 req2 哈希匹配出的 torrent 网络 info_hash（入站任务会再次校验）。
+    pub info_hash: [u8; 20],
+}
+
+/// 共享监听（M12/M24）按 `info_hash` 路由后注入的入站连接流。
+pub type InboundStreams = mpsc::UnboundedReceiver<InboundConnection>;
 
 /// 可复用的 torrent 下载引擎（M5：多 peer / 多文件 / 续传；M6 起由 Session 管理多个实例）。
 pub struct TorrentEngine {
@@ -873,13 +907,15 @@ impl TorrentEngine {
                         })?;
                     let claimed = local.port();
                     tracing::info!(info_hash = %info_hash_hex, port = claimed, "入站监听已启动");
-                    let (inbound_tx, inbound_rx) =
-                        mpsc::unbounded_channel::<(tokio::net::TcpStream, SocketAddr)>();
+                    let (inbound_tx, inbound_rx) = mpsc::unbounded_channel::<InboundConnection>();
                     let handle = tokio::spawn(async move {
                         loop {
                             match listener.accept().await {
                                 Ok((stream, addr)) => {
-                                    if inbound_tx.send((stream, addr)).is_err() {
+                                    if inbound_tx
+                                        .send(InboundConnection::plain(stream, addr))
+                                        .is_err()
+                                    {
                                         break;
                                     }
                                 }
@@ -890,8 +926,7 @@ impl TorrentEngine {
                     (inbound_rx, Some(handle), true, claimed)
                 }
                 (None, None) => {
-                    let (_inbound_tx, inbound_rx) =
-                        mpsc::unbounded_channel::<(tokio::net::TcpStream, SocketAddr)>();
+                    let (_inbound_tx, inbound_rx) = mpsc::unbounded_channel::<InboundConnection>();
                     (inbound_rx, None, false, tracker::DEFAULT_PORT)
                 }
             };
@@ -1175,10 +1210,11 @@ impl TorrentEngine {
                 }
                 accepted = inbound_rx.recv(), if accept_enabled => {
                     match accepted {
-                        Some((stream, addr)) => {
+                        Some(conn) => {
+                            let addr = conn.addr;
                             if inbound_peers.len() >= self.config.max_inbound_peers {
                                 tracing::debug!(info_hash = %info_hash_hex, peer = %addr, "入站连接已达上限，拒绝");
-                                drop(stream);
+                                drop(conn);
                             } else {
                                 let peer = next_peer_id;
                                 next_peer_id += 1;
@@ -1196,9 +1232,8 @@ impl TorrentEngine {
                                 let cancel = cancel.clone();
                                 tokio::spawn(async move {
                                     crate::peer::conn::run_inbound_task(
-                                        peer, stream, addr, metainfo, own_peer_id, config,
-                                        piece_cmd_tx, storage, have_rx, directive_rx, event_tx,
-                                        progress, cancel,
+                                        peer, conn, metainfo, own_peer_id, config, piece_cmd_tx,
+                                        storage, have_rx, directive_rx, event_tx, progress, cancel,
                                     )
                                     .await;
                                 });
@@ -5265,5 +5300,332 @@ mod tests {
         assert_eq!(second.resumed_pieces, 3);
         assert_eq!(second.downloaded_pieces, 0);
         assert_eq!(second.peers_used, 0);
+    }
+
+    // ---------- M24：MSE/PE 加密 ----------
+
+    use crate::mse::{CryptoMode, EncryptionPolicy};
+
+    #[derive(Debug, Default)]
+    struct MseMockStats {
+        connections: usize,
+        modes: Vec<CryptoMode>,
+        requests: Vec<(u32, u32, u32)>,
+    }
+
+    /// 启动要求 MSE 的 mock 做种端（响应方），支持 RC4 加密消息流与全 1 bitfield。
+    async fn spawn_mse_mock_seeder(
+        meta: Metainfo,
+        data: Arc<Vec<u8>>,
+        always_corrupt: bool,
+    ) -> (SocketAddr, Arc<Mutex<MseMockStats>>) {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("绑定 MSE mock 做种端失败");
+        let addr = listener.local_addr().expect("获取地址失败");
+        let stats: Arc<Mutex<MseMockStats>> = Arc::new(Mutex::new(MseMockStats::default()));
+        let stats_listener = Arc::clone(&stats);
+        let meta = Arc::new(meta);
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let meta = Arc::clone(&meta);
+                let data = Arc::clone(&data);
+                let stats = Arc::clone(&stats_listener);
+                tokio::spawn(async move {
+                    let _ =
+                        handle_mse_mock_connection(stream, meta, data, always_corrupt, stats).await;
+                });
+            }
+        });
+        (addr, stats)
+    }
+
+    async fn handle_mse_mock_connection(
+        mut stream: TcpStream,
+        meta: Arc<Metainfo>,
+        data: Arc<Vec<u8>>,
+        always_corrupt: bool,
+        stats: Arc<Mutex<MseMockStats>>,
+    ) -> Result<(), ()> {
+        let peer_id = [0x99u8; 20];
+        let own_handshake = Handshake::new(meta.info_hash, peer_id).encode();
+        let negotiated =
+            crate::mse::accept(&mut stream, &meta.info_hash, &own_handshake, &peer_id, &[])
+                .await
+                .map_err(|_| ())?;
+        {
+            let mut guard = stats.lock().expect("锁");
+            guard.connections += 1;
+            guard.modes.push(negotiated.mode);
+        }
+        let (read_half, write_half) = stream.into_split();
+        let mut reader =
+            crate::mse::Rc4Reader::new(read_half, negotiated.recv, negotiated.leftover);
+        let mut writer = crate::mse::Rc4Writer::new(write_half, negotiated.send);
+        let byte_len = Bitfield::byte_len(meta.piece_count);
+        let mut bits = vec![0xFFu8; byte_len];
+        if meta.piece_count % 8 != 0 {
+            bits[byte_len - 1] = 0xFFu8 << (8 - meta.piece_count % 8);
+        }
+        message::write_message(&mut writer, &Message::Bitfield(bits))
+            .await
+            .map_err(|_| ())?;
+        let behavior = MockBehavior {
+            always_corrupt,
+            ..MockBehavior::default()
+        };
+        let mut corrupted_done = false;
+        loop {
+            let Ok(msg) = message::read_message(&mut reader).await else {
+                break;
+            };
+            match msg {
+                Message::Interested => {
+                    message::write_message(&mut writer, &Message::Unchoke)
+                        .await
+                        .map_err(|_| ())?;
+                }
+                Message::Request {
+                    index,
+                    begin,
+                    length,
+                } => {
+                    stats
+                        .lock()
+                        .expect("锁")
+                        .requests
+                        .push((index, begin, length));
+                    let piece = seeder_piece_message(
+                        data.as_slice(),
+                        &meta,
+                        index,
+                        begin,
+                        length,
+                        &mut corrupted_done,
+                        &behavior,
+                    );
+                    message::write_message(&mut writer, &piece)
+                        .await
+                        .map_err(|_| ())?;
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// 作为加密 leecher 连接做种端，下载并组装 v1 单文件 torrent 的全部数据。
+    async fn mse_leecher_download(
+        addr: SocketAddr,
+        meta: &Metainfo,
+        policy: EncryptionPolicy,
+    ) -> Result<Vec<u8>, String> {
+        let mut stream = TcpStream::connect(addr)
+            .await
+            .map_err(|err| format!("连接失败：{err}"))?;
+        let own_peer_id = [0x77u8; 20];
+        let local_handshake = Handshake::new(meta.info_hash, own_peer_id).encode();
+        let negotiated = crate::mse::initiate(
+            &mut stream,
+            &meta.info_hash,
+            &local_handshake,
+            &own_peer_id,
+            policy,
+        )
+        .await
+        .map_err(|err| format!("MSE 握手失败：{err}"))?;
+        let (read_half, write_half) = stream.into_split();
+        let mut reader =
+            crate::mse::Rc4Reader::new(read_half, negotiated.recv, negotiated.leftover);
+        let mut writer = crate::mse::Rc4Writer::new(write_half, negotiated.send);
+        message::write_message(&mut writer, &Message::Interested)
+            .await
+            .map_err(|err| format!("发送 interested 失败：{err}"))?;
+        loop {
+            let msg =
+                tokio::time::timeout(Duration::from_secs(3), message::read_message(&mut reader))
+                    .await
+                    .map_err(|_| "等待 unchoke 超时".to_string())?
+                    .map_err(|err| format!("读取消息失败：{err}"))?;
+            if matches!(msg, Message::Unchoke) {
+                break;
+            }
+        }
+        let mut requests = Vec::new();
+        for index in 0..meta.piece_count {
+            let plen = meta.piece_len(index);
+            let mut begin = 0u32;
+            while begin < plen {
+                let length = (plen - begin).min(crate::BLOCK_SIZE);
+                requests.push((index, begin, length));
+                begin += length;
+            }
+        }
+        for (index, begin, length) in &requests {
+            message::write_message(
+                &mut writer,
+                &Message::Request {
+                    index: *index,
+                    begin: *begin,
+                    length: *length,
+                },
+            )
+            .await
+            .map_err(|err| format!("发送 request 失败：{err}"))?;
+        }
+        let mut data = vec![0u8; meta.total_length as usize];
+        let mut received = 0u64;
+        while received < meta.total_length {
+            let msg =
+                tokio::time::timeout(Duration::from_secs(3), message::read_message(&mut reader))
+                    .await
+                    .map_err(|_| "等待 piece 超时".to_string())?
+                    .map_err(|err| format!("读取消息失败：{err}"))?;
+            if let Message::Piece {
+                index,
+                begin,
+                block,
+            } = msg
+            {
+                let offset = index as usize * meta.piece_length as usize + begin as usize;
+                data[offset..offset + block.len()].copy_from_slice(&block);
+                received += block.len() as u64;
+            }
+        }
+        Ok(data)
+    }
+
+    #[tokio::test]
+    async fn outbound_enabled_and_forced_use_mse_against_mse_peer() {
+        for policy in [EncryptionPolicy::Enabled, EncryptionPolicy::Forced] {
+            let data = sample_data(40000);
+            let meta = make_metainfo(16384, &data);
+            let (addr, stats) =
+                spawn_mse_mock_seeder(meta.clone(), Arc::new(data.clone()), false).await;
+            let dir = tempfile::tempdir().expect("创建临时目录失败");
+            let mut config = test_config(vec![addr]);
+            config.encryption = policy;
+            let result = run_engine(meta, dir.path(), config)
+                .await
+                .expect("连接 MSE 对端应成功下载");
+            assert_eq!(result.downloaded_pieces, 3);
+            assert_eq!(
+                std::fs::read(dir.path().join("file.bin")).expect("读回失败"),
+                data
+            );
+            let guard = stats.lock().expect("锁");
+            assert_eq!(guard.connections, 1, "policy={policy:?} 不应回退重连");
+            assert_eq!(guard.modes, vec![CryptoMode::Rc4]);
+            assert!(!guard.requests.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn outbound_enabled_falls_back_to_plaintext_peer() {
+        let data = sample_data(40000);
+        let meta = make_metainfo(16384, &data);
+        let (addr, stats) = spawn_mock_seeder(
+            meta.clone(),
+            Arc::new(data.clone()),
+            MockBehavior::default(),
+        )
+        .await;
+        let dir = tempfile::tempdir().expect("创建临时目录失败");
+        let mut config = test_config(vec![addr]);
+        config.encryption = EncryptionPolicy::Enabled;
+        let result = run_engine(meta, dir.path(), config)
+            .await
+            .expect("enabled 策略应回退明文完成下载");
+        assert_eq!(result.downloaded_pieces, 3);
+        assert_eq!(
+            std::fs::read(dir.path().join("file.bin")).expect("读回失败"),
+            data
+        );
+        let guard = stats.lock().expect("锁");
+        assert!(
+            guard.connections >= 2,
+            "第一次 MSE 尝试失败后应重连明文：{} 次连接",
+            guard.connections
+        );
+        assert!(!guard.requests.is_empty());
+    }
+
+    #[tokio::test]
+    async fn outbound_forced_rejects_plaintext_peer_without_fallback() {
+        let data = sample_data(40000);
+        let meta = make_metainfo(16384, &data);
+        let (addr, stats) =
+            spawn_mock_seeder(meta.clone(), Arc::new(data), MockBehavior::default()).await;
+        let dir = tempfile::tempdir().expect("创建临时目录失败");
+        let mut config = test_config(vec![addr]);
+        config.encryption = EncryptionPolicy::Forced;
+        config.max_connect_failures = 1;
+        let result = run_engine(meta, dir.path(), config).await;
+        assert!(
+            matches!(result, Err(EngineError::NoPeers)),
+            "forced 策略对明文对端应失败，实际：{result:?}"
+        );
+        let guard = stats.lock().expect("锁");
+        assert_eq!(guard.connections, 1, "forced 策略不得回退重连明文");
+        assert!(guard.requests.is_empty(), "不应进入明文下载阶段");
+    }
+
+    #[tokio::test]
+    async fn inbound_accepts_plaintext_and_mse_leechers() {
+        let data = sample_data(40000);
+        let meta = make_metainfo(16384, &data);
+        let dir = tempfile::tempdir().expect("创建临时目录失败");
+        std::fs::write(dir.path().join("file.bin"), &data).expect("写入预置文件失败");
+        let port = pick_free_port();
+        let mut config = test_config(Vec::new());
+        config.listen_port = Some(port);
+        config.seed_after_complete = true;
+        let engine = TorrentEngine::new(meta.clone(), dir.path(), config)
+            .await
+            .expect("创建引擎失败");
+        let cancel = CancellationToken::new();
+        let run_cancel = cancel.clone();
+        let run_task = tokio::spawn(async move { engine.run(run_cancel).await });
+        let addr: SocketAddr = ([127, 0, 0, 1], port).into();
+        wait_port_ready(addr).await;
+
+        // 明文 leecher。
+        let plain = tokio::time::timeout(Duration::from_secs(5), leecher_download(addr, &meta))
+            .await
+            .expect("明文 leecher 超时");
+        assert_eq!(plain, data);
+
+        // MSE 加密 leecher（enabled 与 forced 两种发起策略都应被入站接受）。
+        for policy in [EncryptionPolicy::Enabled, EncryptionPolicy::Forced] {
+            let received = tokio::time::timeout(
+                Duration::from_secs(5),
+                mse_leecher_download(addr, &meta, policy),
+            )
+            .await
+            .expect("MSE leecher 超时")
+            .expect("MSE leecher 应下载成功");
+            assert_eq!(received, data, "policy={policy:?}");
+        }
+
+        // 错误 info_hash 的 MSE 连接应被拒绝（解出 req2 哈希不匹配）。
+        let mut other = meta.clone();
+        other.info_hash[0] ^= 0xFF;
+        let bad = tokio::time::timeout(
+            Duration::from_secs(5),
+            mse_leecher_download(addr, &other, EncryptionPolicy::Enabled),
+        )
+        .await
+        .expect("错误 info_hash 连接不应挂起");
+        assert!(bad.is_err(), "错误 info_hash 的 MSE 握手应失败");
+
+        cancel.cancel();
+        let result = tokio::time::timeout(Duration::from_secs(5), run_task)
+            .await
+            .expect("做种退出超时")
+            .expect("任务不应 panic");
+        assert!(result.is_ok());
     }
 }

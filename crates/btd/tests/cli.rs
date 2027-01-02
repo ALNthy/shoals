@@ -1038,6 +1038,7 @@ fn download_help_lists_rate_limit_flags() {
         "--socks5",
         "--socks5-user",
         "--socks5-password",
+        "--encrypt",
     ] {
         assert!(
             stdout.contains(flag),
@@ -1061,6 +1062,7 @@ fn serve_help_lists_rate_limit_flags() {
         "--socks5",
         "--socks5-user",
         "--socks5-password",
+        "--encrypt",
     ] {
         assert!(
             stdout.contains(flag),
@@ -1685,5 +1687,170 @@ fn info_rejects_v2_torrent_with_wrong_merkle_root() {
     assert!(
         stderr.contains("merkle root"),
         "错误信息应指出 merkle root：\n{stderr}"
+    );
+}
+
+// ---------- M24：MSE/PE 加密 ----------
+
+/// 启动要求 MSE/RC4 的 mock 做种端（支持多次连接，RC4 加密消息流）。
+fn spawn_mse_seeder(
+    info_hash: [u8; 20],
+    piece_count: u32,
+    data: Vec<u8>,
+    piece_length: u32,
+) -> std::net::SocketAddr {
+    use btd_core::peer::bitfield::Bitfield;
+    use btd_core::peer::message::{self, Message};
+
+    let std_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("绑定 MSE seeder 失败");
+    std_listener
+        .set_nonblocking(true)
+        .expect("设置 MSE seeder 非阻塞失败");
+    let addr = std_listener.local_addr().expect("获取 seeder 地址失败");
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("创建 seeder 运行时失败");
+        runtime.block_on(async move {
+            let listener =
+                tokio::net::TcpListener::from_std(std_listener).expect("转换 listener 失败");
+            let data = Arc::new(data);
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let peer_id = [0x55u8; 20];
+                let own = Handshake::new(info_hash, peer_id).encode();
+                let Ok(negotiated) =
+                    btd_core::mse::accept(&mut stream, &info_hash, &own, &peer_id, &[]).await
+                else {
+                    // 明文尝试等非 MSE 连接：直接断开。
+                    continue;
+                };
+                let data = Arc::clone(&data);
+                tokio::spawn(async move {
+                    let (read_half, write_half) = stream.into_split();
+                    let mut reader = btd_core::mse::Rc4Reader::new(
+                        read_half,
+                        negotiated.recv,
+                        negotiated.leftover,
+                    );
+                    let mut writer = btd_core::mse::Rc4Writer::new(write_half, negotiated.send);
+                    let byte_len = Bitfield::byte_len(piece_count);
+                    let mut bits = vec![0xFFu8; byte_len];
+                    if piece_count % 8 != 0 {
+                        bits[byte_len - 1] = 0xFFu8 << (8 - piece_count % 8);
+                    }
+                    if message::write_message(&mut writer, &Message::Bitfield(bits))
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                    loop {
+                        let Ok(msg) = message::read_message(&mut reader).await else {
+                            break;
+                        };
+                        match msg {
+                            Message::Interested => {
+                                if message::write_message(&mut writer, &Message::Unchoke)
+                                    .await
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                            }
+                            Message::Request {
+                                index,
+                                begin,
+                                length,
+                            } => {
+                                let start = index as usize * piece_length as usize + begin as usize;
+                                let end = (start + length as usize).min(data.len());
+                                let block = data
+                                    .get(start..end)
+                                    .map(|slice| slice.to_vec())
+                                    .unwrap_or_default();
+                                if message::write_message(
+                                    &mut writer,
+                                    &Message::Piece {
+                                        index,
+                                        begin,
+                                        block,
+                                    },
+                                )
+                                .await
+                                .is_err()
+                                {
+                                    break;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                });
+            }
+        });
+    });
+    addr
+}
+
+#[test]
+fn download_with_encrypt_policy_from_mse_peer() {
+    let data = sample_data(40000);
+    let torrent = build_real_torrent("enc.bin", &data, 16384);
+    let meta = btd_core::metainfo::from_bytes(&torrent).expect("torrent 应合法");
+    let addr = spawn_mse_seeder(meta.info_hash, meta.piece_count, data.clone(), 16384);
+    for policy in ["forced", "enabled"] {
+        let dir = tempfile::tempdir().expect("创建临时目录失败");
+        let torrent_path = write_torrent(&dir, "enc.torrent", &torrent);
+        let out_dir = dir.path().join(format!("out-{policy}"));
+        let out_text = out_dir.to_str().expect("路径应为 UTF-8");
+        let peer_text = addr.to_string();
+        let (code, stdout, stderr) = run(&[
+            "download",
+            &torrent_path,
+            "--out",
+            out_text,
+            "--peer",
+            &peer_text,
+            "--port",
+            "0",
+            "--encrypt",
+            policy,
+        ]);
+        assert_eq!(
+            code,
+            Some(0),
+            "policy={policy} 应下载成功，stderr：\n{stderr}"
+        );
+        assert_eq!(
+            std::fs::read(out_dir.join("enc.bin")).expect("应生成 enc.bin"),
+            data
+        );
+        assert_eq!(
+            stdout,
+            format!("Downloaded enc.bin (40000 bytes, 3 pieces) to {out_text}\n")
+        );
+    }
+}
+
+#[test]
+fn invalid_encrypt_policy_is_usage_error() {
+    let dir = tempfile::tempdir().expect("创建临时目录失败");
+    let out = dir.path().to_str().expect("路径应为 UTF-8");
+    let (code, _, stderr) = run(&[
+        "download",
+        "missing.torrent",
+        "--out",
+        out,
+        "--encrypt",
+        "sometimes",
+    ]);
+    assert_eq!(code, Some(2), "非法 --encrypt 应为用法错误：{stderr}");
+    assert!(
+        stderr.contains("sometimes"),
+        "stderr 应指出非法值：{stderr}"
     );
 }
