@@ -1,19 +1,25 @@
 //! magnet 链接解析与 BEP 9/10 元数据获取（M9，见 `docs/plan.md` §6 M9）。
 //!
 //! - [`parse_magnet`]：解析 magnet URI（`xt=urn:btih:` 的 40 位 hex 或 32 位 base32、
-//!   可选的 `dn` 显示名、可重复的 `tr` tracker；百分号解码，`+` 按字面保留）；
+//!   v2 `xt=urn:btmh:1220<64 位 hex>`、可选的 `dn` 显示名、可重复的 `tr` tracker；
+//!   百分号解码，`+` 按字面保留）；
 //! - BEP 10 扩展协议：标准握手 `reserved[5] & 0x10` 声明支持，扩展握手（扩展消息 id 0，
 //!   负载为 bencode 字典 `{"m": {"ut_metadata": id}, "metadata_size": n, ...}`）；
 //! - BEP 9 `ut_metadata`：`request`/`data`/`reject` 消息（data 消息为「bencode 字典 + 原始字节」），
-//!   16 KiB 分块拉取 info 原始字节并拼接，**SHA-1 必须等于 magnet 的 info_hash，否则拒绝**；
+//!   16 KiB 分块拉取 info 原始字节并拼接，**v1 用 SHA-1、v2 用 SHA-256 校验 metadata，否则拒绝**；
+//! - v2/hybrid（M23，BEP 52）：metadata 不含顶层 `piece layers`，多 piece 文件通过 BEP 52
+//!   `hash request` 向对端拉取完整 piece 层（校验 merkle root 后只保留覆盖数据的哈希），
+//!   重建包含 `piece layers` 的可保存 `.torrent`；
 //! - [`resolve_metadata`]：候选 peer = 额外 peer（`--peer`）+ tracker announce（尽力而为），
-//!   依次尝试每个 peer；成功后用 [`metainfo::from_info_bytes`] 构造 `Metainfo` 与可保存的 `.torrent` 字节。
+//!   依次尝试每个 peer；成功后用 [`metainfo::from_info_bytes`]（v2/hybrid 附带拉取的
+//!   `piece layers` 时用 [`metainfo::from_info_bytes_with_layers`]）构造 `Metainfo` 与可保存的 `.torrent` 字节。
 
 use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::time::Duration;
 
 use sha1::{Digest, Sha1};
+use sha2::Sha256;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
@@ -70,8 +76,8 @@ pub enum MagnetError {
         /// 具体原因。
         reason: String,
     },
-    /// metadata 的 SHA-1 与 magnet 的 info_hash 不一致（错误 metadata 被拒绝）。
-    #[error("metadata 的 SHA-1 与 info_hash 不一致，已拒绝")]
+    /// metadata 的哈希（v1 SHA-1 / v2 SHA-256）与 magnet 的 info_hash 不一致（已拒绝）。
+    #[error("metadata 的哈希与 info_hash 不一致，已拒绝")]
     HashMismatch,
     /// metadata 内容无效（无法构造合法的 .torrent 元数据）。
     #[error("metadata 无效：{0}")]
@@ -81,8 +87,13 @@ pub enum MagnetError {
 /// 解析后的 magnet 链接。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MagnetLink {
-    /// 20 字节 info_hash（`btih`）。
+    /// 用于 peer 握手、tracker 与 DHT 的 20 字节网络 info_hash：
+    /// 有 `btih` 时为其值；只有 `btmh` 时为 v2 info hash 的前 20 字节（截断 SHA-256）。
     pub info_hash: [u8; 20],
+    /// v2 完整 info hash（`xt=urn:btmh:1220<64 位 hex>`）；仅 v1 magnet 为 `None`。
+    pub info_hash_v2: Option<[u8; 32]>,
+    /// 是否只含 v2 hash（没有 `btih`）：metadata 用 SHA-256 校验并按纯 v2 构造 `Metainfo`。
+    pub v2_only: bool,
     /// 显示名（`dn` 参数，可选；仅用于展示，真实名称取自 info 字典）。
     pub display_name: Option<String>,
     /// tracker URL 列表（`tr` 参数，去重保序）。
@@ -94,7 +105,10 @@ pub struct MagnetLink {
 /// 规则：
 /// - scheme 为 `magnet`（大小写不敏感）；`?` 可省略；
 /// - `xt=urn:btih:<hex40|base32-32>`：hex 大小写均可；base32 为 RFC 4648、大小写不敏感；
-///   其它 `xt`（如 v2 的 `urn:btmh:`）忽略；没有任何 `btih` → [`MagnetError::MissingInfoHash`]；
+/// - `xt=urn:btmh:1220<hex64>`（BEP 52 v2）：multihash 前缀必须是 `1220`（sha2-256），
+///   后接 64 位 hex；同时给出 `btih` 与 `btmh` 时按 v1/hybrid 处理（`v2_only = false`，
+///   握手用 `btih`），只给 `btmh` 时 `v2_only = true`（握手/announce 用截断 SHA-256）；
+/// - 其它 `xt` 忽略；既无 `btih` 也无 `btmh` → [`MagnetError::MissingInfoHash`]；
 /// - `dn`、`tr` 的值做百分号解码（`%XX`）；`+` 按字面保留（URI 语义，不当作空格）；
 /// - `tr` 可重复，去重并保留首次出现顺序，空值忽略；
 /// - 未识别的参数忽略。
@@ -112,7 +126,8 @@ pub fn parse_magnet(input: &str) -> Result<MagnetLink, MagnetError> {
     }
     let query = rest.strip_prefix('?').unwrap_or(rest);
 
-    let mut info_hash: Option<[u8; 20]> = None;
+    let mut v1_hash: Option<[u8; 20]> = None;
+    let mut v2_hash: Option<[u8; 32]> = None;
     let mut display_name: Option<String> = None;
     let mut trackers: Vec<String> = Vec::new();
     for pair in query.split('&') {
@@ -123,10 +138,13 @@ pub fn parse_magnet(input: &str) -> Result<MagnetLink, MagnetError> {
         match key {
             "xt" => {
                 let decoded = percent_decode(value)?;
-                // 只识别 btih（v1）；其它 xt 类型（如 v2 的 btmh）忽略。
                 if let Some(btih) = decoded.strip_prefix("urn:btih:") {
-                    if info_hash.is_none() {
-                        info_hash = Some(parse_btih(btih)?);
+                    if v1_hash.is_none() {
+                        v1_hash = Some(parse_btih(btih)?);
+                    }
+                } else if let Some(btmh) = decoded.strip_prefix("urn:btmh:") {
+                    if v2_hash.is_none() {
+                        v2_hash = Some(parse_btmh(btmh)?);
                     }
                 }
             }
@@ -147,12 +165,48 @@ pub fn parse_magnet(input: &str) -> Result<MagnetLink, MagnetError> {
             _ => {}
         }
     }
-    let info_hash = info_hash.ok_or(MagnetError::MissingInfoHash)?;
+    let (info_hash, v2_only) = match (v1_hash, v2_hash) {
+        (Some(v1), _) => (v1, false),
+        (None, Some(v2)) => {
+            let mut truncated = [0u8; 20];
+            truncated.copy_from_slice(&v2[..20]);
+            (truncated, true)
+        }
+        (None, None) => return Err(MagnetError::MissingInfoHash),
+    };
     Ok(MagnetLink {
         info_hash,
+        info_hash_v2: v2_hash,
+        v2_only,
         display_name,
         trackers,
     })
+}
+
+/// 解析 `btmh` 的内容：仅支持 multihash `1220`（sha2-256）+ 64 位 hex → 32 字节。
+fn parse_btmh(value: &str) -> Result<[u8; 32], MagnetError> {
+    let Some(hex_part) = value.strip_prefix("1220") else {
+        return Err(MagnetError::InvalidInfoHash {
+            reason: "btmh 仅支持 multihash 1220（sha2-256）",
+        });
+    };
+    if hex_part.len() != 64 {
+        return Err(MagnetError::InvalidInfoHash {
+            reason: "btmh 长度应为 64 位 hex",
+        });
+    }
+    let bytes = hex_part.as_bytes();
+    let mut out = [0u8; 32];
+    for (index, slot) in out.iter_mut().enumerate() {
+        let high = hex_value(bytes[index * 2]).ok_or(MagnetError::InvalidInfoHash {
+            reason: "btmh hex 含非法字符",
+        })?;
+        let low = hex_value(bytes[index * 2 + 1]).ok_or(MagnetError::InvalidInfoHash {
+            reason: "btmh hex 含非法字符",
+        })?;
+        *slot = (high << 4) | low;
+    }
+    Ok(out)
 }
 
 /// 解析 `btih` 的内容：40 位 hex 或 32 位 base32 → 20 字节。
@@ -481,17 +535,18 @@ fn expected_metadata_piece_len(total_size: usize, piece: u32) -> Result<usize, S
     Ok((total_size - start).min(METADATA_PIECE_SIZE))
 }
 
-/// 按 16 KiB 分片组装 metadata，并在完成后做 SHA-1 == info_hash 校验。
+/// 按 16 KiB 分片组装 metadata，并在完成后校验哈希（v1 SHA-1 或 v2 SHA-256）。
 #[derive(Debug)]
 pub struct MetadataAssembler {
     info_hash: [u8; 20],
+    info_hash_v2: Option<[u8; 32]>,
     total_size: usize,
     pieces: Vec<Option<Vec<u8>>>,
     received: usize,
 }
 
 impl MetadataAssembler {
-    /// 新建组装器；`total_size` 必须在 `1..=MAX_TORRENT_SIZE` 内。
+    /// 新建 v1 组装器（完成后校验 SHA-1 == `info_hash`）；`total_size` 必须在 `1..=MAX_TORRENT_SIZE` 内。
     pub fn new(info_hash: [u8; 20], total_size: usize) -> Result<Self, String> {
         if total_size == 0 || total_size > MAX_TORRENT_SIZE {
             return Err("metadata_size 超出范围".to_string());
@@ -499,10 +554,18 @@ impl MetadataAssembler {
         let count = metadata_piece_count(total_size);
         Ok(Self {
             info_hash,
+            info_hash_v2: None,
             total_size,
             pieces: vec![None; count],
             received: 0,
         })
+    }
+
+    /// 新建 v2 组装器（完成后校验 SHA-256 == `info_hash_v2`，M23）。
+    pub fn new_v2(info_hash_v2: [u8; 32], total_size: usize) -> Result<Self, String> {
+        let mut assembler = Self::new([0u8; 20], total_size)?;
+        assembler.info_hash_v2 = Some(info_hash_v2);
+        Ok(assembler)
     }
 
     /// metadata 总字节数。
@@ -539,7 +602,7 @@ impl MetadataAssembler {
         Ok(())
     }
 
-    /// 收齐后拼接并校验 SHA-1：与 info_hash 不一致返回 [`MagnetError::HashMismatch`]。
+    /// 收齐后拼接并校验哈希（v1 SHA-1 或 v2 SHA-256）：不一致返回 [`MagnetError::HashMismatch`]。
     pub fn finish(&self) -> Result<Vec<u8>, MagnetError> {
         if !self.is_complete() {
             return Err(MagnetError::InvalidMetadata(
@@ -555,8 +618,14 @@ impl MetadataAssembler {
                 "metadata 总长度不符".to_string(),
             ));
         }
-        let digest: [u8; 20] = Sha1::digest(&out).into();
-        if digest != self.info_hash {
+        let matches = if let Some(expected_v2) = self.info_hash_v2 {
+            let digest: [u8; 32] = Sha256::digest(&out).into();
+            digest == expected_v2
+        } else {
+            let digest: [u8; 20] = Sha1::digest(&out).into();
+            digest == self.info_hash
+        };
+        if !matches {
             return Err(MagnetError::HashMismatch);
         }
         Ok(out)
@@ -646,7 +715,7 @@ pub async fn resolve_metadata(
     let mut last_error: Option<MagnetError> = None;
     for addr in candidates {
         match fetch_from_peer(addr, link, options).await {
-            Ok(metadata_bytes) => return build_resolved(&metadata_bytes, link),
+            Ok(fetched) => return build_resolved(&fetched, link),
             Err(err) => {
                 tracing::debug!(peer = %addr, error = %err, "从 peer 获取 metadata 失败");
                 last_error = Some(err);
@@ -656,21 +725,83 @@ pub async fn resolve_metadata(
     Err(last_error.unwrap_or(MagnetError::NoPeers))
 }
 
-/// 构造 Metainfo 与 `.torrent` 字节（info 原始字节已通过 SHA-1 校验）。
+/// 从单个 peer 取回的 metadata（info 原始字节 + v2 piece layers）。
+struct FetchedMetadata {
+    info_bytes: Vec<u8>,
+    /// v2/hybrid info 时为 `Some`（可能为空 `Vec`：所有文件都不超过 piece_length）；
+    /// v1 info 时为 `None`。
+    piece_layers: Option<Vec<([u8; 32], Vec<u8>)>>,
+}
+
+/// 构造 Metainfo 与 `.torrent` 字节（info 原始字节已通过哈希校验）。
 fn build_resolved(
-    metadata_bytes: &[u8],
+    fetched: &FetchedMetadata,
     link: &MagnetLink,
 ) -> Result<ResolvedMetadata, MagnetError> {
-    let metainfo = metainfo::from_info_bytes(metadata_bytes, &link.trackers)
-        .map_err(|err| MagnetError::InvalidMetadata(err.to_string()))?;
-    if metainfo.info_hash != link.info_hash {
-        return Err(MagnetError::HashMismatch);
+    let metadata_bytes = fetched.info_bytes.as_slice();
+    if let Some(layers) = &fetched.piece_layers {
+        let metainfo =
+            metainfo::from_info_bytes_with_layers(metadata_bytes, &link.trackers, layers)
+                .map_err(|err| MagnetError::InvalidMetadata(err.to_string()))?;
+        match metainfo.version {
+            metainfo::TorrentVersion::V2 => {
+                let Some(expected_v2) = link.info_hash_v2 else {
+                    return Err(MagnetError::InvalidMetadata(
+                        "v2 metadata 但 magnet 缺少 btmh".to_string(),
+                    ));
+                };
+                if metainfo.v2.as_ref().map(|v2| v2.info_hash) != Some(expected_v2)
+                    || metainfo.info_hash != link.info_hash
+                {
+                    return Err(MagnetError::HashMismatch);
+                }
+            }
+            metainfo::TorrentVersion::Hybrid => {
+                if link.v2_only {
+                    return Err(MagnetError::InvalidMetadata(
+                        "hybrid magnet 仅提供 btmh 时无法加入 v1 swarm，请同时提供 btih"
+                            .to_string(),
+                    ));
+                }
+                if metainfo.info_hash != link.info_hash {
+                    return Err(MagnetError::HashMismatch);
+                }
+                if let Some(expected_v2) = link.info_hash_v2 {
+                    if metainfo.v2.as_ref().map(|v2| v2.info_hash) != Some(expected_v2) {
+                        return Err(MagnetError::HashMismatch);
+                    }
+                }
+            }
+            metainfo::TorrentVersion::V1 => {
+                // 只有 meta version = 2 才会进入 piece layers 路径；防御性拒绝。
+                return Err(MagnetError::InvalidMetadata(
+                    "v1 metadata 不应包含 v2 piece layers".to_string(),
+                ));
+            }
+        }
+        let torrent_bytes =
+            metainfo::wrap_torrent_bytes_with_layers(metadata_bytes, &link.trackers, Some(layers));
+        Ok(ResolvedMetadata {
+            metainfo,
+            torrent_bytes,
+        })
+    } else {
+        if link.v2_only {
+            return Err(MagnetError::InvalidMetadata(
+                "v2 magnet 的 metadata 不是 v2/hybrid".to_string(),
+            ));
+        }
+        let metainfo = metainfo::from_info_bytes(metadata_bytes, &link.trackers)
+            .map_err(|err| MagnetError::InvalidMetadata(err.to_string()))?;
+        if metainfo.info_hash != link.info_hash {
+            return Err(MagnetError::HashMismatch);
+        }
+        let torrent_bytes = metainfo::wrap_torrent_bytes(metadata_bytes, &link.trackers);
+        Ok(ResolvedMetadata {
+            metainfo,
+            torrent_bytes,
+        })
     }
-    let torrent_bytes = metainfo::wrap_torrent_bytes(metadata_bytes, &link.trackers);
-    Ok(ResolvedMetadata {
-        metainfo,
-        torrent_bytes,
-    })
 }
 
 /// 通过 magnet 的 `tr` tracker 发现候选 peer（尽力而为；忽略不支持的 scheme 与失败）。
@@ -701,12 +832,13 @@ async fn discover_peers(link: &MagnetLink, options: &MagnetOptions) -> Vec<Socke
     peers
 }
 
-/// 从单个 peer 拉取 metadata：握手（声明扩展支持）→ 扩展握手 → 逐块 ut_metadata 请求 → 校验哈希。
+/// 从单个 peer 拉取 metadata：握手（声明扩展支持）→ 扩展握手 → 逐块 ut_metadata 请求 →
+/// 校验哈希 →（v2/hybrid）用 BEP 52 `hash request` 拉取各多 piece 文件的 piece 层并校验根。
 async fn fetch_from_peer(
     addr: SocketAddr,
     link: &MagnetLink,
     options: &MagnetOptions,
-) -> Result<Vec<u8>, MagnetError> {
+) -> Result<FetchedMetadata, MagnetError> {
     let failed = |reason: String| MagnetError::FetchFailed { peer: addr, reason };
 
     // 1. 连接与标准握手：reserved[5] |= 0x10 声明扩展协议支持。
@@ -761,7 +893,14 @@ async fn fetch_from_peer(
     let Some(total_size) = peer_handshake.metadata_size else {
         return Err(failed("对端扩展握手缺少 metadata_size".to_string()));
     };
-    let mut assembler = MetadataAssembler::new(link.info_hash, total_size).map_err(failed)?;
+    let mut assembler = if link.v2_only {
+        let Some(v2_hash) = link.info_hash_v2 else {
+            return Err(failed("v2 magnet 缺少 btmh".to_string()));
+        };
+        MetadataAssembler::new_v2(v2_hash, total_size).map_err(failed)?
+    } else {
+        MetadataAssembler::new(link.info_hash, total_size).map_err(failed)?
+    };
     let piece_count = assembler.piece_count() as u32;
 
     // 3. 逐块请求 metadata（每块 16 KiB）。
@@ -809,7 +948,117 @@ async fn fetch_from_peer(
         }
     }
 
-    assembler.finish()
+    let info_bytes = assembler.finish()?;
+    let Some(requests) = metainfo::v2_layer_requests(&info_bytes)
+        .map_err(|err| failed(format!("解析 v2 info 失败：{err}")))?
+    else {
+        return Ok(FetchedMetadata {
+            info_bytes,
+            piece_layers: None,
+        });
+    };
+    let mut layers: Vec<([u8; 32], Vec<u8>)> = Vec::new();
+    let mut fetched_roots: HashSet<[u8; 32]> = HashSet::new();
+    for request in requests {
+        if !fetched_roots.insert(request.pieces_root) {
+            continue;
+        }
+        let layer = fetch_piece_layer(
+            &mut reader,
+            &mut writer,
+            &request,
+            options.request_timeout,
+            addr,
+        )
+        .await?;
+        layers.push((request.pieces_root, layer));
+    }
+    Ok(FetchedMetadata {
+        info_bytes,
+        piece_layers: Some(layers),
+    })
+}
+
+/// 通过 BEP 52 `hash request` 拉取一个文件的完整 piece 层（含被省略的纯填充节点）。
+///
+/// 请求按 `min(num_nodes, 512)` 分块（`length` 为 2 的幂且 ≥ 2，`index` 为其倍数，
+/// `proof layers = 0`）；用返回的完整层重建 merkle root 并与 `pieces root` 比较，
+/// 校验通过后截取前 `num_pieces` 个哈希（即 `piece layers` 中应存的覆盖数据部分）。
+async fn fetch_piece_layer<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+    reader: &mut R,
+    writer: &mut W,
+    request: &metainfo::V2LayerRequest,
+    limit: Duration,
+    addr: SocketAddr,
+) -> Result<Vec<u8>, MagnetError> {
+    let failed = |reason: String| MagnetError::FetchFailed { peer: addr, reason };
+    let chunk_size = request.num_nodes.clamp(2, 512);
+    let mut nodes: Vec<[u8; 32]> = Vec::with_capacity(request.num_nodes as usize);
+    let mut index = 0u32;
+    while index < request.num_nodes {
+        let length = chunk_size.min(request.num_nodes - index);
+        let request_message = Message::HashRequest {
+            pieces_root: request.pieces_root,
+            base_layer: request.height,
+            index,
+            length,
+            proof_layers: 0,
+        };
+        write_message_timeout(writer, &request_message, limit, addr).await?;
+        loop {
+            match read_message_timeout(reader, limit, addr).await? {
+                Message::Hashes {
+                    pieces_root,
+                    base_layer,
+                    index: reply_index,
+                    length: reply_length,
+                    proof_layers,
+                    hashes,
+                } => {
+                    if pieces_root != request.pieces_root
+                        || base_layer != request.height
+                        || reply_index != index
+                        || reply_length != length
+                        || proof_layers != 0
+                    {
+                        return Err(failed("hashes 响应字段与 hash request 不匹配".to_string()));
+                    }
+                    if hashes.len() != length as usize * 32 {
+                        return Err(failed(format!(
+                            "hashes 长度不符：期望 {} 字节，实际 {} 字节",
+                            length as usize * 32,
+                            hashes.len()
+                        )));
+                    }
+                    for chunk in hashes.chunks_exact(32) {
+                        let mut hash = [0u8; 32];
+                        hash.copy_from_slice(chunk);
+                        nodes.push(hash);
+                    }
+                    break;
+                }
+                Message::HashReject { .. } => {
+                    return Err(failed("对端拒绝 hash request".to_string()));
+                }
+                // 忽略 keepalive/bitfield/have 等无关消息。
+                _ => {}
+            }
+        }
+        index += length;
+    }
+    let root = crate::v2::root_from_full_layer(&nodes)
+        .ok_or_else(|| failed("hash 响应节点数不是 2 的幂".to_string()))?;
+    if root != request.pieces_root {
+        return Err(failed(
+            "拉取的 piece layer merkle root 与 pieces root 不一致".to_string(),
+        ));
+    }
+    let stored = request.num_pieces as usize;
+    let mut out = Vec::with_capacity(stored * 32);
+    for hash in nodes.iter().take(stored) {
+        out.extend_from_slice(hash);
+    }
+    Ok(out)
 }
 
 /// 带超时读取一条消息；错误包装为 [`MagnetError::FetchFailed`]。
@@ -928,6 +1177,34 @@ mod tests {
     }
 
     #[test]
+    fn parse_btmh_v2_and_hybrid_magnets() {
+        let v2_bytes: [u8; 32] = std::array::from_fn(|index| index as u8);
+        let v2_hex: String = v2_bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+        // 仅 btmh：info_hash 为前 20 字节截断值，v2_only = true。
+        let link = parse_magnet(&format!("magnet:?xt=urn:btmh:1220{v2_hex}")).expect("btmh 应解析");
+        assert_eq!(link.info_hash_v2, Some(v2_bytes));
+        assert_eq!(link.info_hash, v2_bytes[..20]);
+        assert!(link.v2_only);
+        // hex 大小写不敏感。
+        let upper = parse_magnet(&format!(
+            "magnet:?xt=urn:btmh:1220{}",
+            v2_hex.to_ascii_uppercase()
+        ))
+        .expect("大写 btmh 应解析");
+        assert_eq!(upper.info_hash_v2, Some(v2_bytes));
+        // 同时给出 btih 与 btmh（hybrid）：btih 优先作为网络 hash，v2_only = false。
+        for order in [
+            format!("magnet:?xt=urn:btih:{HASH_HEX}&xt=urn:btmh:1220{v2_hex}"),
+            format!("magnet:?xt=urn:btmh:1220{v2_hex}&xt=urn:btih:{HASH_HEX}"),
+        ] {
+            let link = parse_magnet(&order).expect("hybrid magnet 应解析");
+            assert_eq!(link.info_hash, HASH_BYTES);
+            assert_eq!(link.info_hash_v2, Some(v2_bytes));
+            assert!(!link.v2_only);
+        }
+    }
+
+    #[test]
     fn parse_rejects_invalid_magnets() {
         // 非 magnet scheme / 非字符串。
         for bad in [
@@ -941,10 +1218,9 @@ mod tests {
                 "输入 {bad:?} 应判为非法 magnet"
             );
         }
-        // 缺少 btih（仅 v2 btmh 或其它 xt 均忽略）。
+        // 缺少 btih/btmh（其它 xt 忽略）。
         for bad in [
             "magnet:?dn=only-name",
-            "magnet:?xt=urn:btmh:1220deadbeef",
             "magnet:?xt=urn:sha1:000102030405060708090a0b0c0d0e0f10111213",
         ] {
             assert!(
@@ -968,6 +1244,18 @@ mod tests {
             parse_magnet(&bad_base32),
             Err(MagnetError::InvalidInfoHash { .. })
         ));
+        // btmh：不支持的前缀 / 长度不符 / 非法 hex。
+        for bad in [
+            "magnet:?xt=urn:btmh:1220deadbeef".to_string(),
+            format!("magnet:?xt=urn:btmh:1220{}", "a".repeat(63)),
+            format!("magnet:?xt=urn:btmh:9999{}", "a".repeat(64)),
+            format!("magnet:?xt=urn:btmh:1220{}", "z".repeat(64)),
+        ] {
+            assert!(
+                matches!(parse_magnet(&bad), Err(MagnetError::InvalidInfoHash { .. })),
+                "输入 {bad:?} 应判为 InvalidInfoHash"
+            );
+        }
         // 百分号编码非法/不完整。
         for bad in [
             "magnet:?xt=urn%ZZbtih:x",
@@ -1204,6 +1492,25 @@ mod tests {
         assert!(MetadataAssembler::new(info_hash, MAX_TORRENT_SIZE + 1).is_err());
     }
 
+    #[test]
+    fn metadata_assembler_v2_checks_sha256() {
+        let metadata = sample_metadata(1000);
+        let v2_hash: [u8; 32] = Sha256::digest(&metadata).into();
+        let mut assembler = MetadataAssembler::new_v2(v2_hash, metadata.len()).expect("创建成功");
+        assembler
+            .add_piece(0, metadata.len(), &metadata)
+            .expect("分片应接受");
+        assert_eq!(assembler.finish().expect("校验通过"), metadata);
+        // 错误的 v2 hash 必须返回 HashMismatch。
+        let mut wrong = v2_hash;
+        wrong[0] ^= 0xFF;
+        let mut assembler = MetadataAssembler::new_v2(wrong, metadata.len()).expect("创建成功");
+        assembler
+            .add_piece(0, metadata.len(), &metadata)
+            .expect("分片应接受");
+        assert!(matches!(assembler.finish(), Err(MagnetError::HashMismatch)));
+    }
+
     // ---------- resolve_metadata（mock peer） ----------
 
     /// mock peer 的行为。
@@ -1232,12 +1539,25 @@ mod tests {
         .encode()
     }
 
+    /// mock peer 提供的一个完整 piece 层（含纯填充节点）：`(root, height, full_layer)`。
+    type MockLayer = ([u8; 32], u32, Vec<[u8; 32]>);
+
     /// 启动 mock peer：完成 BEP 10 扩展握手并响应 ut_metadata 请求。
     /// 返回地址与记录到的客户端握手字节。
     async fn spawn_metadata_peer(
         info_hash: [u8; 20],
         metadata: Vec<u8>,
         mode: PeerMode,
+    ) -> (SocketAddr, Arc<Mutex<Option<[u8; HANDSHAKE_LEN]>>>) {
+        spawn_metadata_peer_with_layers(info_hash, metadata, mode, Vec::new()).await
+    }
+
+    /// 同 [`spawn_metadata_peer`]，并响应 BEP 52 hash request（按 `layers` 中的完整层切片）。
+    async fn spawn_metadata_peer_with_layers(
+        info_hash: [u8; 20],
+        metadata: Vec<u8>,
+        mode: PeerMode,
+        layers: Vec<MockLayer>,
     ) -> (SocketAddr, Arc<Mutex<Option<[u8; HANDSHAKE_LEN]>>>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("绑定失败");
         let addr = listener.local_addr().expect("获取地址失败");
@@ -1279,43 +1599,102 @@ mod tests {
                 let Ok(msg) = message::read_message(&mut stream).await else {
                     break;
                 };
-                if let Message::Extended { id, payload } = msg {
-                    if id == 0 {
-                        // 客户端的扩展握手：忽略。
-                        continue;
-                    }
-                    let Ok(UtMetadataMessage::Request { piece }) = parse_ut_metadata(&payload)
-                    else {
-                        continue;
-                    };
-                    let response_payload = match mode {
-                        PeerMode::Reject => encode_ut_metadata_reject(piece),
-                        _ => {
-                            let start = piece as usize * METADATA_PIECE_SIZE;
-                            if start >= total_size {
-                                encode_ut_metadata_reject(piece)
-                            } else {
-                                let end = (start + METADATA_PIECE_SIZE).min(total_size);
-                                let mut chunk = metadata[start..end].to_vec();
-                                if mode == PeerMode::Corrupt {
-                                    chunk[0] ^= 0xFF;
-                                }
-                                encode_ut_metadata_data(piece, total_size, &chunk)
-                            }
+                match msg {
+                    Message::Extended { id, payload } => {
+                        if id == 0 {
+                            // 客户端的扩展握手：忽略。
+                            continue;
                         }
-                    };
-                    if message::write_message(
-                        &mut stream,
-                        &Message::Extended {
-                            id: OUR_UT_METADATA_ID,
-                            payload: response_payload,
-                        },
-                    )
-                    .await
-                    .is_err()
-                    {
-                        return;
+                        let Ok(UtMetadataMessage::Request { piece }) = parse_ut_metadata(&payload)
+                        else {
+                            continue;
+                        };
+                        let response_payload = match mode {
+                            PeerMode::Reject => encode_ut_metadata_reject(piece),
+                            _ => {
+                                let start = piece as usize * METADATA_PIECE_SIZE;
+                                if start >= total_size {
+                                    encode_ut_metadata_reject(piece)
+                                } else {
+                                    let end = (start + METADATA_PIECE_SIZE).min(total_size);
+                                    let mut chunk = metadata[start..end].to_vec();
+                                    if mode == PeerMode::Corrupt {
+                                        chunk[0] ^= 0xFF;
+                                    }
+                                    encode_ut_metadata_data(piece, total_size, &chunk)
+                                }
+                            }
+                        };
+                        if message::write_message(
+                            &mut stream,
+                            &Message::Extended {
+                                id: OUR_UT_METADATA_ID,
+                                payload: response_payload,
+                            },
+                        )
+                        .await
+                        .is_err()
+                        {
+                            return;
+                        }
                     }
+                    Message::HashRequest {
+                        pieces_root,
+                        base_layer,
+                        index,
+                        length,
+                        proof_layers,
+                    } => {
+                        let response = match layers.iter().find(|(root, _, _)| *root == pieces_root)
+                        {
+                            Some((_, height, full))
+                                if *height == base_layer
+                                    && proof_layers == 0
+                                    && length >= 2
+                                    && length.is_power_of_two()
+                                    && index % length == 0 =>
+                            {
+                                let start = index as usize;
+                                let end = start + length as usize;
+                                if end <= full.len() {
+                                    let mut hashes = Vec::with_capacity(length as usize * 32);
+                                    for hash in &full[start..end] {
+                                        hashes.extend_from_slice(hash);
+                                    }
+                                    Message::Hashes {
+                                        pieces_root,
+                                        base_layer,
+                                        index,
+                                        length,
+                                        proof_layers,
+                                        hashes,
+                                    }
+                                } else {
+                                    Message::HashReject {
+                                        pieces_root,
+                                        base_layer,
+                                        index,
+                                        length,
+                                        proof_layers,
+                                    }
+                                }
+                            }
+                            _ => Message::HashReject {
+                                pieces_root,
+                                base_layer,
+                                index,
+                                length,
+                                proof_layers,
+                            },
+                        };
+                        if message::write_message(&mut stream, &response)
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                    _ => {}
                 }
             }
         });
@@ -1342,6 +1721,8 @@ mod tests {
             spawn_metadata_peer(info_hash, info_bytes.clone(), PeerMode::Normal).await;
         let link = MagnetLink {
             info_hash,
+            info_hash_v2: None,
+            v2_only: false,
             display_name: None,
             trackers: Vec::new(),
         };
@@ -1385,6 +1766,8 @@ mod tests {
         let (addr, _recorded) = spawn_metadata_peer(info_hash, info_bytes, PeerMode::Normal).await;
         let link = MagnetLink {
             info_hash,
+            info_hash_v2: None,
+            v2_only: false,
             display_name: None,
             trackers: Vec::new(),
         };
@@ -1410,6 +1793,8 @@ mod tests {
         let (addr, _recorded) = spawn_metadata_peer(info_hash, info_bytes, PeerMode::Corrupt).await;
         let link = MagnetLink {
             info_hash,
+            info_hash_v2: None,
+            v2_only: false,
             display_name: None,
             trackers: Vec::new(),
         };
@@ -1433,6 +1818,8 @@ mod tests {
         let (addr, _recorded) = spawn_metadata_peer(info_hash, info_bytes, PeerMode::Reject).await;
         let link = MagnetLink {
             info_hash,
+            info_hash_v2: None,
+            v2_only: false,
             display_name: None,
             trackers: Vec::new(),
         };
@@ -1453,5 +1840,227 @@ mod tests {
         let empty = MagnetOptions::new([0x44u8; 20]);
         let result = resolve_metadata(&link, &empty).await;
         assert!(matches!(result, Err(MagnetError::NoPeers)));
+    }
+
+    // ---------- M23：v2 / hybrid magnet ----------
+
+    /// 构造单文件 v2 info 字节，返回 `(info_bytes, pieces_root, 存储的 piece 层哈希)`。
+    fn build_v2_info(
+        name: &str,
+        data: &[u8],
+        piece_length: u32,
+    ) -> (Vec<u8>, [u8; 32], Vec<[u8; 32]>) {
+        let root = crate::v2::file_root(data).expect("root");
+        let layer = if data.len() as u64 > u64::from(piece_length) {
+            crate::v2::piece_layer(data, piece_length)
+        } else {
+            Vec::new()
+        };
+        let leaf = Node::dict(vec![(
+            "",
+            Node::dict(vec![
+                ("length", Node::integer(data.len() as i64)),
+                ("pieces root", Node::bytes(root.to_vec())),
+            ]),
+        )]);
+        let info = Node::dict(vec![
+            ("file tree", Node::dict(vec![(name.to_string(), leaf)])),
+            ("meta version", Node::integer(2)),
+            ("name", Node::bytes(name)),
+            ("piece length", Node::integer(i64::from(piece_length))),
+        ])
+        .encode();
+        (info, root, layer)
+    }
+
+    /// 把存储的 piece 层补齐为完整层（右侧补该高度的全零子树哈希）。
+    fn pad_full_layer(stored: &[[u8; 32]], height: u32) -> Vec<[u8; 32]> {
+        let mut full = stored.to_vec();
+        let padded = full.len().next_power_of_two();
+        full.resize(padded, crate::v2::zero_hash_at_height(height));
+        full
+    }
+
+    #[tokio::test]
+    async fn resolve_v2_single_piece_metadata_from_peer() {
+        let data = sample_metadata(1000);
+        let (info_bytes, root, layer) = build_v2_info("v2.bin", &data, 16384);
+        assert!(layer.is_empty());
+        let v2_hash: [u8; 32] = Sha256::digest(&info_bytes).into();
+        let mut hash20 = [0u8; 20];
+        hash20.copy_from_slice(&v2_hash[..20]);
+        let (addr, recorded) = spawn_metadata_peer_with_layers(
+            hash20,
+            info_bytes.clone(),
+            PeerMode::Normal,
+            Vec::new(),
+        )
+        .await;
+        let link = MagnetLink {
+            info_hash: hash20,
+            info_hash_v2: Some(v2_hash),
+            v2_only: true,
+            display_name: None,
+            trackers: Vec::new(),
+        };
+        let resolved = timeout(
+            Duration::from_secs(5),
+            resolve_metadata(&link, &options_for(addr)),
+        )
+        .await
+        .expect("解析超时")
+        .expect("v2 单 piece metadata 应解析成功");
+        assert_eq!(resolved.metainfo.version, metainfo::TorrentVersion::V2);
+        assert_eq!(resolved.metainfo.info_hash, hash20);
+        assert_eq!(
+            resolved.metainfo.v2.as_ref().map(|v2| v2.info_hash),
+            Some(v2_hash)
+        );
+        assert_eq!(resolved.metainfo.piece_count, 1);
+        assert_eq!(
+            resolved.metainfo.v2.as_ref().expect("v2").file_roots,
+            vec![Some(root)]
+        );
+        assert!(resolved.metainfo.verify_piece(0, &data));
+        let parsed = metainfo::from_bytes(&resolved.torrent_bytes).expect("保存的 torrent 应合法");
+        assert_eq!(parsed.version, metainfo::TorrentVersion::V2);
+        assert_eq!(parsed.info_hash, hash20);
+        let handshake = recorded.lock().expect("锁").expect("应记录握手");
+        assert_eq!(&handshake[28..48], &hash20, "v2 握手使用截断 info hash");
+    }
+
+    #[tokio::test]
+    async fn resolve_v2_multi_piece_metadata_fetches_piece_layer() {
+        let piece_length = 32768u32;
+        let data = sample_metadata(5 * 16384); // 3 pieces，height = 1
+        let (info_bytes, root, layer) = build_v2_info("v2big.bin", &data, piece_length);
+        assert_eq!(layer.len(), 3);
+        let full = pad_full_layer(&layer, 1);
+        assert_eq!(full.len(), 4);
+        let v2_hash: [u8; 32] = Sha256::digest(&info_bytes).into();
+        let mut hash20 = [0u8; 20];
+        hash20.copy_from_slice(&v2_hash[..20]);
+        let (addr, _recorded) = spawn_metadata_peer_with_layers(
+            hash20,
+            info_bytes.clone(),
+            PeerMode::Normal,
+            vec![(root, 1, full.clone())],
+        )
+        .await;
+        let link = MagnetLink {
+            info_hash: hash20,
+            info_hash_v2: Some(v2_hash),
+            v2_only: true,
+            display_name: None,
+            trackers: Vec::new(),
+        };
+        let resolved = timeout(
+            Duration::from_secs(5),
+            resolve_metadata(&link, &options_for(addr)),
+        )
+        .await
+        .expect("解析超时")
+        .expect("v2 多 piece metadata 应解析成功");
+        assert_eq!(resolved.metainfo.version, metainfo::TorrentVersion::V2);
+        assert_eq!(resolved.metainfo.piece_count, 3);
+        assert_eq!(
+            resolved.metainfo.v2.as_ref().expect("v2").piece_hashes,
+            layer
+        );
+        assert!(resolved.metainfo.verify_piece(0, &data[..32768]));
+        assert!(resolved.metainfo.verify_piece(1, &data[32768..65536]));
+        assert!(resolved.metainfo.verify_piece(2, &data[65536..]));
+        let parsed = metainfo::from_bytes(&resolved.torrent_bytes).expect("保存的 torrent 应合法");
+        assert_eq!(parsed.version, metainfo::TorrentVersion::V2);
+        assert_eq!(parsed.v2.as_ref().expect("v2").piece_hashes, layer);
+
+        // 对端返回错误的 piece 层（篡改一个哈希）→ 必须拒绝。
+        let mut bad_full = full.clone();
+        bad_full[0][0] ^= 0xFF;
+        let (bad_addr, _) = spawn_metadata_peer_with_layers(
+            hash20,
+            info_bytes,
+            PeerMode::Normal,
+            vec![(root, 1, bad_full)],
+        )
+        .await;
+        let bad_result = timeout(
+            Duration::from_secs(5),
+            resolve_metadata(&link, &options_for(bad_addr)),
+        )
+        .await
+        .expect("解析超时");
+        match bad_result {
+            Err(MagnetError::FetchFailed { reason, .. }) => {
+                assert!(
+                    reason.contains("merkle root"),
+                    "原因应说明根不匹配：{reason}"
+                );
+            }
+            other => panic!("错误 piece 层应被拒绝，实际：{other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn resolve_hybrid_magnet_via_btih_fetches_v2_piece_layer() {
+        let piece_length = 16384u32;
+        let data = sample_metadata(40000);
+        let v1_pieces: Vec<u8> = data
+            .chunks(piece_length as usize)
+            .flat_map(|chunk| <[u8; 20]>::from(Sha1::digest(chunk)))
+            .collect();
+        let root = crate::v2::file_root(&data).expect("root");
+        let layer = crate::v2::piece_layer(&data, piece_length);
+        assert_eq!(layer.len(), 3);
+        let full = pad_full_layer(&layer, 0);
+        let leaf = Node::dict(vec![(
+            "",
+            Node::dict(vec![
+                ("length", Node::integer(data.len() as i64)),
+                ("pieces root", Node::bytes(root.to_vec())),
+            ]),
+        )]);
+        let info_bytes = Node::dict(vec![
+            ("file tree", Node::dict(vec![("hyb.bin".to_string(), leaf)])),
+            ("length", Node::integer(data.len() as i64)),
+            ("meta version", Node::integer(2)),
+            ("name", Node::bytes("hyb.bin")),
+            ("piece length", Node::integer(i64::from(piece_length))),
+            ("pieces", Node::bytes(v1_pieces)),
+        ])
+        .encode();
+        let v1_hash: [u8; 20] = Sha1::digest(&info_bytes).into();
+        let v2_hash: [u8; 32] = Sha256::digest(&info_bytes).into();
+        let (addr, _recorded) = spawn_metadata_peer_with_layers(
+            v1_hash,
+            info_bytes.clone(),
+            PeerMode::Normal,
+            vec![(root, 0, full)],
+        )
+        .await;
+        let link = MagnetLink {
+            info_hash: v1_hash,
+            info_hash_v2: None,
+            v2_only: false,
+            display_name: None,
+            trackers: Vec::new(),
+        };
+        let resolved = timeout(
+            Duration::from_secs(5),
+            resolve_metadata(&link, &options_for(addr)),
+        )
+        .await
+        .expect("解析超时")
+        .expect("hybrid magnet 应解析成功");
+        assert_eq!(resolved.metainfo.version, metainfo::TorrentVersion::Hybrid);
+        assert_eq!(resolved.metainfo.info_hash, v1_hash);
+        assert_eq!(
+            resolved.metainfo.v2.as_ref().map(|v2| v2.info_hash),
+            Some(v2_hash)
+        );
+        assert_eq!(resolved.metainfo.piece_count, 3);
+        assert!(resolved.metainfo.verify_piece(0, &data[..16384]));
+        let parsed = metainfo::from_bytes(&resolved.torrent_bytes).expect("保存的 torrent 应合法");
+        assert_eq!(parsed.version, metainfo::TorrentVersion::Hybrid);
     }
 }

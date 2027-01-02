@@ -71,7 +71,7 @@
 | M9 | magnet（BEP 9/10） | 2–3 天 | 仅验收标准 |
 | M10 | DHT + UDP tracker + PEX | 4–6 天 | 仅验收标准 |
 
-> 实现状态（2027-01-02）：M0–M10 已全部实现并通过 v0.5 验收（`cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`、`web` 的 `vue-tsc --noEmit` + `npm run build`、ignored 的 rqbit 互通测试 6 项全部通过）；2027-01-01 M11（pause/resume）、M12（守护进程做种，含 `--no-seed`）、M13（文件选择/优先级/顺序下载）、M14（限速）、M15（队列与并发上限）、M16（多 tracker tier）、M17（断点缓存 fastresume）、M18（IPv6 与通告地址）、M19（Fast 扩展）、M20（LSD 与端口映射）、M21（web seed）、2027-01-02 M22（SOCKS5 代理）已完成并通过验收（同上命令 + rqbit 互通 7 项；v0.6 与 v0.7 已完成）；后续规划见 §9 路线图（v0.6–v1.0）。
+> 实现状态（2027-01-02）：M0–M10 已全部实现并通过 v0.5 验收（`cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`、`web` 的 `vue-tsc --noEmit` + `npm run build`、ignored 的 rqbit 互通测试 6 项全部通过）；2027-01-01 M11（pause/resume）、M12（守护进程做种，含 `--no-seed`）、M13（文件选择/优先级/顺序下载）、M14（限速）、M15（队列与并发上限）、M16（多 tracker tier）、M17（断点缓存 fastresume）、M18（IPv6 与通告地址）、M19（Fast 扩展）、M20（LSD 与端口映射）、M21（web seed）、2027-01-02 M22（SOCKS5 代理）、M23（BEP 52 v2/hybrid）已完成并通过验收（同上命令 + rqbit 互通 8 项；v0.6 与 v0.7 已完成，v0.8 进行中（M23 已完成））；后续规划见 §9 路线图（v0.6–v1.0）。
 
 估算假设：熟悉 Rust、每天 4–6 小时、含测试；仅作相对参考。
 
@@ -664,6 +664,23 @@ Have: 0-1
 - 已知限制（权威记录）：仅 TCP CONNECT（无 UDP ASSOCIATE/BIND）；启用后所有 `udp://` tracker 被静默跳过；DHT 仅显式配置时直连、不经代理；LSD、NAT-PMP、UPnP 与入站连接不代理；peer 目标由 tracker/DHT/PEX 以 `SocketAddr` 提供，不经代理解析域名；凭据只支持 RFC 1929 1–255 字节；代理建连失败只记 debug 日志并按普通连接失败重试；`--socks5-password` 会出现在进程命令行参数中。
 - 验收命令：`cargo fmt --all --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo test --workspace`；`cd web && npm ci && npm run typecheck && npm run build`；`cargo test -p btd --test rqbit_interop -- --ignored --test-threads=1`。
 
+### M23 任务单：BEP 52 v2/hybrid（v0.8）
+
+- 依赖：`btd-core` 新增 `sha2 = "0.10"`（RustCrypto，与既有 `sha1` 同系列；不引 BT/bencode 库）；`Cargo.lock` 提交。
+- 契约与决策（歧义点）：
+  - hybrid 采用 **v1 层** 下载（网络 `info_hash` = v1 SHA-1、v1 `pieces`/线性布局、下载时同时校验 v1 与 v2 哈希）；同时解析并校验 v2 `file tree`/`piece layers` 与 v1/v2 文件列表、顺序、piece 对齐一致性；不实现 reserved 位升级握手/加入 v2 swarm。
+  - `Metainfo` 新增 `version: TorrentVersion`（V1/V2/Hybrid）与 `v2: Option<V2Meta>`；`info_hash` 保持 20 字节网络标识（v2-only 为 SHA-256 前 20 字节截断；hybrid/v1 为 SHA-1），`V2Meta.info_hash` 保存完整 32 字节 SHA-256；peer 握手、HTTP/UDP tracker、DHT、LSD、serve 路由与 CLI/API/日志沿用 20 字节截断 hash。
+  - v2 `file tree` 文件顺序为各层 key 原始字节序深度优先；单文件判定为根仅一个文件（输出 `out_dir/<file path>`）；多文件沿用 `out_dir/<name>/<path...>`；路径按 v1 安全规则校验（非法/非 UTF-8 拒绝而不是清洗）。
+- 元数据（`metainfo.rs` + 新 `v2.rs`）：支持 `meta version = 2`（`file tree` 叶子 `{"": {length, pieces root}}`、顶层 `piece layers` 字典）；v2 `piece length` 必须为 2 的幂且 ≥ 16 KiB；`pieces root` 为 16 KiB 块 SHA-256 Merkle 树根（最后一块按实际字节哈希不补零，右侧补 32 字节零哈希到 2 的幂）；`piece layers` 值存储高度 `log2(piece_length / 16 KiB)` 的层、仅覆盖数据的 `ceil(length / piece_length)` 个哈希（省略纯填充节点）；解析时校验长度与重建根（错误 merkle 返回 `MerkleRootMismatch`，缺失/长度不符/单 piece 文件多余条目等返回 `InvalidPieceLayers`；缺 root、零长度带 root、根是文件、文件有兄弟条目等返回 `InvalidFileTree`）；`InvalidMetaVersion`/`UnsupportedMetaVersion`。
+- v2 布局与存储：非空文件在 piece 地址空间中按 piece 边界对齐，piece 不跨文件，文件最后一个 piece 可短于 `piece_length`；新增 `Metainfo::piece_len`/`verify_piece`（v1 SHA-1；v2 单 piece 文件按 `pieces root`，多 piece 文件按 piece 层高度哈希；hybrid 双校验）并适配 `segments_for_piece`；PieceManager/Storage/engine/webseed/入站请求校验改用 `piece_len` 与 `verify_piece`；Storage 在 v2 下按 `piece_files`/`file_first_piece` 直接定位所属文件与文件内偏移。
+- hybrid 与 BEP 47 padding：v1 `files` 中 `attr` 含 `p` 的 padding 文件不进入 `files`/文件选择/API/CLI、不写盘（读取与校验时该区为 0），允许同路径重复；v1 数据流偏移与 piece 数仍计入 padding；hybrid 校验真实文件列表/顺序/长度一致且每个真实文件 v1 起始偏移对齐 piece 边界并对应 v2 首个 piece 下标，piece 总数一致（否则 `HybridMismatch`）。
+- magnet（`magnet.rs`）：解析 `xt=urn:btmh:1220<64 位 hex>`；同时给出 btih 与 btmh 时按 v1/hybrid 处理（握手用 btih），仅 btmh 时 `v2_only`（握手/announce 用截断 SHA-256，metadata 用 SHA-256 校验）；v2/hybrid metadata 不含 `piece layers`：对 `length > piece_length` 的文件用 BEP 52 `hash request` 按 `min(num_nodes, 512)` 分块拉取完整 piece 层（`base layer = log2(P / 16 KiB)`、`proof layers = 0`），校验完整层 merkle root 后截取覆盖数据的哈希；保存 `.torrent` 时写入 `piece layers`（空字典也写）；hybrid 仅给 btmh 报清晰错误；所有大文件 piece 数之和上限 `MAX_TORRENT_SIZE / 32`。
+- 对等协议（`peer/message.rs`、`peer/conn.rs`）：新增 BEP 52 消息 id 21/22/23 `HashRequest`/`Hashes`/`HashReject`（bencode 负载）；入站做种响应 `hash request` 的 piece 层子集（`base layer = piece layer`、`length` 为 2..=512 的 2 的幂、`index` 为其倍数、`proof layers = 0`，否则 `HashReject`）；支持 v2/hybrid 做种普通 request/piece。
+- fixturegen：新增 `--v2`、`--hybrid`（互斥；单文件夹具）：生成真实 16 KiB 块 Merkle 树与 piece layers（`--hybrid` 同时写 SHA-1 v1 pieces），校验 `--piece-length` 为 2 的幂且 ≥ 16 KiB；生成后经 `metainfo::from_bytes` 校验。
+- 测试：`v2.rs` 向量（零哈希/补齐/高度 0 与 1/短末块/错误根）；metainfo（v2 单/多文件/零长度、布局与哈希、错误 merkle/长度/缺失/非法结构、hybrid 单文件与带 padding 多文件及对齐/双哈希、layer requests 与 hash response、wrap 保留 info 原始字节）；magnet（btmh/hybrid 解析与非法值、v2 assembler、mock peer 解析 v2 单/多 piece 与错误根拒绝、hybrid btih 拉层）；message 往返与畸形负载；engine（v2 单/多文件下载、v2 corrupt peer 被 SHA-256 拒绝、hybrid 带 padding 下载不写 padding、v2 magnet 端到端解析+拉层+下载、v2 web seed、v2 做种与入站 hash request）；CLI（v2/hybrid 下载完成、错误 merkle 的 `btd info` 退出 1）；fixturegen（v2/hybrid 夹具、非法参数/互斥）；rqbit 互通新增 hybrid v1 层做种 → rqbit 下载。
+- 已知限制（权威记录）：hybrid 走 v1 层且不实现 v2 升级握手（不加入 v2-only swarm；v2-only 对端互通未验证，rqbit 9.1 不支持纯 v2 torrent，仅验证 hybrid v1 层互通）；hybrid magnet 仅提供 btmh 时无法确定 v1 网络 hash（报错，需同时提供 btih）；peer 握手/tracker（含 UDP）/DHT/LSD/serve 路由/CLI 与 API 展示/fastresume 缓存仍使用 20 字节截断 hash（CLI/API 展示 40 hex，不显示完整 64 位 v2 hash）；BEP 52 hash 消息仅实现最小子集：客户端只请求 `base layer = piece layer`、`proof layers = 0` 且 ≤ 512 分块，入站做种连接仅响应同一 piece 层、`proof layers = 0`、长度 2..=512 的请求（不提供叶子层、proof 哈希与紧邻 piece 请求的强制响应规则），magnet v2 依赖对端支持该子集，单 piece 文件无需 hash request；不做按块 proof/部分 piece 验证；`piece length` 上限仍 256 MiB，v2 单 piece 大文件根计算与内存占用未做流式优化；file tree 非 UTF-8/不安全路径拒绝（不清洗/改名），仅识别 BEP 47 `p` 属性（`l`/`x`/`h` 忽略）；hybrid 进度 `total_bytes` 与目标字节按 v1 线性长度（含 padding 字节），padding 文件不进入文件列表/文件选择；`btd serve` 未新增 v2 展示字段；未与 libtorrent 等第三方 v2 客户端实测。
+- 验收命令：`cargo fmt --all --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo test --workspace`；`cd web && npm ci && npm run typecheck && npm run build`；`cargo test -p btd --test rqbit_interop -- --ignored --test-threads=1`。
+
 ## 7. 主要风险
 
 - `info_hash` 取错字节 → M1 固定向量 + 独立实现交叉核对。
@@ -745,7 +762,7 @@ Have: 0-1
 
 #### v0.8 现代协议与性能（M23–M26，约 17–27 天）
 
-- **M23 BEP 52 v2/hybrid**（5–8 天）
+- **M23 BEP 52 v2/hybrid**（5–8 天，2027-01-02 已完成）
   - 范围：v2 `.torrent`（`meta version 2`、file tree、merkle piece layers）与 hybrid 解析；v2 info_hash 与 magnet `btmh`；SHA-256 校验与存储偏移；hybrid 走 v1 层或双栈由任务单定；DHT v2（截断 info_hash）可选。
   - 验收：fixturegen 扩展生成 v2/hybrid 夹具；v2 与 hybrid 下载完成；错误 merkle 被拒；magnet v2 下载；与支持 v2 的对端互通（如有）。
 - **M24 MSE 加密**（3–5 天）

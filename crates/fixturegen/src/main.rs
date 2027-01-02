@@ -1,10 +1,12 @@
 //! `fixturegen`：开发工具——生成确定性的测试数据与对应的单文件 `.torrent`（M3，见 `docs/plan.md` §6 M3）。
 //!
-//! 用法：`fixturegen --out <dir> --name <n> --size <N> --piece-length <P> [--announce <url>]`。
+//! 用法：`fixturegen --out <dir> --name <n> --size <N> --piece-length <P> [--announce <url>] [--v2|--hybrid]`。
 //! - 写 `<dir>/<n>.bin`：第 i 字节 = `((i as u64 * 31 + 7) % 256) as u8`；
 //! - 写 `<dir>/<n>.torrent`：单文件 torrent，`info.name` 为 `<n>.bin`（与写出的数据文件同名，
-//!   便于 rqbit 等客户端在同目录做种），piece 哈希由真实数据分片 SHA-1 得到，
-//!   使用 `btd-core` 的 bencode 编码器构造。
+//!   便于 rqbit 等客户端在同目录做种）；
+//! - 默认生成 v1 torrent（piece 哈希为 SHA-1）；`--v2` 生成 BEP 52 v2-only（SHA-256，
+//!   `meta version = 2` + `file tree` + `piece layers`）；`--hybrid` 同时写 v1 与 v2 字段
+//!   （M23）。
 //!
 //! 生成后会用 `btd_core::metainfo` 再校验一次，保证产出的是可用夹具。
 //! 本工具是开发辅助，不随发布分发。
@@ -44,6 +46,12 @@ struct Cli {
     /// announce URL（可选；省略时生成的 torrent 不含 tracker）
     #[arg(long)]
     announce: Option<String>,
+    /// 生成 BEP 52 v2-only torrent（SHA-256；piece length 必须是 2 的幂且 ≥ 16 KiB）
+    #[arg(long, conflicts_with = "hybrid")]
+    v2: bool,
+    /// 生成 hybrid（v1 + v2）torrent（M23）
+    #[arg(long, conflicts_with = "v2")]
+    hybrid: bool,
 }
 
 fn main() -> ExitCode {
@@ -88,6 +96,9 @@ fn validate_args(cli: &Cli) -> Result<()> {
     if matches!(&cli.announce, Some(url) if url.is_empty()) {
         bail!("--announce 不能为空");
     }
+    if (cli.v2 || cli.hybrid) && !btd_core::v2::is_valid_piece_length(cli.piece_length) {
+        bail!("--v2/--hybrid 的 --piece-length 必须是 2 的幂且至少 16384 字节");
+    }
     Ok(())
 }
 
@@ -98,27 +109,61 @@ fn run(cli: &Cli) -> Result<()> {
     // 1. 确定性数据。
     let data: Vec<u8> = (0..cli.size).map(data_byte).collect();
 
-    // 2. piece 哈希：对真实数据按 piece_length 分片做 SHA-1，按顺序拼接。
+    // 2. 构造单文件 torrent 的 info 字典（btd-core 的 bencode 编码器）。
     let piece_length = cli.piece_length as usize;
-    let mut pieces = Vec::new();
-    for chunk in data.chunks(piece_length) {
-        let digest: [u8; 20] = Sha1::digest(chunk).into();
-        pieces.extend_from_slice(&digest);
-    }
-
-    // 3. 构造单文件 torrent：info 用 btd-core 的 bencode 编码器编码。
     let bin_name = format!("{}.bin", cli.name);
-    let info = Node::dict(vec![
-        ("length", Node::integer(cli.size as i64)),
+    let mut info_entries: Vec<(&str, Node)> = vec![
         ("name", Node::bytes(bin_name.as_bytes())),
         ("piece length", Node::integer(i64::from(cli.piece_length))),
-        ("pieces", Node::bytes(pieces)),
-    ]);
+    ];
+    let mut piece_layers: Vec<(Vec<u8>, Node)> = Vec::new();
+    if cli.v2 || cli.hybrid {
+        // v2 元数据（BEP 52）：16 KiB 块 Merkle 树；大文件写入 piece layers（仅覆盖数据的哈希）。
+        let root = btd_core::v2::file_root(&data).context("计算 v2 pieces root 失败")?;
+        let layer = if data.len() > piece_length {
+            btd_core::v2::piece_layer(&data, cli.piece_length)
+        } else {
+            Vec::new()
+        };
+        let mut leaf_props = vec![
+            ("length", Node::integer(cli.size as i64)),
+            ("pieces root", Node::bytes(root.to_vec())),
+        ];
+        leaf_props.sort_by(|a, b| a.0.cmp(b.0));
+        let file_tree = Node::dict(vec![(
+            bin_name.as_str(),
+            Node::dict(vec![("", Node::dict(leaf_props))]),
+        )]);
+        info_entries.push(("file tree", file_tree));
+        info_entries.push(("meta version", Node::integer(2)));
+        if !layer.is_empty() {
+            let mut bytes = Vec::with_capacity(layer.len() * 32);
+            for hash in &layer {
+                bytes.extend_from_slice(hash);
+            }
+            piece_layers.push((root.to_vec(), Node::bytes(bytes)));
+        }
+    }
+    if !cli.v2 {
+        // v1 字段（默认与 hybrid）：每个 piece 的 SHA-1，最后一块按实际字节数（不补零）。
+        let mut pieces = Vec::new();
+        for chunk in data.chunks(piece_length) {
+            let digest: [u8; 20] = Sha1::digest(chunk).into();
+            pieces.extend_from_slice(&digest);
+        }
+        info_entries.push(("length", Node::integer(cli.size as i64)));
+        info_entries.push(("pieces", Node::bytes(pieces)));
+    }
+    let info = Node::dict(info_entries);
+
     let mut entries: Vec<(&str, Node)> = Vec::new();
     if let Some(announce) = &cli.announce {
         entries.push(("announce", Node::bytes(announce.as_bytes())));
     }
     entries.push(("info", info));
+    if cli.v2 || cli.hybrid {
+        entries.push(("piece layers", Node::dict(piece_layers)));
+    }
     let torrent = Node::dict(entries).encode();
 
     // 生成结果必须通过 btd-core 的元数据校验，避免产出不可用的夹具。

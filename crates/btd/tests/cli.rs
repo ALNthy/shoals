@@ -1564,3 +1564,126 @@ fn socks5_credentials_require_pair() {
     );
     assert!(stderr.contains("--socks5"), "{stderr}");
 }
+
+// ---------- M23：BEP 52 v2 / hybrid ----------
+
+/// 构造单文件 v2 / hybrid torrent（真实数据与 merkle piece layer）。
+fn build_v2_torrent(
+    name: &str,
+    data: &[u8],
+    piece_length: u32,
+    hybrid: bool,
+    corrupt_layer: bool,
+) -> Vec<u8> {
+    let root = btd_core::v2::file_root(data).expect("root");
+    let layer = if data.len() as u64 > u64::from(piece_length) {
+        btd_core::v2::piece_layer(data, piece_length)
+    } else {
+        Vec::new()
+    };
+    let leaf = Node::dict(vec![(
+        "",
+        Node::dict(vec![
+            ("length", Node::integer(data.len() as i64)),
+            ("pieces root", Node::bytes(root.to_vec())),
+        ]),
+    )]);
+    let mut info_entries: Vec<(&str, Node)> = vec![
+        ("file tree", Node::dict(vec![(name.to_string(), leaf)])),
+        ("meta version", Node::integer(2)),
+        ("name", Node::bytes(name)),
+        ("piece length", Node::integer(i64::from(piece_length))),
+    ];
+    if hybrid {
+        let pieces: Vec<u8> = data
+            .chunks(piece_length as usize)
+            .flat_map(|chunk| <[u8; 20]>::from(Sha1::digest(chunk)))
+            .collect();
+        info_entries.push(("length", Node::integer(data.len() as i64)));
+        info_entries.push(("pieces", Node::bytes(pieces)));
+    }
+    let mut layer_bytes = Vec::with_capacity(layer.len() * 32);
+    for hash in &layer {
+        layer_bytes.extend_from_slice(hash);
+    }
+    if corrupt_layer && !layer_bytes.is_empty() {
+        layer_bytes[0] ^= 0xFF;
+    }
+    let layer_entries: Vec<(Vec<u8>, Node)> = if layer.is_empty() {
+        Vec::new()
+    } else {
+        vec![(root.to_vec(), Node::bytes(layer_bytes))]
+    };
+    Node::dict(vec![
+        ("info", Node::dict(info_entries)),
+        ("piece layers", Node::dict(layer_entries)),
+    ])
+    .encode()
+}
+
+#[test]
+fn download_v2_and_hybrid_torrents_from_peer() {
+    for hybrid in [false, true] {
+        let data = sample_data(40000);
+        let torrent = build_v2_torrent("v.bin", &data, 16384, hybrid, false);
+        let meta = btd_core::metainfo::from_bytes(&torrent).expect("生成的 torrent 应合法");
+        assert_eq!(
+            meta.version,
+            if hybrid {
+                btd_core::metainfo::TorrentVersion::Hybrid
+            } else {
+                btd_core::metainfo::TorrentVersion::V2
+            }
+        );
+        assert_eq!(meta.piece_count, 3);
+        let addr = spawn_seeder(meta.info_hash, meta.piece_count, data.clone(), 16384);
+        let dir = tempfile::tempdir().expect("创建临时目录失败");
+        let torrent_path = write_torrent(&dir, "v.torrent", &torrent);
+        let out_dir = dir.path().join("out");
+        let out_text = out_dir.to_str().expect("路径应为 UTF-8");
+        let peer_text = addr.to_string();
+        let (code, stdout, stderr) = run(&[
+            "download",
+            torrent_path.as_str(),
+            "--out",
+            out_text,
+            "--peer",
+            &peer_text,
+            "--port",
+            "0",
+        ]);
+        assert_eq!(
+            code,
+            Some(0),
+            "hybrid={hybrid} 下载应成功，stderr：\n{stderr}"
+        );
+        assert_eq!(
+            std::fs::read(out_dir.join("v.bin")).expect("应生成 v.bin"),
+            data
+        );
+        assert_eq!(
+            stdout,
+            format!("Downloaded v.bin (40000 bytes, 3 pieces) to {out_text}\n"),
+            "hybrid={hybrid}"
+        );
+    }
+}
+
+#[test]
+fn info_rejects_v2_torrent_with_wrong_merkle_root() {
+    let data = sample_data(40000);
+    let torrent = build_v2_torrent("bad.bin", &data, 16384, false, true);
+    let dir = tempfile::tempdir().expect("创建临时目录失败");
+    let torrent_path = write_torrent(&dir, "bad.torrent", &torrent);
+    let (code, stdout, stderr) = run(&["info", torrent_path.as_str()]);
+    assert_eq!(code, Some(1), "merkle root 错误的 torrent 应退出 1");
+    assert!(stdout.is_empty(), "失败时 stdout 应为空：\n{stdout}");
+    assert!(
+        stderr.starts_with("error: "),
+        "stderr 应以 error: 开头：\n{stderr}"
+    );
+    assert!(
+        stderr.contains("merkle root"),
+        "错误信息应指出 merkle root：\n{stderr}"
+    );
+}

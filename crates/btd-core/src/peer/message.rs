@@ -43,6 +43,12 @@ const ID_REJECT_REQUEST: u8 = 16;
 const ID_ALLOWED_FAST: u8 = 17;
 /// 扩展协议消息的 id（BEP 10）。
 const ID_EXTENDED: u8 = 20;
+/// hash request（BEP 52 v2）的消息 id。
+const ID_HASH_REQUEST: u8 = 21;
+/// hashes（BEP 52 v2）的消息 id。
+const ID_HASHES: u8 = 22;
+/// hash reject（BEP 52 v2）的消息 id。
+const ID_HASH_REJECT: u8 = 23;
 
 /// 丢弃未知消息负载时使用的栈缓冲大小（字节）。
 const DISCARD_BUFFER_SIZE: usize = 1024;
@@ -129,6 +135,50 @@ pub enum Message {
         /// 扩展消息负载（不含扩展消息 id 字节）。
         payload: Vec<u8>,
     },
+    /// v2 hash request（BEP 52，id 21）：请求某个文件 merkle 树中一段哈希。
+    ///
+    /// 负载是 bencode 字典：`pieces root`(32 字节)、`base layer`(int)、`index`(int)、
+    /// `length`(int)、`proof layers`(int)。M23 仅用于 magnet 拉取 piece 层。
+    HashRequest {
+        /// 文件 `pieces root`。
+        pieces_root: [u8; 32],
+        /// 起始层相对叶子层的高度（0 = 叶子层；piece 层为 `log2(piece_length/16KiB)`）。
+        base_layer: u32,
+        /// 该层中第一个请求哈希的下标。
+        index: u32,
+        /// 请求的哈希个数（≥ 2 且为 2 的幂）。
+        length: u32,
+        /// 需要附带的祖先证明层数。
+        proof_layers: u32,
+    },
+    /// v2 hashes（BEP 52，id 22）：对 hash request 的响应。
+    Hashes {
+        /// 文件 `pieces root`。
+        pieces_root: [u8; 32],
+        /// 起始层。
+        base_layer: u32,
+        /// 首个哈希下标。
+        index: u32,
+        /// 请求的哈希个数。
+        length: u32,
+        /// 证明层数（与请求一致）。
+        proof_layers: u32,
+        /// 请求的哈希 + 证明哈希拼接（32 字节每个；本实现仅产生/消费 `proof_layers=0` 的情况）。
+        hashes: Vec<u8>,
+    },
+    /// v2 hash reject（BEP 52，id 23）：拒绝 hash request（负载字段同请求）。
+    HashReject {
+        /// 文件 `pieces root`。
+        pieces_root: [u8; 32],
+        /// 起始层。
+        base_layer: u32,
+        /// 首个哈希下标。
+        index: u32,
+        /// 请求的哈希个数。
+        length: u32,
+        /// 证明层数。
+        proof_layers: u32,
+    },
     /// 未知 id 的消息：负载已被丢弃。
     Unknown {
         /// 原始消息 id。
@@ -162,6 +212,14 @@ pub enum MessageError {
         expected: &'static str,
         /// 实际的负载字节数（L − 1）。
         actual: usize,
+    },
+    /// 已知 id 的负载结构无效（如 BEP 52 hash 消息的 bencode 字段错误）。
+    #[error("消息 {name} 负载无效：{reason}")]
+    InvalidPayload {
+        /// 消息名。
+        name: &'static str,
+        /// 具体原因。
+        reason: String,
     },
 }
 
@@ -222,6 +280,70 @@ async fn discard_payload<R: AsyncRead + Unpin>(
         length -= chunk;
     }
     Ok(())
+}
+
+/// 解析 BEP 52 hash 消息共有的 bencode 字段：`pieces root` 与四个 u32 字段。
+fn parse_hash_payload(
+    payload: &[u8],
+    name: &'static str,
+) -> Result<([u8; 32], u32, u32, u32, u32), MessageError> {
+    let invalid = |reason: String| MessageError::InvalidPayload { name, reason };
+    let node =
+        crate::bencode::parse(payload).map_err(|err| invalid(format!("bencode 错误：{err}")))?;
+    if node.as_dict().is_none() {
+        return Err(invalid("负载不是 bencode 字典".to_string()));
+    }
+    let root_bytes = node
+        .get(b"pieces root")
+        .and_then(|value| value.as_bytes())
+        .ok_or_else(|| invalid("缺少 pieces root 或不是字节串".to_string()))?;
+    let pieces_root: [u8; 32] = root_bytes
+        .try_into()
+        .map_err(|_| invalid("pieces root 长度必须为 32 字节".to_string()))?;
+    let read_u32 = |key: &[u8]| -> Result<u32, MessageError> {
+        let value = node
+            .get(key)
+            .and_then(|value| value.as_integer())
+            .ok_or_else(|| invalid(format!("缺少 {} 或不是整数", String::from_utf8_lossy(key))))?;
+        u32::try_from(value)
+            .map_err(|_| invalid(format!("{} 超出 u32 范围", String::from_utf8_lossy(key))))
+    };
+    let base_layer = read_u32(b"base layer")?;
+    let index = read_u32(b"index")?;
+    let length = read_u32(b"length")?;
+    let proof_layers = read_u32(b"proof layers")?;
+    Ok((pieces_root, base_layer, index, length, proof_layers))
+}
+
+/// 把 hash 消息字段编码为 bencode 字典负载。
+fn encode_hash_payload(
+    pieces_root: &[u8; 32],
+    base_layer: u32,
+    index: u32,
+    length: u32,
+    proof_layers: u32,
+    hashes: Option<&[u8]>,
+) -> Vec<u8> {
+    let mut entries: Vec<(&str, crate::bencode::Node)> = vec![
+        (
+            "proof layers",
+            crate::bencode::Node::integer(i64::from(proof_layers)),
+        ),
+        (
+            "pieces root",
+            crate::bencode::Node::bytes(pieces_root.to_vec()),
+        ),
+        ("length", crate::bencode::Node::integer(i64::from(length))),
+        ("index", crate::bencode::Node::integer(i64::from(index))),
+        (
+            "base layer",
+            crate::bencode::Node::integer(i64::from(base_layer)),
+        ),
+    ];
+    if let Some(hashes) = hashes {
+        entries.push(("hashes", crate::bencode::Node::bytes(hashes.to_vec())));
+    }
+    crate::bencode::Node::dict(entries).encode()
 }
 
 /// 读取一条消息。
@@ -365,6 +487,59 @@ pub async fn read_message<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Messag
                 index: reader.read_u32().await?,
             })
         }
+        ID_HASH_REQUEST => {
+            let mut payload = vec![0u8; payload_len];
+            reader.read_exact(&mut payload).await?;
+            let (pieces_root, base_layer, index, length, proof_layers) =
+                parse_hash_payload(&payload, "hash request")?;
+            Ok(Message::HashRequest {
+                pieces_root,
+                base_layer,
+                index,
+                length,
+                proof_layers,
+            })
+        }
+        ID_HASHES => {
+            let mut payload = vec![0u8; payload_len];
+            reader.read_exact(&mut payload).await?;
+            let (pieces_root, base_layer, index, length, proof_layers) =
+                parse_hash_payload(&payload, "hashes")?;
+            let node =
+                crate::bencode::parse(&payload).map_err(|err| MessageError::InvalidPayload {
+                    name: "hashes",
+                    reason: format!("bencode 错误：{err}"),
+                })?;
+            let hashes = node
+                .get(b"hashes")
+                .and_then(|value| value.as_bytes())
+                .ok_or_else(|| MessageError::InvalidPayload {
+                    name: "hashes",
+                    reason: "缺少 hashes 或不是字节串".to_string(),
+                })?
+                .to_vec();
+            Ok(Message::Hashes {
+                pieces_root,
+                base_layer,
+                index,
+                length,
+                proof_layers,
+                hashes,
+            })
+        }
+        ID_HASH_REJECT => {
+            let mut payload = vec![0u8; payload_len];
+            reader.read_exact(&mut payload).await?;
+            let (pieces_root, base_layer, index, length, proof_layers) =
+                parse_hash_payload(&payload, "hash reject")?;
+            Ok(Message::HashReject {
+                pieces_root,
+                base_layer,
+                index,
+                length,
+                proof_layers,
+            })
+        }
         other => {
             discard_payload(reader, payload_len).await?;
             Ok(Message::Unknown { id: other })
@@ -464,6 +639,64 @@ fn encode_message(message: &Message) -> Result<Vec<u8>, MessageError> {
             body.push(ID_EXTENDED);
             body.push(*id);
             body.extend_from_slice(payload);
+        }
+        Message::HashRequest {
+            pieces_root,
+            base_layer,
+            index,
+            length,
+            proof_layers,
+        } => {
+            let payload = encode_hash_payload(
+                pieces_root,
+                *base_layer,
+                *index,
+                *length,
+                *proof_layers,
+                None,
+            );
+            check_length(payload.len() + 1)?;
+            body.push(ID_HASH_REQUEST);
+            body.extend_from_slice(&payload);
+        }
+        Message::Hashes {
+            pieces_root,
+            base_layer,
+            index,
+            length,
+            proof_layers,
+            hashes,
+        } => {
+            let payload = encode_hash_payload(
+                pieces_root,
+                *base_layer,
+                *index,
+                *length,
+                *proof_layers,
+                Some(hashes),
+            );
+            check_length(payload.len() + 1)?;
+            body.push(ID_HASHES);
+            body.extend_from_slice(&payload);
+        }
+        Message::HashReject {
+            pieces_root,
+            base_layer,
+            index,
+            length,
+            proof_layers,
+        } => {
+            let payload = encode_hash_payload(
+                pieces_root,
+                *base_layer,
+                *index,
+                *length,
+                *proof_layers,
+                None,
+            );
+            check_length(payload.len() + 1)?;
+            body.push(ID_HASH_REJECT);
+            body.extend_from_slice(&payload);
         }
         Message::Unknown { id } => body.push(*id),
     }
@@ -896,5 +1129,79 @@ mod tests {
             assert_eq!(decoded, message);
             assert!(reader.is_empty());
         }
+    }
+
+    #[tokio::test]
+    async fn hash_messages_roundtrip_and_reject_malformed() {
+        let root = [0x5Au8; 32];
+        let hashes = (0..64u8).collect::<Vec<_>>();
+        roundtrip(Message::HashRequest {
+            pieces_root: root,
+            base_layer: 1,
+            index: 2,
+            length: 4,
+            proof_layers: 0,
+        })
+        .await;
+        roundtrip(Message::Hashes {
+            pieces_root: root,
+            base_layer: 1,
+            index: 2,
+            length: 4,
+            proof_layers: 0,
+            hashes: hashes.clone(),
+        })
+        .await;
+        roundtrip(Message::HashReject {
+            pieces_root: root,
+            base_layer: 1,
+            index: 2,
+            length: 4,
+            proof_layers: 0,
+        })
+        .await;
+
+        // 非字典负载。
+        let frame = [0, 0, 0, 4, 21, b'i', b'1', b'e'];
+        assert!(matches!(
+            read_from_bytes(&frame).await,
+            Err(MessageError::InvalidPayload {
+                name: "hash request",
+                ..
+            })
+        ));
+        // 缺少 pieces root。
+        let payload = crate::bencode::Node::dict(vec![
+            ("base layer", crate::bencode::Node::integer(0)),
+            ("index", crate::bencode::Node::integer(0)),
+            ("length", crate::bencode::Node::integer(2)),
+            ("proof layers", crate::bencode::Node::integer(0)),
+        ])
+        .encode();
+        let mut frame = vec![0, 0, 0, 0, 22];
+        let len = (payload.len() + 1) as u32;
+        frame[..4].copy_from_slice(&len.to_be_bytes());
+        frame.extend_from_slice(&payload);
+        assert!(matches!(
+            read_from_bytes(&frame).await,
+            Err(MessageError::InvalidPayload { name: "hashes", .. })
+        ));
+        // hashes 消息缺少 hashes 字段。
+        let payload = crate::bencode::Node::dict(vec![
+            ("pieces root", crate::bencode::Node::bytes(vec![0u8; 32])),
+            ("base layer", crate::bencode::Node::integer(0)),
+            ("index", crate::bencode::Node::integer(0)),
+            ("length", crate::bencode::Node::integer(2)),
+            ("proof layers", crate::bencode::Node::integer(0)),
+        ])
+        .encode();
+        let mut frame = vec![0, 0, 0, 0, 22];
+        let len = (payload.len() + 1) as u32;
+        frame[..4].copy_from_slice(&len.to_be_bytes());
+        frame.extend_from_slice(&payload);
+        assert!(matches!(
+            read_from_bytes(&frame).await,
+            Err(MessageError::InvalidPayload { name: "hashes", .. })
+        ));
     }
 }

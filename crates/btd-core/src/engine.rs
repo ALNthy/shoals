@@ -26,7 +26,6 @@ use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use sha1::{Digest, Sha1};
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
@@ -1429,8 +1428,7 @@ fn verify_existing(
             continue;
         }
         let data = storage.read_piece(index)?;
-        let digest: [u8; 20] = Sha1::digest(&data).into();
-        if metainfo.piece_hashes.get(index as usize) == Some(&digest) {
+        if metainfo.verify_piece(index, &data) {
             owned.set(index);
         }
     }
@@ -1442,11 +1440,7 @@ fn needed_bytes(metainfo: &Metainfo, needed: &Bitfield) -> u64 {
     let mut total = 0u64;
     for index in 0..metainfo.piece_count {
         if needed.has(index) {
-            total += u64::from(crate::piece::piece_len_at(
-                metainfo.total_length,
-                metainfo.piece_length,
-                index,
-            ));
+            total += u64::from(metainfo.piece_len(index));
         }
     }
     total
@@ -1457,9 +1451,7 @@ fn owned_bytes(metainfo: &Metainfo, owned: &Bitfield) -> u64 {
     let mut total = 0u64;
     for index in 0..metainfo.piece_count {
         if owned.has(index) {
-            let start = u64::from(index) * u64::from(metainfo.piece_length);
-            let end = (start + u64::from(metainfo.piece_length)).min(metainfo.total_length);
-            total += end - start;
+            total += u64::from(metainfo.piece_len(index));
         }
     }
     total
@@ -1934,6 +1926,7 @@ mod tests {
     use crate::peer::bitfield::Bitfield;
     use crate::peer::handshake::{self, HANDSHAKE_LEN, Handshake};
     use crate::peer::message::{self, Message};
+    use sha1::{Digest, Sha1};
 
     /// 生成确定性源数据（与 fixturegen 相同的公式）。
     fn sample_data(len: usize) -> Vec<u8> {
@@ -1965,6 +1958,8 @@ mod tests {
             tracker_tiers: Vec::new(),
             url_list: Vec::new(),
             private: false,
+            version: crate::metainfo::TorrentVersion::V1,
+            v2: None,
         }
     }
 
@@ -2003,6 +1998,8 @@ mod tests {
             tracker_tiers: Vec::new(),
             url_list: Vec::new(),
             private: false,
+            version: crate::metainfo::TorrentVersion::V1,
+            v2: None,
         }
     }
 
@@ -2037,6 +2034,10 @@ mod tests {
         send_ext_handshake: bool,
         /// 发送 PEX 消息（BEP 11，使用客户端声明的接收 id）通告这些 peer。
         send_pex_added: Option<Vec<SocketAddr>>,
+        /// 响应 BEP 9 ut_metadata 请求（M23 magnet v2 测试）：提供该 info 原始字节。
+        metadata: Option<Vec<u8>>,
+        /// 响应 BEP 52 hash request（M23）：`(pieces_root, height, 完整层哈希)`。
+        hash_layers: Vec<([u8; 32], u32, Vec<[u8; 32]>)>,
     }
 
     /// mock 做种端的统计。
@@ -2109,8 +2110,12 @@ mod tests {
         if behavior.close_after_handshake {
             return;
         }
-        let own = Handshake::new(meta.info_hash, [0x99u8; 20]).encode();
-        if stream.write_all(&own).await.is_err() {
+        let mut own_handshake = Handshake::new(meta.info_hash, [0x99u8; 20]);
+        if behavior.metadata.is_some() {
+            // magnet 元数据拉取要求对端声明 BEP 10 扩展支持。
+            own_handshake.reserved[5] |= 0x10;
+        }
+        if stream.write_all(&own_handshake.encode()).await.is_err() {
             return;
         }
         // bitfield：默认全部拥有；可用 available_pieces 限定。
@@ -2131,6 +2136,25 @@ mod tests {
             .is_err()
         {
             return;
+        }
+        if let Some(metadata) = &behavior.metadata {
+            let payload = Node::dict(vec![
+                (
+                    "m",
+                    Node::dict(vec![(
+                        "ut_metadata",
+                        Node::integer(i64::from(crate::magnet::OUR_UT_METADATA_ID)),
+                    )]),
+                ),
+                ("metadata_size", Node::integer(metadata.len() as i64)),
+            ])
+            .encode();
+            if message::write_message(&mut stream, &Message::Extended { id: 0, payload })
+                .await
+                .is_err()
+            {
+                return;
+            }
         }
         if behavior.send_ext_handshake {
             let payload =
@@ -2195,7 +2219,103 @@ mod tests {
                     stats.lock().expect("锁").haves.push(index);
                 }
                 Message::Extended { id, payload } => {
-                    stats.lock().expect("锁").ext_received.push((id, payload));
+                    stats
+                        .lock()
+                        .expect("锁")
+                        .ext_received
+                        .push((id, payload.clone()));
+                    if id != 0 {
+                        if let Some(metadata) = &behavior.metadata {
+                            if let Ok(crate::magnet::UtMetadataMessage::Request { piece }) =
+                                crate::magnet::parse_ut_metadata(&payload)
+                            {
+                                let total_size = metadata.len();
+                                let start = piece as usize * crate::magnet::METADATA_PIECE_SIZE;
+                                let response_payload = if start >= total_size {
+                                    crate::magnet::encode_ut_metadata_reject(piece)
+                                } else {
+                                    let end = (start + crate::magnet::METADATA_PIECE_SIZE)
+                                        .min(total_size);
+                                    crate::magnet::encode_ut_metadata_data(
+                                        piece,
+                                        total_size,
+                                        &metadata[start..end],
+                                    )
+                                };
+                                if message::write_message(
+                                    &mut stream,
+                                    &Message::Extended {
+                                        id: crate::magnet::OUR_UT_METADATA_ID,
+                                        payload: response_payload,
+                                    },
+                                )
+                                .await
+                                .is_err()
+                                {
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                }
+                Message::HashRequest {
+                    pieces_root,
+                    base_layer,
+                    index,
+                    length,
+                    proof_layers,
+                } => {
+                    let response = match behavior
+                        .hash_layers
+                        .iter()
+                        .find(|(root, _, _)| *root == pieces_root)
+                    {
+                        Some((_, height, full))
+                            if *height == base_layer
+                                && proof_layers == 0
+                                && length >= 2
+                                && length.is_power_of_two()
+                                && index % length == 0 =>
+                        {
+                            let begin = index as usize;
+                            let end = begin + length as usize;
+                            if end <= full.len() {
+                                let mut hashes = Vec::with_capacity(length as usize * 32);
+                                for hash in &full[begin..end] {
+                                    hashes.extend_from_slice(hash);
+                                }
+                                Message::Hashes {
+                                    pieces_root,
+                                    base_layer,
+                                    index,
+                                    length,
+                                    proof_layers,
+                                    hashes,
+                                }
+                            } else {
+                                Message::HashReject {
+                                    pieces_root,
+                                    base_layer,
+                                    index,
+                                    length,
+                                    proof_layers,
+                                }
+                            }
+                        }
+                        _ => Message::HashReject {
+                            pieces_root,
+                            base_layer,
+                            index,
+                            length,
+                            proof_layers,
+                        },
+                    };
+                    if message::write_message(&mut stream, &response)
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
                 }
                 Message::Request {
                     index,
@@ -2242,7 +2362,7 @@ mod tests {
                         for (bi, bb, bl) in reversed {
                             let piece = seeder_piece_message(
                                 source,
-                                meta.piece_length,
+                                &meta,
                                 bi,
                                 bb,
                                 bl,
@@ -2259,7 +2379,7 @@ mod tests {
                         }
                         let piece = seeder_piece_message(
                             source,
-                            meta.piece_length,
+                            &meta,
                             index,
                             begin,
                             length,
@@ -2283,19 +2403,39 @@ mod tests {
     }
 
     /// 从源数据切出一个块消息；按行为决定是否损坏。
+    ///
+    /// 通过 `meta.segments_for_piece` 组装整 piece（兼容 v1 线性布局、hybrid padding 与 v2
+    /// 按文件对齐的 piece），再切出 `[begin, begin + length)` 块；源数据按文件全局偏移
+    /// 排列（hybrid 的 padding 区应已填 0）。
     fn seeder_piece_message(
         data: &[u8],
-        piece_length: u32,
+        meta: &Metainfo,
         index: u32,
         begin: u32,
         length: u32,
         corrupted_done: &mut bool,
         behavior: &MockBehavior,
     ) -> Message {
-        let start = index as usize * piece_length as usize + begin as usize;
-        let end = (start + length as usize).min(data.len());
-        let mut block = data
-            .get(start..end)
+        let plen = meta.piece_len(index) as usize;
+        let mut full = vec![0u8; plen];
+        for segment in meta.segments_for_piece(index) {
+            let Some(file) = meta.files.get(segment.file_index) else {
+                continue;
+            };
+            let src_start = (file.offset + segment.file_offset) as usize;
+            let dst_start = segment.piece_offset as usize;
+            let seg_len = segment.len as usize;
+            if let (Some(src), Some(dst)) = (
+                data.get(src_start..src_start + seg_len),
+                full.get_mut(dst_start..dst_start + seg_len),
+            ) {
+                dst.copy_from_slice(src);
+            }
+        }
+        let begin_usize = begin as usize;
+        let end = (begin_usize + length as usize).min(full.len());
+        let mut block = full
+            .get(begin_usize..end)
             .map(|slice| slice.to_vec())
             .unwrap_or_default();
         let should_corrupt = behavior.always_corrupt
@@ -3048,7 +3188,7 @@ mod tests {
         let block_size = crate::BLOCK_SIZE;
         let mut requests = Vec::new();
         for index in 0..meta.piece_count {
-            let plen = crate::piece::piece_len_at(meta.total_length, meta.piece_length, index);
+            let plen = meta.piece_len(index);
             let mut begin = 0u32;
             while begin < plen {
                 let length = (plen - begin).min(block_size);
@@ -3558,6 +3698,8 @@ mod tests {
             tracker_tiers: Vec::new(),
             url_list: Vec::new(),
             private: false,
+            version: crate::metainfo::TorrentVersion::V1,
+            v2: None,
         }
     }
 
@@ -3593,6 +3735,8 @@ mod tests {
             tracker_tiers: Vec::new(),
             url_list: Vec::new(),
             private: false,
+            version: crate::metainfo::TorrentVersion::V1,
+            v2: None,
         }
     }
 
@@ -4612,5 +4756,514 @@ mod tests {
             before,
             "UDP tracker 不应产生代理 TCP 连接"
         );
+    }
+
+    // ---------- M23：BEP 52 v2 / hybrid ----------
+
+    fn concat_v2_hashes(hashes: &[[u8; 32]]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(hashes.len() * 32);
+        for hash in hashes {
+            out.extend_from_slice(hash);
+        }
+        out
+    }
+
+    /// v2 file tree 叶子节点：`{ "": { length, pieces root } }`。
+    fn v2_tree_leaf(data: &[u8]) -> Node {
+        let root = crate::v2::file_root(data).expect("非空文件应有 root");
+        Node::dict(vec![(
+            "",
+            Node::dict(vec![
+                ("length", Node::integer(data.len() as i64)),
+                ("pieces root", Node::bytes(root.to_vec())),
+            ]),
+        )])
+    }
+
+    /// 零长度 v2 文件叶子（无 pieces root）。
+    fn v2_tree_empty_leaf() -> Node {
+        Node::dict(vec![("", Node::dict(vec![("length", Node::integer(0))]))])
+    }
+
+    fn v2_info_node(name: &str, piece_length: u32, file_tree: Node) -> Node {
+        Node::dict(vec![
+            ("file tree", file_tree),
+            ("meta version", Node::integer(2)),
+            ("name", Node::bytes(name)),
+            ("piece length", Node::integer(i64::from(piece_length))),
+        ])
+    }
+
+    fn v2_torrent_bytes(info: &Node, layers: Vec<([u8; 32], Vec<u8>)>) -> Vec<u8> {
+        let layer_entries: Vec<(Vec<u8>, Node)> = layers
+            .into_iter()
+            .map(|(root, bytes)| (root.to_vec(), Node::bytes(bytes)))
+            .collect();
+        Node::dict(vec![
+            ("info", info.clone()),
+            ("piece layers", Node::dict(layer_entries)),
+        ])
+        .encode()
+    }
+
+    /// 构造单文件 v2 torrent 的 Metainfo（真实数据、真实 merkle 层）。
+    fn make_v2_single_metainfo(name: &str, piece_length: u32, data: &[u8]) -> Metainfo {
+        let root = crate::v2::file_root(data).expect("root");
+        let layer = crate::v2::piece_layer(data, piece_length);
+        let info = v2_info_node(
+            name,
+            piece_length,
+            Node::dict(vec![(name, v2_tree_leaf(data))]),
+        );
+        let layers = if layer.is_empty() {
+            Vec::new()
+        } else {
+            vec![(root, concat_v2_hashes(&layer))]
+        };
+        crate::metainfo::from_bytes(&v2_torrent_bytes(&info, layers)).expect("v2 torrent 应合法")
+    }
+
+    #[tokio::test]
+    async fn v2_single_file_downloads_and_verifies_sha256_pieces() {
+        let piece_length = 32768u32;
+        let data = sample_data(5 * 16384); // 3 个 piece：32768、32768、16384
+        let meta = make_v2_single_metainfo("file.bin", piece_length, &data);
+        assert_eq!(meta.version, crate::metainfo::TorrentVersion::V2);
+        assert_eq!(meta.piece_count, 3);
+        let (addr, stats) = spawn_mock_seeder(
+            meta.clone(),
+            Arc::new(data.clone()),
+            MockBehavior::default(),
+        )
+        .await;
+        let dir = tempfile::tempdir().expect("创建临时目录失败");
+        let result = run_engine(meta, dir.path(), test_config(vec![addr]))
+            .await
+            .expect("v2 下载应成功");
+        assert_eq!(result.downloaded_pieces, 3);
+        assert_eq!(
+            std::fs::read(dir.path().join("file.bin")).expect("读回失败"),
+            data
+        );
+        let stats = stats.lock().expect("锁");
+        assert_eq!(stats.connections, 1);
+        assert!(
+            stats.requests.iter().any(|(index, _, _)| *index == 2),
+            "应请求最后一个较短 piece：{:?}",
+            stats.requests
+        );
+    }
+
+    #[tokio::test]
+    async fn v2_multifile_downloads_into_per_file_layout() {
+        let piece_length = 16384u32;
+        let a = sample_data(20000);
+        let b: Vec<u8> = sample_data(40000)
+            .into_iter()
+            .map(|byte| byte ^ 0x5A)
+            .collect();
+        let root_a = crate::v2::file_root(&a).expect("root a");
+        let root_b = crate::v2::file_root(&b).expect("root b");
+        let tree = Node::dict(vec![
+            ("a.bin", v2_tree_leaf(&a)),
+            ("empty.txt", v2_tree_empty_leaf()),
+            ("sub", Node::dict(vec![("b.bin", v2_tree_leaf(&b))])),
+        ]);
+        let info = v2_info_node("bundle", piece_length, tree);
+        let layers = vec![
+            (
+                root_a,
+                concat_v2_hashes(&crate::v2::piece_layer(&a, piece_length)),
+            ),
+            (
+                root_b,
+                concat_v2_hashes(&crate::v2::piece_layer(&b, piece_length)),
+            ),
+        ];
+        let meta =
+            crate::metainfo::from_bytes(&v2_torrent_bytes(&info, layers)).expect("v2 多文件应合法");
+        assert_eq!(meta.piece_count, 5);
+        let mut disk = a.clone();
+        disk.extend_from_slice(&b);
+        let (addr, _stats) =
+            spawn_mock_seeder(meta.clone(), Arc::new(disk), MockBehavior::default()).await;
+        let dir = tempfile::tempdir().expect("创建临时目录失败");
+        let result = run_engine(meta, dir.path(), test_config(vec![addr]))
+            .await
+            .expect("v2 多文件下载应成功");
+        assert_eq!(result.downloaded_pieces, 5);
+        assert_eq!(
+            std::fs::read(dir.path().join("bundle").join("a.bin")).expect("读回 a"),
+            a
+        );
+        assert_eq!(
+            std::fs::read(dir.path().join("bundle").join("sub").join("b.bin")).expect("读回 b"),
+            b
+        );
+        let empty =
+            std::fs::metadata(dir.path().join("bundle").join("empty.txt")).expect("空文件应被创建");
+        assert_eq!(empty.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn hybrid_multifile_with_padding_downloads_without_writing_padding() {
+        let piece_length = 16384u32;
+        let a = sample_data(20000);
+        let b: Vec<u8> = sample_data(40000)
+            .into_iter()
+            .map(|byte| byte ^ 0x33)
+            .collect();
+        let root_a = crate::v2::file_root(&a).expect("root a");
+        let root_b = crate::v2::file_root(&b).expect("root b");
+        let pad_len = (piece_length as usize) - (a.len() % piece_length as usize);
+        let mut stream = a.clone();
+        stream.extend(std::iter::repeat_n(0u8, pad_len));
+        stream.extend_from_slice(&b);
+        let v1_pieces: Vec<u8> = stream
+            .chunks(piece_length as usize)
+            .flat_map(|chunk| <[u8; 20]>::from(Sha1::digest(chunk)))
+            .collect();
+        let tree = Node::dict(vec![
+            ("a.bin", v2_tree_leaf(&a)),
+            ("sub", Node::dict(vec![("b.bin", v2_tree_leaf(&b))])),
+        ]);
+        let pad_entry = Node::dict(vec![
+            ("attr", Node::bytes("p")),
+            ("length", Node::integer(pad_len as i64)),
+            (
+                "path",
+                Node::list(vec![Node::bytes(".pad"), Node::bytes(pad_len.to_string())]),
+            ),
+        ]);
+        let info = Node::dict(vec![
+            ("file tree", tree),
+            (
+                "files",
+                Node::list(vec![
+                    Node::dict(vec![
+                        ("length", Node::integer(a.len() as i64)),
+                        ("path", Node::list(vec![Node::bytes("a.bin")])),
+                    ]),
+                    pad_entry,
+                    Node::dict(vec![
+                        ("length", Node::integer(b.len() as i64)),
+                        (
+                            "path",
+                            Node::list(vec![Node::bytes("sub"), Node::bytes("b.bin")]),
+                        ),
+                    ]),
+                ]),
+            ),
+            ("meta version", Node::integer(2)),
+            ("name", Node::bytes("bundle")),
+            ("piece length", Node::integer(i64::from(piece_length))),
+            ("pieces", Node::bytes(v1_pieces)),
+        ]);
+        let layers = vec![
+            (
+                root_a,
+                concat_v2_hashes(&crate::v2::piece_layer(&a, piece_length)),
+            ),
+            (
+                root_b,
+                concat_v2_hashes(&crate::v2::piece_layer(&b, piece_length)),
+            ),
+        ];
+        let meta =
+            crate::metainfo::from_bytes(&v2_torrent_bytes(&info, layers)).expect("hybrid 应合法");
+        assert_eq!(meta.version, crate::metainfo::TorrentVersion::Hybrid);
+        assert_eq!(meta.piece_count, 5);
+        let (addr, _stats) =
+            spawn_mock_seeder(meta.clone(), Arc::new(stream), MockBehavior::default()).await;
+        let dir = tempfile::tempdir().expect("创建临时目录失败");
+        let result = run_engine(meta, dir.path(), test_config(vec![addr]))
+            .await
+            .expect("hybrid 多文件下载应成功");
+        assert_eq!(result.downloaded_pieces, 5);
+        let out = dir.path().join("bundle");
+        assert_eq!(std::fs::read(out.join("a.bin")).expect("读回 a"), a);
+        assert_eq!(
+            std::fs::read(out.join("sub").join("b.bin")).expect("读回 b"),
+            b
+        );
+        assert!(
+            !out.join(".pad").exists(),
+            "BEP 47 padding 文件不应写入磁盘"
+        );
+    }
+
+    #[tokio::test]
+    async fn v2_corrupt_peer_is_rejected_by_sha256_verification() {
+        let piece_length = 16384u32;
+        let data = sample_data(40000);
+        let meta = make_v2_single_metainfo("file.bin", piece_length, &data);
+        let (addr, _stats) = spawn_mock_seeder(
+            meta.clone(),
+            Arc::new(data.clone()),
+            MockBehavior {
+                always_corrupt: true,
+                ..MockBehavior::default()
+            },
+        )
+        .await;
+        let dir = tempfile::tempdir().expect("创建临时目录失败");
+        // 允许同一候选重试到校验次数上限，而不是提前因坏 peer 分数断开。
+        let mut config = test_config(vec![addr]);
+        config.max_bad_score = 100;
+        config.max_connect_failures = 100;
+        let result = run_engine(meta, dir.path(), config).await;
+        match result {
+            Err(EngineError::PieceFailed { attempts, .. }) => {
+                assert_eq!(attempts, crate::piece::MAX_PIECE_ATTEMPTS);
+            }
+            other => panic!("损坏的 v2 piece 应导致 PieceFailed，实际：{other:?}"),
+        }
+        assert_ne!(
+            std::fs::read(dir.path().join("file.bin")).unwrap_or_default(),
+            data,
+            "校验失败的 piece 不应写入正确数据"
+        );
+    }
+
+    #[tokio::test]
+    async fn v2_magnet_resolves_layers_downloads_and_verifies() {
+        let piece_length = 32768u32;
+        let data = sample_data(5 * 16384);
+        let root = crate::v2::file_root(&data).expect("root");
+        let layer = crate::v2::piece_layer(&data, piece_length);
+        assert_eq!(layer.len(), 3);
+        let mut full = layer.clone();
+        let padded = full.len().next_power_of_two();
+        full.resize(padded, crate::v2::zero_hash_at_height(1));
+        assert_eq!(full.len(), 4);
+        let info = v2_info_node(
+            "magv2.bin",
+            piece_length,
+            Node::dict(vec![("magv2.bin", v2_tree_leaf(&data))]),
+        );
+        let info_bytes = info.encode();
+        let v2_hash: [u8; 32] = sha2::Sha256::digest(&info_bytes).into();
+        let mut hash20 = [0u8; 20];
+        hash20.copy_from_slice(&v2_hash[..20]);
+        let stored_bytes = concat_v2_hashes(&layer);
+        let meta =
+            crate::metainfo::from_info_bytes_with_layers(&info_bytes, &[], &[(root, stored_bytes)])
+                .expect("v2 元数据应合法");
+        let (addr, stats) = spawn_mock_seeder(
+            meta,
+            Arc::new(data.clone()),
+            MockBehavior {
+                metadata: Some(info_bytes),
+                hash_layers: vec![(root, 1, full)],
+                ..MockBehavior::default()
+            },
+        )
+        .await;
+        let link = crate::magnet::MagnetLink {
+            info_hash: hash20,
+            info_hash_v2: Some(v2_hash),
+            v2_only: true,
+            display_name: None,
+            trackers: Vec::new(),
+        };
+        let mut options = crate::magnet::MagnetOptions::new([0x44u8; 20]);
+        options.connect_timeout = Duration::from_secs(2);
+        options.handshake_timeout = Duration::from_secs(2);
+        options.request_timeout = Duration::from_millis(800);
+        options.extra_peers = vec![addr];
+        let resolved = tokio::time::timeout(
+            Duration::from_secs(5),
+            crate::magnet::resolve_metadata(&link, &options),
+        )
+        .await
+        .expect("解析超时")
+        .expect("v2 magnet 解析应成功");
+        assert_eq!(
+            resolved.metainfo.version,
+            crate::metainfo::TorrentVersion::V2
+        );
+        assert_eq!(resolved.metainfo.piece_count, 3);
+        assert_eq!(
+            resolved.metainfo.v2.as_ref().expect("v2").piece_hashes,
+            layer
+        );
+        let saved =
+            crate::metainfo::from_bytes(&resolved.torrent_bytes).expect("保存的 torrent 应合法");
+        assert_eq!(saved.version, crate::metainfo::TorrentVersion::V2);
+
+        let dir = tempfile::tempdir().expect("创建临时目录失败");
+        let result = run_engine(resolved.metainfo, dir.path(), test_config(vec![addr]))
+            .await
+            .expect("v2 magnet 下载应成功");
+        assert_eq!(result.downloaded_pieces, 3);
+        assert_eq!(
+            std::fs::read(dir.path().join("magv2.bin")).expect("读回失败"),
+            data
+        );
+        let stats = stats.lock().expect("锁");
+        assert!(stats.connections >= 2, "元数据连接与下载连接应分别建立");
+    }
+
+    #[tokio::test]
+    async fn v2_web_seed_downloads_file_aligned_pieces() {
+        let piece_length = 32768u32;
+        let data = sample_data(5 * 16384);
+        let mut meta = make_v2_single_metainfo("file.bin", piece_length, &data);
+        let (url, _recorded) =
+            spawn_web_seed_server(Arc::new(data.clone()), SeedMode::Normal).await;
+        meta.url_list = vec![url];
+        let dir = tempfile::tempdir().expect("创建临时目录失败");
+        let result = run_engine(meta, dir.path(), test_config(Vec::new()))
+            .await
+            .expect("v2 web seed 下载应成功");
+        assert_eq!(result.downloaded_pieces, 3);
+        assert_eq!(
+            std::fs::read(dir.path().join("file.bin")).expect("读回失败"),
+            data
+        );
+    }
+
+    #[tokio::test]
+    async fn seeding_v2_serves_pieces_and_responds_to_hash_request() {
+        let piece_length = 32768u32;
+        let data = sample_data(5 * 16384);
+        let meta = make_v2_single_metainfo("file.bin", piece_length, &data);
+        let root = crate::v2::file_root(&data).expect("root");
+        let layer = crate::v2::piece_layer(&data, piece_length);
+        let mut full_layer = layer.clone();
+        let padded = full_layer.len().next_power_of_two();
+        full_layer.resize(padded, crate::v2::zero_hash_at_height(1));
+        let dir = tempfile::tempdir().expect("创建临时目录失败");
+        std::fs::write(dir.path().join("file.bin"), &data).expect("写入预置文件失败");
+        let port = pick_free_port();
+        let mut config = test_config(Vec::new());
+        config.listen_port = Some(port);
+        config.seed_after_complete = true;
+        let engine = TorrentEngine::new(meta.clone(), dir.path(), config)
+            .await
+            .expect("创建引擎失败");
+        let cancel = CancellationToken::new();
+        let run_cancel = cancel.clone();
+        let run_task = tokio::spawn(async move { engine.run(run_cancel).await });
+        let addr: SocketAddr = ([127, 0, 0, 1], port).into();
+        wait_port_ready(addr).await;
+
+        // 1) 普通块请求：v2 单文件（piece 按文件对齐）可正常做种。
+        let received = tokio::time::timeout(Duration::from_secs(5), leecher_download(addr, &meta))
+            .await
+            .expect("leecher 下载超时");
+        assert_eq!(received, data);
+
+        // 2) BEP 52 hash request：返回完整 piece 层（含零子树填充节点）。
+        let mut stream = TcpStream::connect(addr).await.expect("连接做种端失败");
+        let own_peer_id = [0x78u8; 20];
+        stream
+            .write_all(&Handshake::new(meta.info_hash, own_peer_id).encode())
+            .await
+            .expect("发送握手失败");
+        stream.flush().await.expect("flush 失败");
+        handshake::read_handshake(&mut stream, &meta.info_hash, &own_peer_id)
+            .await
+            .expect("读取握手失败");
+        message::write_message(
+            &mut stream,
+            &Message::HashRequest {
+                pieces_root: root,
+                base_layer: 1,
+                index: 0,
+                length: 4,
+                proof_layers: 0,
+            },
+        )
+        .await
+        .expect("发送 hash request 失败");
+        let response = loop {
+            let msg =
+                tokio::time::timeout(Duration::from_secs(3), message::read_message(&mut stream))
+                    .await
+                    .expect("等待 hashes 超时")
+                    .expect("读取消息失败");
+            match msg {
+                Message::Hashes {
+                    hashes,
+                    pieces_root,
+                    base_layer,
+                    index,
+                    length,
+                    proof_layers,
+                } => {
+                    assert_eq!(pieces_root, root);
+                    assert_eq!((base_layer, index, length, proof_layers), (1, 0, 4, 0));
+                    break hashes;
+                }
+                // 握手后的 bitfield / have / keepalive 等先到消息忽略。
+                _ => continue,
+            }
+        };
+        assert_eq!(response, concat_v2_hashes(&full_layer));
+        // 不支持的请求（proof layers != 0）返回 hash reject。
+        message::write_message(
+            &mut stream,
+            &Message::HashRequest {
+                pieces_root: root,
+                base_layer: 1,
+                index: 0,
+                length: 4,
+                proof_layers: 1,
+            },
+        )
+        .await
+        .expect("发送 hash request 失败");
+        let rejected = loop {
+            let msg =
+                tokio::time::timeout(Duration::from_secs(3), message::read_message(&mut stream))
+                    .await
+                    .expect("等待 hash reject 超时")
+                    .expect("读取消息失败");
+            match msg {
+                Message::HashReject {
+                    pieces_root,
+                    proof_layers,
+                    ..
+                } => {
+                    assert_eq!(pieces_root, root);
+                    assert_eq!(proof_layers, 1);
+                    break true;
+                }
+                _ => continue,
+            }
+        };
+        assert!(rejected);
+
+        cancel.cancel();
+        let result = tokio::time::timeout(Duration::from_secs(5), run_task)
+            .await
+            .expect("做种退出超时")
+            .expect("任务不应 panic");
+        assert!(result.is_ok());
+    }
+
+    #[tokio::test]
+    async fn v2_fastresume_skips_reverify_after_completion() {
+        let data = sample_data(40000);
+        let meta = make_v2_single_metainfo("file.bin", 16384, &data);
+        let dir = tempfile::tempdir().expect("创建临时目录失败");
+        let (addr, _stats) = spawn_mock_seeder(
+            meta.clone(),
+            Arc::new(data.clone()),
+            MockBehavior::default(),
+        )
+        .await;
+        let first = run_engine(meta.clone(), dir.path(), test_config(vec![addr]))
+            .await
+            .expect("v2 首次下载应成功");
+        assert_eq!(first.downloaded_pieces, 3);
+        // 第二次无 peer：fastresume 命中则直接完成且不重校验。
+        let second = run_engine(meta, dir.path(), test_config(Vec::new()))
+            .await
+            .expect("v2 fastresume 应直接完成");
+        assert_eq!(second.resumed_pieces, 3);
+        assert_eq!(second.downloaded_pieces, 0);
+        assert_eq!(second.peers_used, 0);
     }
 }

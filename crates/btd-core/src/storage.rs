@@ -20,7 +20,7 @@ use std::os::unix::fs::FileExt as _;
 #[cfg(windows)]
 use std::os::windows::fs::FileExt as _;
 
-use crate::metainfo::{FilePriority, Metainfo};
+use crate::metainfo::{FilePriority, Metainfo, TorrentVersion};
 
 /// 存储层错误。
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -96,10 +96,16 @@ struct StoredFile {
 pub struct Storage {
     /// 每个 piece 的字节长度。
     piece_length: u32,
-    /// 数据流总字节数。
+    /// 数据流总字节数（v1/hybrid 含 padding 字节；v2 为真实文件字节总和）。
     total_length: u64,
     /// piece 总数。
     piece_count: u32,
+    /// 是否为纯 v2 布局（M23：piece 不跨文件，按文件内偏移定位）。
+    v2: bool,
+    /// v2：每个 piece 所属文件下标（长度 = piece_count；v1 为空）。
+    piece_files: Vec<u32>,
+    /// v2：每个文件的首个 piece 下标（长度 = files.len()+1；v1 为空）。
+    file_first_piece: Vec<u32>,
     /// 各输出文件（按 metainfo 中的顺序）。
     files: Vec<StoredFile>,
 }
@@ -196,10 +202,23 @@ impl Storage {
             });
         }
 
+        let v2 = metainfo.version == TorrentVersion::V2;
+        let (piece_files, file_first_piece) = if v2 {
+            metainfo
+                .v2
+                .as_ref()
+                .map(|meta| (meta.piece_files.clone(), meta.file_first_piece.clone()))
+                .unwrap_or_default()
+        } else {
+            (Vec::new(), Vec::new())
+        };
         Ok(Self {
             piece_length: metainfo.piece_length,
             total_length: metainfo.total_length,
             piece_count: metainfo.piece_count,
+            v2,
+            piece_files,
+            file_first_piece,
             files,
         })
     }
@@ -220,6 +239,17 @@ impl Storage {
                 index,
                 piece_count: self.piece_count,
             });
+        }
+        if self.v2 {
+            let (file, file_offset, expected_len) = self.v2_piece_location(index)?;
+            if data.len() != expected_len {
+                return Err(StorageError::PieceLength {
+                    index,
+                    expected: expected_len,
+                    actual: data.len(),
+                });
+            }
+            return self.write_file_range(file, file_offset, data);
         }
         let start = u64::from(index) * u64::from(self.piece_length);
         let end = (start + u64::from(self.piece_length)).min(self.total_length);
@@ -242,35 +272,105 @@ impl Storage {
             let file_offset = overlap_start - file.offset;
             let data_start = (overlap_start - start) as usize;
             let data_end = (overlap_end - start) as usize;
+            self.write_file_range(file, file_offset, &data[data_start..data_end])?;
+        }
+        Ok(())
+    }
 
-            // `Skip` 文件（跨文件边界 piece 的边界字节，M13）：按需创建父目录与文件；
-            // 选中文件仍要求已由 `prepare_with_priorities` 创建，缺失时报 WriteFile。
-            let handle = if file.lazy {
-                if let Some(parent) = file.path.parent() {
-                    fs::create_dir_all(parent).map_err(|err| StorageError::CreateDir {
-                        path: parent.display().to_string(),
-                        detail: err.to_string(),
-                    })?;
-                }
-                OpenOptions::new()
-                    .write(true)
-                    .create(true)
-                    .truncate(false)
-                    .open(&file.path)
-            } else {
-                OpenOptions::new().write(true).open(&file.path)
+    /// 定位 v2 piece 所属文件、文件内偏移与实际长度（M23）。
+    fn v2_piece_location(&self, index: u32) -> Result<(&StoredFile, u64, usize), StorageError> {
+        let out_of_range = || StorageError::PieceOutOfRange {
+            index,
+            piece_count: self.piece_count,
+        };
+        let file_index = *self
+            .piece_files
+            .get(index as usize)
+            .ok_or_else(out_of_range)?;
+        let first_piece = self
+            .file_first_piece
+            .get(file_index as usize)
+            .copied()
+            .ok_or_else(out_of_range)?;
+        let file = self
+            .files
+            .get(file_index as usize)
+            .ok_or_else(out_of_range)?;
+        let local = u64::from(index.saturating_sub(first_piece));
+        let file_offset = local * u64::from(self.piece_length);
+        let remaining = file.length.saturating_sub(file_offset);
+        let expected_len = remaining.min(u64::from(self.piece_length)) as usize;
+        Ok((file, file_offset, expected_len))
+    }
+
+    /// 把 `data` 写入单个文件的 `file_offset` 处（按需打开、写完即关闭）。
+    ///
+    /// `Skip` 文件（v1 跨文件边界 piece 的边界字节；M13）：按需创建父目录与文件；
+    /// 选中文件仍要求已由 `prepare_with_priorities` 创建，缺失时报 WriteFile。
+    fn write_file_range(
+        &self,
+        file: &StoredFile,
+        file_offset: u64,
+        data: &[u8],
+    ) -> Result<(), StorageError> {
+        let handle = if file.lazy {
+            if let Some(parent) = file.path.parent() {
+                fs::create_dir_all(parent).map_err(|err| StorageError::CreateDir {
+                    path: parent.display().to_string(),
+                    detail: err.to_string(),
+                })?;
             }
-            .map_err(|err| StorageError::WriteFile {
-                path: file.path.display().to_string(),
-                detail: err.to_string(),
-            })?;
-            write_all_at(&handle, file_offset, &data[data_start..data_end]).map_err(|err| {
-                StorageError::WriteFile {
+            OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&file.path)
+        } else {
+            OpenOptions::new().write(true).open(&file.path)
+        }
+        .map_err(|err| StorageError::WriteFile {
+            path: file.path.display().to_string(),
+            detail: err.to_string(),
+        })?;
+        write_all_at(&handle, file_offset, data).map_err(|err| StorageError::WriteFile {
+            path: file.path.display().to_string(),
+            detail: err.to_string(),
+        })?;
+        // 句柄在此处 drop（关闭），不留到下一次写入。
+        Ok(())
+    }
+
+    /// 从单个文件的 `file_offset` 读满 `buf`（`Skip` 文件缺失/截短时填 0）。
+    fn read_file_range(
+        &self,
+        file: &StoredFile,
+        file_offset: u64,
+        buf: &mut [u8],
+    ) -> Result<(), StorageError> {
+        let handle = match OpenOptions::new().read(true).open(&file.path) {
+            Ok(handle) => handle,
+            // `Skip` 文件尚未创建（没有写过边界 piece）：该段保持 0（校验自然失败）。
+            Err(err) if file.lazy && err.kind() == io::ErrorKind::NotFound => {
+                buf.fill(0);
+                return Ok(());
+            }
+            Err(err) => {
+                return Err(StorageError::ReadFile {
                     path: file.path.display().to_string(),
                     detail: err.to_string(),
-                }
-            })?;
-            // 句柄在此处 drop（关闭），不留到下一次写入。
+                });
+            }
+        };
+        if let Err(err) = read_exact_at(&handle, file_offset, buf) {
+            // `Skip` 文件被截短：整段填 0，保持结果确定（校验不通过 → 视为未拥有）。
+            if file.lazy && err.kind() == io::ErrorKind::UnexpectedEof {
+                buf.fill(0);
+                return Ok(());
+            }
+            return Err(StorageError::ReadFile {
+                path: file.path.display().to_string(),
+                detail: err.to_string(),
+            });
         }
         Ok(())
     }
@@ -290,6 +390,12 @@ impl Storage {
                 piece_count: self.piece_count,
             });
         }
+        if self.v2 {
+            let (file, file_offset, len) = self.v2_piece_location(index)?;
+            let mut data = vec![0u8; len];
+            self.read_file_range(file, file_offset, &mut data)?;
+            return Ok(data);
+        }
         let start = u64::from(index) * u64::from(self.piece_length);
         let end = (start + u64::from(self.piece_length)).min(self.total_length);
         let len = (end - start) as usize;
@@ -304,28 +410,7 @@ impl Storage {
             let file_offset = overlap_start - file.offset;
             let data_start = (overlap_start - start) as usize;
             let data_end = (overlap_end - start) as usize;
-            let handle = match OpenOptions::new().read(true).open(&file.path) {
-                Ok(handle) => handle,
-                // `Skip` 文件尚未创建（没有写过边界 piece）：该段保持 0（校验自然失败）。
-                Err(err) if file.lazy && err.kind() == io::ErrorKind::NotFound => continue,
-                Err(err) => {
-                    return Err(StorageError::ReadFile {
-                        path: file.path.display().to_string(),
-                        detail: err.to_string(),
-                    });
-                }
-            };
-            if let Err(err) = read_exact_at(&handle, file_offset, &mut data[data_start..data_end]) {
-                // `Skip` 文件被截短：整段填 0，保持结果确定（校验不通过 → 视为未拥有）。
-                if file.lazy && err.kind() == io::ErrorKind::UnexpectedEof {
-                    data[data_start..data_end].fill(0);
-                    continue;
-                }
-                return Err(StorageError::ReadFile {
-                    path: file.path.display().to_string(),
-                    detail: err.to_string(),
-                });
-            }
+            self.read_file_range(file, file_offset, &mut data[data_start..data_end])?;
         }
         Ok(data)
     }

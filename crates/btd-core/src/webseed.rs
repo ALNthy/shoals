@@ -316,19 +316,20 @@ async fn fetch_from_source(
     base: &str,
     timeout: Duration,
 ) -> Result<Vec<u8>, ()> {
-    let piece_start = u64::from(request.index) * u64::from(metainfo.piece_length);
-    let block_start = piece_start + u64::from(request.begin);
+    // 以下偏移都相对 piece 起点计算 segment 的 piece_offset，兼容 v1 跨文件 piece、
+    // hybrid padding 与 v2 按文件对齐的 piece（M23）。
+    let block_start = u64::from(request.begin);
     let block_end = block_start + u64::from(request.length);
     let mut out = Vec::with_capacity(request.length as usize);
     for segment in metainfo.segments_for_piece(request.index) {
-        let seg_global_start = piece_start + u64::from(segment.piece_offset);
-        let seg_global_end = seg_global_start + u64::from(segment.len);
-        let overlap_start = block_start.max(seg_global_start);
-        let overlap_end = block_end.min(seg_global_end);
+        let seg_piece_start = u64::from(segment.piece_offset);
+        let seg_piece_end = seg_piece_start + u64::from(segment.len);
+        let overlap_start = block_start.max(seg_piece_start);
+        let overlap_end = block_end.min(seg_piece_end);
         if overlap_start >= overlap_end {
             continue;
         }
-        let file_offset = segment.file_offset + (overlap_start - seg_global_start);
+        let file_offset = segment.file_offset + (overlap_start - seg_piece_start);
         let len = overlap_end - overlap_start;
         let url = file_url(base, metainfo, segment.file_index);
         let bytes = fetch_range(client, &url, file_offset, file_offset + len - 1, timeout).await?;
@@ -420,6 +421,8 @@ mod tests {
             tracker_tiers: Vec::new(),
             url_list: Vec::new(),
             private: false,
+            version: crate::metainfo::TorrentVersion::V1,
+            v2: None,
         }
     }
 

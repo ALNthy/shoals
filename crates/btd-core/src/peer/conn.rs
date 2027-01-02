@@ -24,7 +24,7 @@ use crate::metainfo::Metainfo;
 use crate::peer::bitfield::{Bitfield, BitfieldError};
 use crate::peer::handshake::{self, Handshake, HandshakeError};
 use crate::peer::message::{self, Message, MessageError};
-use crate::piece::{BlockRequest, PeerId, piece_len_at};
+use crate::piece::{BlockRequest, PeerId};
 use crate::storage::Storage;
 
 /// probe 参数。
@@ -596,6 +596,9 @@ async fn run_peer_session(
                     | Message::Cancel { .. }
                     | Message::Port { .. }
                     | Message::KeepAlive
+                    | Message::HashRequest { .. }
+                    | Message::Hashes { .. }
+                    | Message::HashReject { .. }
                     | Message::Unknown { .. } => {}
                 }
             }
@@ -833,6 +836,44 @@ pub(crate) async fn run_inbound_task(
                                 break;
                             }
                         }
+                        Message::HashRequest {
+                            pieces_root,
+                            base_layer,
+                            index,
+                            length,
+                            proof_layers,
+                        } => {
+                            // BEP 52 v2/v2-hybrid：按需响应 piece 层哈希请求；不支持的参数回 hash reject。
+                            let response = match metainfo.v2_hash_response(
+                                &pieces_root,
+                                base_layer,
+                                index,
+                                length,
+                                proof_layers,
+                            ) {
+                                Some(hashes) => Message::Hashes {
+                                    pieces_root,
+                                    base_layer,
+                                    index,
+                                    length,
+                                    proof_layers,
+                                    hashes,
+                                },
+                                None => Message::HashReject {
+                                    pieces_root,
+                                    base_layer,
+                                    index,
+                                    length,
+                                    proof_layers,
+                                },
+                            };
+                            if send_peer_message(&mut writer, &response, write_timeout)
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
                         // 做种侧忽略对端的 choke/unchoke/bitfield/have/cancel/port/keepalive 等消息。
                         Message::Choke
                         | Message::Unchoke
@@ -849,6 +890,8 @@ pub(crate) async fn run_inbound_task(
                         | Message::HaveNone
                         | Message::RejectRequest { .. }
                         | Message::AllowedFast { .. }
+                        | Message::Hashes { .. }
+                        | Message::HashReject { .. }
                         | Message::Unknown { .. } => {}
                     }
                 }
@@ -873,7 +916,7 @@ fn validate_inbound_request(
     if index >= metainfo.piece_count {
         return None;
     }
-    let piece_len = piece_len_at(metainfo.total_length, metainfo.piece_length, index);
+    let piece_len = metainfo.piece_len(index);
     if begin >= piece_len || length == 0 || length > BLOCK_SIZE {
         return None;
     }

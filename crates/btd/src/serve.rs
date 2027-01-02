@@ -623,7 +623,7 @@ enum LimitsError {
 /// Session actor 的命令（API 处理器经 mpsc 发送）。
 enum SessionCommand {
     Add {
-        metainfo: Metainfo,
+        metainfo: Box<Metainfo>,
         reply: oneshot::Sender<Result<TorrentSummary, AddError>>,
     },
     Remove {
@@ -1070,7 +1070,10 @@ impl Session {
         let (reply, rx) = oneshot::channel();
         if self
             .cmd_tx
-            .send(SessionCommand::Add { metainfo, reply })
+            .send(SessionCommand::Add {
+                metainfo: Box::new(metainfo),
+                reply,
+            })
             .await
             .is_err()
         {
@@ -1253,6 +1256,7 @@ async fn session_actor(
                 let Some(cmd) = cmd else { break; };
                 match cmd {
                     SessionCommand::Add { metainfo, reply } => {
+                        let metainfo = *metainfo;
                         let info_hash = crate::hex_lower(&metainfo.info_hash);
                         if entries.values().any(|entry| entry.handle.info_hash == info_hash) {
                             let _ = reply.send(Err(AddError::Duplicate));

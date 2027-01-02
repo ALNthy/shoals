@@ -22,6 +22,7 @@ pub mod socks5;
 pub mod storage;
 pub mod tracker;
 pub mod udp_tracker;
+pub mod v2;
 pub mod webseed;
 
 pub use error::{Error, Result};

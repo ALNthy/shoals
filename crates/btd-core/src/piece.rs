@@ -23,8 +23,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
-use sha1::{Digest, Sha1};
-
 use crate::BLOCK_SIZE;
 use crate::metainfo::{FilePriority, Metainfo};
 use crate::peer::bitfield::Bitfield;
@@ -173,12 +171,10 @@ fn block_index_of(piece_len: u32, request: BlockRequest) -> Option<usize> {
 fn assign_pending(
     index: u32,
     piece: &mut ActivePiece,
-    total_length: u64,
-    piece_length: u32,
+    plen: u32,
     peer: PeerId,
     rejected: &HashSet<BlockRequest>,
 ) -> Option<BlockRequest> {
-    let plen = piece_len(total_length, piece_length, index);
     // M19：跳过该 peer 拒绝过的块，避免 reject 后立刻重复请求形成死循环。
     let block_index = (0..piece.blocks.len()).find(|&block_index| {
         if !matches!(piece.blocks[block_index], BlockState::Pending) {
@@ -207,12 +203,10 @@ fn assign_pending(
 pub struct PieceManager {
     /// piece 总数。
     piece_count: u32,
-    /// 每个 piece 的字节长度。
-    piece_length: u32,
-    /// 数据流总字节数。
-    total_length: u64,
-    /// 各 piece 的期望 SHA-1。
-    piece_hashes: Vec<[u8; 20]>,
+    /// 元数据（M23：提供每个 piece 的实际长度与 v1/v2 哈希校验）。
+    metainfo: Metainfo,
+    /// 每个 piece 的实际字节长度（v1 为线性布局；v2 为各自文件内长度）。
+    piece_lengths: Vec<u32>,
     /// 已拥有（已校验通过并落盘；含续传重校验的结果）的 piece 位图。
     owned: Bitfield,
     /// 每个已注册 peer 的可用 piece 位图。
@@ -245,11 +239,13 @@ impl PieceManager {
     /// （可用 [`Bitfield::empty`]）。`lease_timeout` 为租约空闲超时。
     /// 默认计划为下载全部 piece、全部 `Normal` 优先级、非顺序下载（可用 [`with_plan`](Self::with_plan) 覆盖）。
     pub fn new(metainfo: &Metainfo, initial_owned: Bitfield, lease_timeout: Duration) -> Self {
+        let piece_lengths: Vec<u32> = (0..metainfo.piece_count)
+            .map(|index| metainfo.piece_len(index))
+            .collect();
         Self {
             piece_count: metainfo.piece_count,
-            piece_length: metainfo.piece_length,
-            total_length: metainfo.total_length,
-            piece_hashes: metainfo.piece_hashes.clone(),
+            metainfo: metainfo.clone(),
+            piece_lengths,
             owned: initial_owned,
             peers: BTreeMap::new(),
             availability: vec![0u32; metainfo.piece_count as usize],
@@ -378,8 +374,6 @@ impl PieceManager {
         if !self.peers.contains_key(&peer) {
             return None;
         }
-        let total_length = self.total_length;
-        let piece_length = self.piece_length;
         let lease_timeout = self.lease_timeout;
         let rejected = self.rejected.get(&peer).cloned().unwrap_or_default();
 
@@ -387,9 +381,8 @@ impl PieceManager {
         let mut assignment = None;
         for (&index, piece) in self.active.iter_mut() {
             if piece.lease.as_ref().map(|lease| lease.peer) == Some(peer) {
-                if let Some(request) =
-                    assign_pending(index, piece, total_length, piece_length, peer, &rejected)
-                {
+                let plen = self.piece_lengths[index as usize];
+                if let Some(request) = assign_pending(index, piece, plen, peer, &rejected) {
                     if let Some(lease) = piece.lease.as_mut() {
                         lease.deadline = now + lease_timeout;
                     }
@@ -414,9 +407,8 @@ impl PieceManager {
             if !peer_has_piece {
                 continue;
             }
-            if let Some(request) =
-                assign_pending(index, piece, total_length, piece_length, peer, &rejected)
-            {
+            let plen = self.piece_lengths[index as usize];
+            if let Some(request) = assign_pending(index, piece, plen, peer, &rejected) {
                 piece.lease = Some(Lease {
                     peer,
                     deadline: now + lease_timeout,
@@ -428,7 +420,7 @@ impl PieceManager {
         // 3) 新 piece：rarest-first（受同时组装上限约束）。
         if self.active.len() < MAX_ACTIVE_PIECES {
             if let Some(index) = self.pick_new_piece(peer) {
-                let plen = piece_len(total_length, piece_length, index);
+                let plen = self.piece_lengths[index as usize];
                 let block_count = plen.div_ceil(BLOCK_SIZE) as usize;
                 let mut piece = ActivePiece {
                     buffer: vec![0u8; plen as usize],
@@ -438,14 +430,7 @@ impl PieceManager {
                         deadline: now + lease_timeout,
                     }),
                 };
-                let request = assign_pending(
-                    index,
-                    &mut piece,
-                    total_length,
-                    piece_length,
-                    peer,
-                    &rejected,
-                );
+                let request = assign_pending(index, &mut piece, plen, peer, &rejected);
                 self.active.insert(index, piece);
                 if request.is_some() {
                     return request;
@@ -460,7 +445,7 @@ impl PieceManager {
                     if !bitfield.has(index) {
                         continue;
                     }
-                    let plen = piece_len(total_length, piece_length, index);
+                    let plen = self.piece_lengths[index as usize];
                     for (block_index, state) in piece.blocks.iter_mut().enumerate() {
                         if let BlockState::InFlight(requesters) = state {
                             if !requesters.contains(&peer) {
@@ -504,7 +489,7 @@ impl PieceManager {
         if request.index >= self.piece_count {
             return BlockOutcome::Ignored;
         }
-        let plen = piece_len(self.total_length, self.piece_length, request.index);
+        let plen = self.piece_len_at_index(request.index);
         let Some(block_index) = block_index_of(plen, request) else {
             return BlockOutcome::Ignored;
         };
@@ -565,8 +550,7 @@ impl PieceManager {
         let Some(piece) = self.active.remove(&index) else {
             return BlockOutcome::Ignored;
         };
-        let digest: [u8; 20] = Sha1::digest(&piece.buffer).into();
-        if self.piece_hashes.get(index as usize) == Some(&digest) {
+        if self.metainfo.verify_piece(index, &piece.buffer) {
             BlockOutcome::PieceReady {
                 index,
                 data: piece.buffer,
@@ -591,7 +575,7 @@ impl PieceManager {
             return;
         }
         self.rejected.entry(peer).or_default().insert(request);
-        let plen = piece_len(self.total_length, self.piece_length, request.index);
+        let plen = self.piece_len_at_index(request.index);
         let Some(block_index) = block_index_of(plen, request) else {
             return;
         };
@@ -616,7 +600,7 @@ impl PieceManager {
         if request.index >= self.piece_count {
             return;
         }
-        let plen = piece_len(self.total_length, self.piece_length, request.index);
+        let plen = self.piece_len_at_index(request.index);
         let Some(block_index) = block_index_of(plen, request) else {
             return;
         };
@@ -639,8 +623,6 @@ impl PieceManager {
     /// 并返回需要向原持有者发送的 cancel 通知。
     pub fn expire_leases(&mut self, now: Instant) -> Vec<CancelNotice> {
         let mut cancels = Vec::new();
-        let total_length = self.total_length;
-        let piece_length = self.piece_length;
         for (&index, piece) in self.active.iter_mut() {
             let expired_owner = match piece.lease.as_ref() {
                 Some(lease) if lease.deadline <= now => Some(lease.peer),
@@ -652,7 +634,7 @@ impl PieceManager {
             piece.lease = None;
             // M19：租约到期视为该 peer 的拒绝记录过期，允许之后重试此前被拒绝的块。
             self.rejected.remove(&owner);
-            let plen = piece_len(total_length, piece_length, index);
+            let plen = self.piece_lengths[index as usize];
             for (block_index, state) in piece.blocks.iter_mut().enumerate() {
                 let (removed_owner, became_pending) = match state {
                     BlockState::InFlight(requesters) => {
@@ -681,6 +663,11 @@ impl PieceManager {
             }
         }
         cancels
+    }
+
+    /// 第 `index` 个 piece 的实际字节长度（越界时为 0）。
+    fn piece_len_at_index(&self, index: u32) -> u32 {
+        self.piece_lengths.get(index as usize).copied().unwrap_or(0)
     }
 
     /// 落盘成功后标记 piece 已拥有（调用方必须在写盘成功之后、广播 have 之前调用）。
@@ -762,7 +749,7 @@ impl PieceManager {
             return BlockOutcome::Ignored;
         };
         let mut cancels = Vec::new();
-        let plen = piece_len(self.total_length, self.piece_length, index);
+        let plen = self.piece_len_at_index(index);
         for (block_index, state) in piece.blocks.into_iter().enumerate() {
             if let BlockState::InFlight(requesters) = state {
                 let begin = (block_index as u32) * BLOCK_SIZE;
@@ -825,6 +812,7 @@ impl PieceManager {
 mod tests {
     use super::*;
     use crate::metainfo::FileEntry;
+    use sha1::{Digest, Sha1};
 
     /// 生成确定性源数据。
     fn sample_data(len: usize) -> Vec<u8> {
@@ -856,6 +844,8 @@ mod tests {
             tracker_tiers: Vec::new(),
             url_list: Vec::new(),
             private: false,
+            version: crate::metainfo::TorrentVersion::V1,
+            v2: None,
         }
     }
 

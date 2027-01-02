@@ -770,3 +770,97 @@ fn rqbit_pex_brings_new_peer_to_btd() {
         "btd 应连接 PEX 通告的新 peer {good_addr}：\n{log_text}"
     );
 }
+
+// ---------- M23：hybrid v1 兼容层与 rqbit 互通 ----------
+
+/// 构造单文件 hybrid torrent（v1 pieces + v2 file tree / piece layers）。
+fn build_hybrid_torrent(name: &str, data: &[u8], piece_length: u32) -> Vec<u8> {
+    let pieces: Vec<u8> = data
+        .chunks(piece_length as usize)
+        .flat_map(|chunk| <[u8; 20]>::from(Sha1::digest(chunk)))
+        .collect();
+    let root = btd_core::v2::file_root(data).expect("root");
+    let layer = if data.len() as u64 > u64::from(piece_length) {
+        btd_core::v2::piece_layer(data, piece_length)
+    } else {
+        Vec::new()
+    };
+    let leaf = Node::dict(vec![(
+        "",
+        Node::dict(vec![
+            ("length", Node::integer(data.len() as i64)),
+            ("pieces root", Node::bytes(root.to_vec())),
+        ]),
+    )]);
+    let info = Node::dict(vec![
+        ("file tree", Node::dict(vec![(name.to_string(), leaf)])),
+        ("length", Node::integer(data.len() as i64)),
+        ("meta version", Node::integer(2)),
+        ("name", Node::bytes(name)),
+        ("piece length", Node::integer(i64::from(piece_length))),
+        ("pieces", Node::bytes(pieces)),
+    ]);
+    let layer_bytes: Vec<u8> = layer.iter().flat_map(|h| h.iter().copied()).collect();
+    let layer_entries: Vec<(Vec<u8>, Node)> = if layer.is_empty() {
+        Vec::new()
+    } else {
+        vec![(root.to_vec(), Node::bytes(layer_bytes))]
+    };
+    Node::dict(vec![
+        ("info", info),
+        ("piece layers", Node::dict(layer_entries)),
+    ])
+    .encode()
+}
+
+#[test]
+#[ignore]
+fn rqbit_downloads_from_btd_seeding_hybrid_v1_layer() {
+    let Some(rqbit) = rqbit_binary() else {
+        eprintln!("跳过：未找到 rqbit（可设置 RQBIT_BIN）");
+        return;
+    };
+    let data = sample_data(40_000);
+    let torrent = build_hybrid_torrent("hybrid.bin", &data, 16384);
+    let dir = tempfile::tempdir().expect("创建临时目录失败");
+    let seed_dir = dir.path().join("seed");
+    fs::create_dir_all(&seed_dir).expect("创建种子目录失败");
+    fs::write(seed_dir.join("hybrid.bin"), &data).expect("写入预置文件失败");
+    let torrent_path = write_torrent(dir.path(), "hybrid.torrent", &torrent);
+
+    let port = free_port();
+    let mut cmd = Command::new(btd_bin());
+    hide_console(&mut cmd);
+    cmd.arg("download")
+        .arg(&torrent_path)
+        .arg("--out")
+        .arg(&seed_dir)
+        .args(["--port", &port.to_string(), "--seed"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let _seeder = ChildGuard(cmd.spawn().expect("启动 btd 做种进程失败"));
+    wait_port(port, Duration::from_secs(30));
+
+    let out_dir = dir.path().join("out");
+    fs::create_dir_all(&out_dir).expect("创建下载目录失败");
+    let mut rq = rqbit_command(&rqbit);
+    rq.args([
+        "--listen-port",
+        &free_port().to_string(),
+        "--listen-ip",
+        "127.0.0.1",
+    ])
+    .arg("download")
+    .arg("-o")
+    .arg(&out_dir)
+    .arg("--disable-http-api")
+    .arg("-e")
+    .args(["--initial-peers", &format!("127.0.0.1:{port}")])
+    .arg(&torrent_path);
+    let output = run_with_timeout(rq, Duration::from_secs(120));
+    assert_success(&output);
+    assert_eq!(
+        fs::read(out_dir.join("hybrid.bin")).expect("读回 rqbit 下载文件失败"),
+        data
+    );
+}
