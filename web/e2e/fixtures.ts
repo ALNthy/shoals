@@ -28,7 +28,8 @@ export async function startAppServer(extraArgs: string[] = []): Promise<AppServe
   const outDir = mkdtempSync(join(tmpdir(), 'shoals-e2e-out-'))
   const proc = spawn(
     bin,
-    ['serve', '--port', '0', '--listen-port', '0', '--out', outDir, ...extraArgs],
+    // 测试禁公网：默认 --no-dht 关闭 DHT（避免向默认 bootstrap 发 DNS/UDP）。
+    ['serve', '--port', '0', '--listen-port', '0', '--no-dht', '--out', outDir, ...extraArgs],
     {
       cwd: repoRoot,
       stdio: ['ignore', 'ignore', 'pipe'],

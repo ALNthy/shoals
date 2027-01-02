@@ -539,6 +539,79 @@ pub async fn spawn_dht(
     })
 }
 
+/// 对单个 info_hash 执行一次 DHT `get_peers`/`announce_peer` 查询并返回发现的 peer（M28 适配：
+/// 无 tracker 的磁力链接在元数据获取阶段经 DHT 发现候选 peer）。
+///
+/// 与 [`spawn_dht`] 不同，本函数不常驻：临时绑定 `config.listen_port`（0 = 随机）的 UDP socket，
+/// 在 `timeout` 内完成一轮 lookup/announce（或超时）后关闭任务并返回期间发现的 peer
+/// （去重、保留首次出现顺序；超时时保留查询过程中通过 progress 实时上报的 peer）。
+/// `bootstrap` 为空且路由表为空时立即返回空列表。绑定失败返回空列表（仅 IPv4，同 [`spawn_dht`]）。
+pub async fn lookup_peers(
+    config: &DhtConfig,
+    info_hash: NodeId,
+    announce_peer: SocketAddr,
+    timeout: Duration,
+) -> Vec<SocketAddr> {
+    let bind_addr = SocketAddr::from(([0, 0, 0, 0], config.listen_port));
+    let Ok(socket) = UdpSocket::bind(bind_addr).await else {
+        return Vec::new();
+    };
+    let socket = Arc::new(socket);
+    let node_id = random_node_id();
+    let state = Arc::new(Mutex::new(DhtState {
+        node_id,
+        routing: RoutingTable::new(node_id),
+        token_secrets: TokenSecrets::new(),
+        peer_store: PeerStore::default(),
+        peer_ttl: PEER_EXPIRE,
+    }));
+    let (responses_tx, mut responses_rx) = mpsc::unbounded_channel();
+    let cancel = CancellationToken::new();
+    let server = tokio::spawn(dht_server_task(
+        Arc::clone(&socket),
+        Arc::clone(&state),
+        responses_tx,
+        cancel.clone(),
+        config.token_rotate_interval,
+    ));
+    let (progress_tx, mut progress_rx) = mpsc::unbounded_channel::<Vec<SocketAddr>>();
+    let mut tid_counter: u32 = rand::random();
+    let outcome = tokio::time::timeout(
+        timeout,
+        lookup_and_announce(
+            &socket,
+            &state,
+            &mut responses_rx,
+            &info_hash,
+            announce_peer,
+            &config.bootstrap,
+            config.request_timeout,
+            &mut tid_counter,
+            Some(&progress_tx),
+        ),
+    )
+    .await;
+    let mut discovered: Vec<SocketAddr> = Vec::new();
+    // 超时也保留已实时上报的 peer；再合并 lookup 的完整返回值并去重。
+    while let Ok(chunk) = progress_rx.try_recv() {
+        for peer in chunk {
+            if !discovered.contains(&peer) {
+                discovered.push(peer);
+            }
+        }
+    }
+    if let Ok(found) = outcome {
+        for peer in found {
+            if !discovered.contains(&peer) {
+                discovered.push(peer);
+            }
+        }
+    }
+    cancel.cancel();
+    let _ = server.await;
+    discovered
+}
+
 /// 服务器任务：处理收到的 KRPC 查询；把 Response/Error 转发给客户端任务。
 async fn dht_server_task(
     socket: Arc<UdpSocket>,
@@ -690,7 +763,8 @@ async fn dht_client_task(
 ) {
     let mut tid_counter: u32 = rand::random();
     loop {
-        let discovered = lookup_and_announce(
+        // M28 适配：发现的每个 peer 通过 progress 实时发给引擎，不必等整轮 lookup 结束。
+        let _ = lookup_and_announce(
             &socket,
             &state,
             &mut responses_rx,
@@ -699,11 +773,9 @@ async fn dht_client_task(
             &config.bootstrap,
             config.request_timeout,
             &mut tid_counter,
+            Some(&peers_tx),
         )
         .await;
-        if !discovered.is_empty() {
-            let _ = peers_tx.send(discovered);
-        }
         tokio::select! {
             biased;
             _ = cancel.cancelled() => break,
@@ -761,6 +833,9 @@ async fn send_query_wait(
 /// 一轮 lookup + announce：对 `info_hash` 做 `get_peers` 查询（bootstrap 与路由表候选），
 /// 收集 peers 与 token；向返回 token 的节点 `announce_peer` 通告 `announce_peer`；
 /// 并在本地 peer store 登记（使本地互通场景无需完整 Kademlia 收敛）。返回发现的 peers。
+///
+/// `progress` 为 `Some` 时，每发现一个新 peer 立即发送一条只含该 peer 的消息（M28 适配：
+/// 引擎与 magnet 元数据获取可边查边试，无需等待整轮 lookup 完成）。
 #[allow(clippy::too_many_arguments)]
 async fn lookup_and_announce(
     socket: &UdpSocket,
@@ -771,6 +846,7 @@ async fn lookup_and_announce(
     bootstrap: &[SocketAddr],
     request_timeout: Duration,
     tid_counter: &mut u32,
+    progress: Option<&mpsc::UnboundedSender<Vec<SocketAddr>>>,
 ) -> Vec<SocketAddr> {
     let node_id = {
         let guard = state
@@ -837,6 +913,9 @@ async fn lookup_and_announce(
                 if let Some(peer) = entry.as_bytes().and_then(decode_peer) {
                     if discovered_set.insert(peer) {
                         discovered.push(peer);
+                        if let Some(tx) = progress {
+                            let _ = tx.send(vec![peer]);
+                        }
                     }
                 }
             }
@@ -1382,5 +1461,43 @@ mod tests {
         let _ = node_a.client.await;
         let _ = node_b.server.await;
         let _ = node_b.client.await;
+    }
+
+    #[tokio::test]
+    async fn lookup_peers_finds_announced_peer_via_bootstrap() {
+        // 常驻节点 A：首轮 lookup（无 bootstrap/路由）在本地 peer store 登记 announce_peer。
+        let info_hash = [0x42u8; 20];
+        let announced = addr(6881);
+        let (peers_tx, _peers_rx) = mpsc::unbounded_channel();
+        let cancel_a = CancellationToken::new();
+        let handle_a = spawn_dht(
+            DhtConfig::new(0),
+            info_hash,
+            announced,
+            peers_tx,
+            cancel_a.clone(),
+        )
+        .await
+        .expect("启动节点 A 失败");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        // 一次性查询：bootstrap = 节点 A（绑定 0.0.0.0，回环测试用 127.0.0.1 端口），
+        // 向 A get_peers 应得到 A 本地登记的 announce_peer。
+        let mut config_b = DhtConfig::new(0);
+        config_b.bootstrap = vec![addr(handle_a.local_addr.port())];
+        config_b.request_timeout = Duration::from_millis(500);
+        let peers = lookup_peers(&config_b, info_hash, addr(6882), Duration::from_secs(2)).await;
+        assert_eq!(peers, vec![announced]);
+
+        cancel_a.cancel();
+        let _ = handle_a.server.await;
+        let _ = handle_a.client.await;
+    }
+
+    #[tokio::test]
+    async fn lookup_peers_without_bootstrap_returns_empty() {
+        let config = DhtConfig::new(0);
+        let peers = lookup_peers(&config, [0x11u8; 20], addr(6882), Duration::from_secs(1)).await;
+        assert!(peers.is_empty());
     }
 }

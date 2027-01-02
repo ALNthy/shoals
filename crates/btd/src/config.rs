@@ -52,6 +52,11 @@ pub(crate) struct ServeConfig {
     pub(crate) bind: Option<IpAddr>,
     /// 访问令牌（M29；注意本文件以明文保存，需限制文件权限）。
     pub(crate) token: Option<String>,
+    /// 是否启用 DHT（M28 适配；默认启用；`false` 关闭；命令行 `--no-dht` 优先级更高）。
+    pub(crate) dht: Option<bool>,
+    /// DHT bootstrap 节点列表（M28 适配；`HOST:PORT` 或 `IP:PORT`，启动时解析域名；
+    /// 给出后替代默认公网路由器列表）。
+    pub(crate) dht_bootstrap: Option<Vec<String>>,
 }
 
 impl ServeConfig {
@@ -118,6 +123,8 @@ socks5_password = "pass"
 encrypt = "forced"
 bind = "0.0.0.0"
 token = "s3cret-token"
+dht = false
+dht_bootstrap = ["127.0.0.1:6881", "dht.example:6881"]
 "#,
         );
         let config = ServeConfig::load(&path).expect("配置文件应合法");
@@ -139,6 +146,14 @@ token = "s3cret-token"
         assert_eq!(config.encrypt, Some(crate::EncryptArg::Forced));
         assert_eq!(config.bind, Some("0.0.0.0".parse().expect("IP")));
         assert_eq!(config.token.as_deref(), Some("s3cret-token"));
+        assert_eq!(config.dht, Some(false));
+        assert_eq!(
+            config.dht_bootstrap,
+            Some(vec![
+                "127.0.0.1:6881".to_string(),
+                "dht.example:6881".to_string()
+            ])
+        );
     }
 
     #[test]

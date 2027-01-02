@@ -503,6 +503,8 @@ fn serve_seeder_to_rqbit_download() {
     cmd.arg("serve")
         .args(["--port", &http_port.to_string()])
         .args(["--listen-port", &bt_port.to_string()])
+        // 测试禁公网：关闭默认启用的 DHT（避免向默认 bootstrap 发 DNS/UDP）。
+        .arg("--no-dht")
         .arg("--out")
         .arg(&seed_dir)
         .stdout(Stdio::null())

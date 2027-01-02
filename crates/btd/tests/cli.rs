@@ -2071,9 +2071,10 @@ impl ServeProcess {
         use std::time::Duration;
 
         let mut command = btd();
+        // 测试禁公网：默认关闭 DHT（避免向默认 bootstrap 发 DNS/UDP）；需要 DHT 的用例显式覆盖。
         command
             .arg("serve")
-            .args(["--port", "0", "--listen-port", "0"])
+            .args(["--port", "0", "--listen-port", "0", "--no-dht"])
             .args(extra_args);
         let mut child = command
             .current_dir(work_dir)
@@ -2444,12 +2445,31 @@ fn serve_settings_precedence_cli_over_config_over_state() {
 fn serve_help_lists_bind_and_token() {
     let (code, stdout, _) = run(&["serve", "--help"]);
     assert_eq!(code, Some(0), "serve --help 应退出 0");
-    for flag in ["--bind", "--token"] {
+    for flag in ["--bind", "--token", "--no-dht", "--dht-bootstrap"] {
         assert!(
             stdout.contains(flag),
             "serve --help 应列出 {flag}：\n{stdout}"
         );
     }
+}
+
+#[test]
+fn serve_no_dht_and_dht_bootstrap_conflict_is_usage_error() {
+    let dir = tempfile::tempdir().expect("创建临时目录失败");
+    let out = dir.path().to_str().expect("路径应为 UTF-8");
+    let (code, _, stderr) = run(&[
+        "serve",
+        "--out",
+        out,
+        "--port",
+        "0",
+        "--listen-port",
+        "0",
+        "--no-dht",
+        "--dht-bootstrap",
+        "127.0.0.1:6881",
+    ]);
+    assert_eq!(code, Some(2), "互斥参数应为用法错误（退出码 2）：{stderr}");
 }
 
 #[test]

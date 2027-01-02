@@ -15,7 +15,7 @@
 //!   `piece layers` 时用 [`metainfo::from_info_bytes_with_layers`]）构造 `Metainfo` 与可保存的 `.torrent` 字节。
 
 use std::collections::HashSet;
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
 use sha1::{Digest, Sha1};
@@ -655,6 +655,11 @@ pub struct MagnetOptions {
     pub announce_timeout: Duration,
     /// 出站 MSE/PE 加密策略（M24）：默认 `Disabled`（明文）；`Enabled` 失败回退明文；`Forced` 仅加密。
     pub encryption: crate::mse::EncryptionPolicy,
+    /// 可选 DHT 配置（M28 适配：无 tracker 的 v1/`btih` 磁力链接在额外/tracker 候选都不可用时
+    /// 经 DHT `get_peers` 发现候选 peer；v2-only 磁力链接无 `btih`，不使用 DHT）。
+    pub dht: Option<crate::dht::DhtConfig>,
+    /// 通过 DHT 查找候选 peer 的最长等待时间（`dht` 为 `Some` 时生效）。
+    pub dht_timeout: Duration,
 }
 
 impl MagnetOptions {
@@ -669,9 +674,14 @@ impl MagnetOptions {
             request_timeout: REQUEST_TIMEOUT,
             announce_timeout: tracker::DEFAULT_ANNOUNCE_TIMEOUT,
             encryption: crate::mse::EncryptionPolicy::Disabled,
+            dht: None,
+            dht_timeout: DHT_TIMEOUT,
         }
     }
 }
+
+/// 通过 DHT 查找候选 peer 的默认最长等待时间（M28 适配）。
+const DHT_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// 元数据解析结果。
 #[derive(Debug, Clone)]
@@ -685,11 +695,14 @@ pub struct ResolvedMetadata {
 /// 从 magnet 链接获取元数据并构造 [`Metainfo`]。
 ///
 /// 候选 peer 顺序：`options.extra_peers` 在前，随后是 magnet 的 `tr` tracker announce 结果
-/// （尽力而为、忽略失败）。依次尝试每个 peer 拉取 `info` 原始字节；
-/// 拼接后的 SHA-1 必须等于 magnet 的 info_hash，否则该 peer 的 metadata 被拒绝并尝试下一个。
+/// （http(s) 与 udp:// 均支持；尽力而为、忽略失败）；若以上候选都不可用或全部拉取失败，
+/// 且 `options.dht` 为 `Some` 且磁力链接含 `btih`（非 v2-only），再执行一次 DHT
+/// `get_peers`（最长 `options.dht_timeout`；M28 适配）尝试新发现的 peer。
+/// 依次尝试每个 peer 拉取 `info` 原始字节；拼接后的 SHA-1 必须等于 magnet 的 info_hash，
+/// 否则该 peer 的 metadata 被拒绝并尝试下一个。
 ///
 /// # 错误
-/// - 没有任何候选 peer：[`MagnetError::NoPeers`]；
+/// - 没有任何候选 peer（含未启用 DHT 或 DHT 也未发现 peer）：[`MagnetError::NoPeers`]；
 /// - 单个 peer 失败记入 [`MagnetError::FetchFailed`]；metadata 哈希不匹配为 [`MagnetError::HashMismatch`]；
 ///   全部 peer 失败时返回最后一个错误；
 /// - metadata 不是合法 info 字典：[`MagnetError::InvalidMetadata`]。
@@ -711,9 +724,6 @@ pub async fn resolve_metadata(
             }
         }
     }
-    if candidates.is_empty() {
-        return Err(MagnetError::NoPeers);
-    }
 
     let mut last_error: Option<MagnetError> = None;
     for addr in candidates {
@@ -722,6 +732,28 @@ pub async fn resolve_metadata(
             Err(err) => {
                 tracing::debug!(peer = %addr, error = %err, "从 peer 获取 metadata 失败");
                 last_error = Some(err);
+            }
+        }
+    }
+    // M28 适配：额外/tracker 候选不可用或全部失败时，经 DHT 再找一轮候选 peer（仅 v1/btih；
+    // v2-only 磁力链接没有 btih，DHT get_peers 无法按 info_hash 查询，跳过）。
+    if let Some(dht) = &options.dht {
+        if !link.v2_only {
+            let announce_peer = SocketAddr::from((Ipv4Addr::LOCALHOST, options.port));
+            let discovered =
+                crate::dht::lookup_peers(dht, link.info_hash, announce_peer, options.dht_timeout)
+                    .await;
+            for addr in discovered {
+                if !seen.insert(addr) {
+                    continue;
+                }
+                match fetch_from_peer(addr, link, options).await {
+                    Ok(fetched) => return build_resolved(&fetched, link),
+                    Err(err) => {
+                        tracing::debug!(peer = %addr, error = %err, "从 DHT 发现的 peer 获取 metadata 失败");
+                        last_error = Some(err);
+                    }
+                }
             }
         }
     }
@@ -807,24 +839,32 @@ fn build_resolved(
     }
 }
 
-/// 通过 magnet 的 `tr` tracker 发现候选 peer（尽力而为；忽略不支持的 scheme 与失败）。
+/// 通过 magnet 的 `tr` tracker 发现候选 peer（尽力而为；http(s) 与 udp:// 均支持，
+/// 忽略不支持的 scheme 与失败；M28 适配补充 udp:// tracker）。
 async fn discover_peers(link: &MagnetLink, options: &MagnetOptions) -> Vec<SocketAddr> {
-    let Ok(client) = tracker::build_http_client(tracker::CONNECT_TIMEOUT) else {
-        return Vec::new();
-    };
+    let http_client = tracker::build_http_client(tracker::CONNECT_TIMEOUT).ok();
     let mut params = AnnounceParams::new(link.info_hash, options.peer_id, 0);
     params.port = options.port;
     params.numwant = tracker::DEFAULT_NUMWANT;
     let announce_timeout = options.announce_timeout;
     let mut set = tokio::task::JoinSet::new();
     for url in &link.trackers {
-        if !tracker::is_supported_scheme(url) {
-            continue;
+        if tracker::is_supported_scheme(url) {
+            let Some(client) = http_client.clone() else {
+                continue;
+            };
+            let url = url.clone();
+            let params = params.clone();
+            set.spawn(
+                async move { tracker::announce(&client, &url, &params, announce_timeout).await },
+            );
+        } else if crate::udp_tracker::is_udp_scheme(url) {
+            let url = url.clone();
+            let params = params.clone();
+            set.spawn(async move {
+                crate::udp_tracker::announce(&url, &params, announce_timeout).await
+            });
         }
-        let client = client.clone();
-        let url = url.clone();
-        let params = params.clone();
-        set.spawn(async move { tracker::announce(&client, &url, &params, announce_timeout).await });
     }
     let mut peers = Vec::new();
     while let Some(joined) = set.join_next().await {
@@ -2294,5 +2334,123 @@ mod tests {
             matches!(result, Err(MagnetError::FetchFailed { .. })),
             "forced 策略不应接受明文对端：{result:?}"
         );
+    }
+
+    /// 极简 UDP tracker（BEP 15）：应答 connect 与 announce，announce 返回给定 compact peer。
+    async fn spawn_udp_tracker(peer: SocketAddr) -> String {
+        let socket = tokio::net::UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("绑定 UDP tracker 失败");
+        let addr = socket.local_addr().expect("获取地址失败");
+        tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            loop {
+                let Ok((n, src)) = socket.recv_from(&mut buf).await else {
+                    break;
+                };
+                if n < 16 {
+                    continue;
+                }
+                let action = u32::from_be_bytes([buf[8], buf[9], buf[10], buf[11]]);
+                let tid = &buf[12..16];
+                if action == 0 {
+                    let mut resp = Vec::with_capacity(16);
+                    resp.extend_from_slice(&0u32.to_be_bytes());
+                    resp.extend_from_slice(tid);
+                    resp.extend_from_slice(&0x1234_5678_9abc_def0u64.to_be_bytes());
+                    let _ = socket.send_to(&resp, src).await;
+                } else if action == 1 && n >= 98 {
+                    let mut resp = Vec::new();
+                    resp.extend_from_slice(&1u32.to_be_bytes());
+                    resp.extend_from_slice(tid);
+                    resp.extend_from_slice(&60u32.to_be_bytes());
+                    resp.extend_from_slice(&0u32.to_be_bytes());
+                    resp.extend_from_slice(&1u32.to_be_bytes());
+                    if let SocketAddr::V4(v4) = peer {
+                        resp.extend_from_slice(&v4.ip().octets());
+                        resp.extend_from_slice(&v4.port().to_be_bytes());
+                    }
+                    let _ = socket.send_to(&resp, src).await;
+                }
+            }
+        });
+        format!("udp://{addr}/announce")
+    }
+
+    /// 只配置超时、无额外 peer 的选项（magnet 的 tracker/DHT 发现用）。
+    fn timing_options() -> MagnetOptions {
+        let mut options = MagnetOptions::new([0x44u8; 20]);
+        options.connect_timeout = Duration::from_secs(2);
+        options.handshake_timeout = Duration::from_secs(2);
+        options.request_timeout = Duration::from_millis(800);
+        options.announce_timeout = Duration::from_millis(500);
+        options
+    }
+
+    #[tokio::test]
+    async fn resolve_metadata_via_udp_tracker() {
+        let data = sample_metadata(1000);
+        let info_bytes = build_info_bytes("magnet.bin", &data);
+        let info_hash: [u8; 20] = Sha1::digest(&info_bytes).into();
+        let (peer_addr, _recorded) =
+            spawn_metadata_peer(info_hash, info_bytes.clone(), PeerMode::Normal).await;
+        let tracker_url = spawn_udp_tracker(peer_addr).await;
+        let link = MagnetLink {
+            info_hash,
+            info_hash_v2: None,
+            v2_only: false,
+            display_name: None,
+            trackers: vec![tracker_url],
+        };
+        let options = timing_options();
+        let resolved = resolve_metadata(&link, &options)
+            .await
+            .expect("应经 udp:// tracker 获取 metadata");
+        assert_eq!(resolved.metainfo.info_hash, info_hash);
+    }
+
+    #[tokio::test]
+    async fn resolve_metadata_via_dht_without_trackers() {
+        let data = sample_metadata(1000);
+        let info_bytes = build_info_bytes("magnet.bin", &data);
+        let info_hash: [u8; 20] = Sha1::digest(&info_bytes).into();
+        let (peer_addr, _recorded) =
+            spawn_metadata_peer(info_hash, info_bytes.clone(), PeerMode::Normal).await;
+        // 本地 DHT 节点：把 mock metadata peer 登记为该 info_hash 的 peer。
+        let (peers_tx, _peers_rx) = tokio::sync::mpsc::unbounded_channel();
+        let dht_cancel = tokio_util::sync::CancellationToken::new();
+        let handle = crate::dht::spawn_dht(
+            crate::dht::DhtConfig::new(0),
+            info_hash,
+            peer_addr,
+            peers_tx,
+            dht_cancel.clone(),
+        )
+        .await
+        .expect("启动本地 DHT 节点失败");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let link = MagnetLink {
+            info_hash,
+            info_hash_v2: None,
+            v2_only: false,
+            display_name: None,
+            trackers: Vec::new(),
+        };
+        let mut options = timing_options();
+        let mut dht_config = crate::dht::DhtConfig::new(0);
+        dht_config.bootstrap = vec![SocketAddr::from(([127, 0, 0, 1], handle.local_addr.port()))];
+        dht_config.request_timeout = Duration::from_millis(500);
+        dht_config.lookup_interval = Duration::from_millis(200);
+        options.dht = Some(dht_config);
+        options.dht_timeout = Duration::from_secs(2);
+        let resolved = resolve_metadata(&link, &options)
+            .await
+            .expect("应经 DHT 发现 peer 并获取 metadata");
+        assert_eq!(resolved.metainfo.info_hash, info_hash);
+
+        dht_cancel.cancel();
+        let _ = handle.server.await;
+        let _ = handle.client.await;
     }
 }

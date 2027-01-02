@@ -405,7 +405,8 @@ fn render_probe_human(result: &ProbeResult) -> String {
 /// `<torrent>` 位置参数既可以是 `.torrent` 文件路径，也可以是以 `magnet:` 开头的磁力链接：
 /// 磁力链接先用 BEP 9/10（ut_metadata）从 `--peer` / tracker 的 peer 拉取并校验 info 字节，
 /// 重建的 `.torrent` 保存到 `<out>/<name>.torrent`，随后走相同的下载流程。
-/// 候选 peer 来自 `--peer`、tracker announce（HTTP(S) 与 UDP）以及启用时的 DHT；
+/// 候选 peer 来自 `--peer`、tracker announce（HTTP(S) 与 UDP）以及启用时的 DHT
+/// （启用 DHT 时 magnet 元数据获取阶段也会经 DHT 找候选）；
 /// 由 [`TorrentEngine`] 完成下载，出站连接默认启用 PEX（BEP 11）收发。
 /// `--dht-port` 或 `--dht-bootstrap` 任一给出即启用 DHT（未给端口时随机端口，监听端口记录在
 /// 日志字段 `dht_port` 中）；tracker 支持 `udp://` 地址（BEP 15）。
@@ -428,6 +429,13 @@ fn cmd_download(args: &DownloadArgs) -> Result<()> {
         options.port = args.port;
         options.extra_peers = args.peers.clone();
         options.encryption = args.encrypt.into();
+        // M28 适配：显式启用 DHT（--dht-port/--dht-bootstrap）时，magnet 元数据获取在
+        // 额外 peer 与 tracker 都不可用时也经 DHT 找候选 peer。
+        if args.dht_port.is_some() || !args.dht_bootstrap.is_empty() {
+            let mut dht = btd_core::dht::DhtConfig::new(args.dht_port.unwrap_or(0));
+            dht.bootstrap = args.dht_bootstrap.clone();
+            options.dht = Some(dht);
+        }
         let resolved = runtime
             .block_on(magnet::resolve_metadata(&link, &options))
             .context("从 magnet 链接获取 metadata 失败")?;

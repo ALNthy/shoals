@@ -87,8 +87,16 @@ const TASK_STOP_TIMEOUT: Duration = Duration::from_secs(5);
 const UPLOAD_BODY_LIMIT: usize = MAX_TORRENT_SIZE + 64 * 1024;
 /// 静态资源目录（相对当前工作目录；M7 的构建产物）。
 const WEB_DIST_DIR: &str = "web/dist";
-/// 通过链接添加 torrent 时，magnet 元数据获取的整体超时（M28 适配网页添加 BT 链接）。
-const METADATA_RESOLVE_TIMEOUT: Duration = Duration::from_secs(30);
+/// 默认 DHT bootstrap 节点（M28 适配：serve 默认启用 DHT，以支持无 tracker 的磁力链接与
+/// torrent 发现 peer；可用 `--dht-bootstrap` 覆盖，`--no-dht` 关闭）。
+const DEFAULT_DHT_BOOTSTRAP: &[&str] = &[
+    "router.bittorrent.com:6881",
+    "router.utorrent.com:6881",
+    "dht.transmissionbt.com:6881",
+];
+/// 通过链接添加 torrent 时，magnet 元数据获取的整体超时（M28 适配网页添加 BT 链接；
+/// 容纳 tracker announce 与 DHT 查找各阶段的最长等待）。
+const METADATA_RESOLVE_TIMEOUT: Duration = Duration::from_secs(60);
 /// 通过链接添加 torrent 时，下载 `.torrent` URL 的整体超时（M28 适配）。
 const TORRENT_URL_FETCH_TIMEOUT: Duration = Duration::from_secs(20);
 /// 通过链接添加 torrent 时，链接输入的最大长度（字节）。
@@ -158,6 +166,18 @@ pub(crate) struct ServeArgs {
     /// 浏览器首次用 `/?token=<令牌>` 打开（下发 Cookie），脚本用 `Authorization: Bearer`
     #[arg(long, value_name = "TOKEN")]
     pub(crate) token: Option<String>,
+    /// 关闭 DHT（M28 适配）：`btd serve` 默认启用 DHT（每任务独立随机 UDP 端口），用于无
+    /// tracker 的磁力链接元数据获取与 torrent 发现 peer；给出后不启动 DHT
+    #[arg(long)]
+    pub(crate) no_dht: bool,
+    /// DHT bootstrap 节点（M28 适配，可重复；`HOST:PORT` 或 `IP:PORT`，启动时解析域名）：
+    /// 给出后替代默认公网路由器列表；DHT 默认启用
+    #[arg(
+        long = "dht-bootstrap",
+        value_name = "HOST:PORT",
+        conflicts_with = "no_dht"
+    )]
+    pub(crate) dht_bootstrap: Vec<String>,
 }
 
 /// 合并 CLI（显式参数）与配置文件后的 `btd serve` 启动参数（M27）。
@@ -197,6 +217,9 @@ struct ResolvedServeArgs {
     bind: IpAddr,
     /// 访问令牌（M29；`None` = 不鉴权，默认行为不变）。
     token: Option<String>,
+    /// DHT 配置（M28 适配）：`None` = 关闭；`Some(bootstrap 列表)` = 启用（`HOST:PORT` 字符串，
+    /// 在 [`Session::start`] 中解析域名）。
+    dht: Option<Vec<String>>,
 }
 
 /// 读取 `--config`（若有）并与 CLI 显式参数合并（M27）。
@@ -302,6 +325,22 @@ fn resolve_serve_args(args: &ServeArgs, matches: &ArgMatches) -> anyhow::Result<
     if !bind.is_loopback() && token.is_none() {
         bail!("监听非回环地址 {bind} 必须同时设置 --token（或配置文件中的 token）");
     }
+    // M28 适配：DHT 默认启用（无 tracker 磁力与 torrent 发现 peer）；`--no-dht` 或配置
+    // `dht = false` 关闭，显式 `--dht-bootstrap` 覆盖配置的关闭；bootstrap 列表优先级
+    // CLI 显式 > 配置文件 > 默认公网路由器。
+    let cli_bootstrap = cli_explicit("dht_bootstrap");
+    let dht_disabled = args.no_dht || (!cli_bootstrap && config.dht == Some(false));
+    let bootstrap: Vec<String> = if cli_bootstrap {
+        args.dht_bootstrap.clone()
+    } else if let Some(list) = &config.dht_bootstrap {
+        list.clone()
+    } else {
+        DEFAULT_DHT_BOOTSTRAP
+            .iter()
+            .map(|item| (*item).to_string())
+            .collect()
+    };
+    let dht = if dht_disabled { None } else { Some(bootstrap) };
     Ok(ResolvedServeArgs {
         port,
         listen_port,
@@ -319,6 +358,7 @@ fn resolve_serve_args(args: &ServeArgs, matches: &ArgMatches) -> anyhow::Result<
         encryption: encrypt.into(),
         bind,
         token,
+        dht,
     })
 }
 
@@ -366,7 +406,9 @@ pub(crate) fn cmd_serve(args: &ServeArgs, matches: &ArgMatches) -> anyhow::Resul
             resolved.socks5,
             resolved.encryption,
             resolved.state_dir,
-        )?;
+            resolved.dht,
+        )
+        .await?;
         let security = SecurityConfig {
             bind: resolved.bind,
             token: resolved.token.clone(),
@@ -1420,6 +1462,9 @@ struct Session {
     bt_port: u16,
     /// 出站 SOCKS5 代理（M28 适配：HTTP 下载 `.torrent` 链接经代理）。
     socks5: Option<btd_core::socks5::Socks5Proxy>,
+    /// DHT 配置（M28 适配）：`Some` 时每个 torrent 与 magnet 元数据获取都会启动 DHT 节点
+    /// （绑定随机 UDP 端口；bootstrap 已在启动时解析）。
+    dht: Option<btd_core::dht::DhtConfig>,
 }
 
 /// Session actor 中的一个条目。
@@ -1457,8 +1502,10 @@ impl Session {
     /// `ipv4_only`/`announce_ip`/`announce_port` 为网络选项（M18）。
     /// `state_dir` 为可选状态目录（M27）：`Some` 时创建目录、读取保存的会话状态并在 actor
     /// 启动时恢复 torrent 列表；`None` 时不读写任何状态文件（行为与旧版一致）。
+    /// `dht_bootstrap`（M28 适配）：`None` 关闭 DHT；`Some(bootstrap 表达式列表)` 启用 DHT，
+    /// 启动时用 `lookup_host` 解析域名（解析失败 warn 忽略），每个 torrent/magnet 各绑定随机 UDP 端口。
     #[allow(clippy::too_many_arguments)]
-    fn start(
+    async fn start(
         default_out_dir: PathBuf,
         bt_listener: InboundListener,
         seeding: bool,
@@ -1472,11 +1519,40 @@ impl Session {
         socks5: Option<btd_core::socks5::Socks5Proxy>,
         encryption: btd_core::mse::EncryptionPolicy,
         state_dir: Option<PathBuf>,
+        dht_bootstrap: Option<Vec<String>>,
     ) -> anyhow::Result<Self> {
         let bt_port = bt_listener
             .local_addr()
             .context("获取 BT 监听地址失败")?
             .port();
+        // M28 适配：DHT 配置（None = 关闭；Some = 启用）。bootstrap 表达式（域名或 IP:port）
+        // 在此解析为 SocketAddr；解析失败的条目忽略（离线环境下 DHT 仍启动但不联网）。
+        let dht = match dht_bootstrap {
+            None => None,
+            Some(entries) => {
+                let mut bootstrap: Vec<SocketAddr> = Vec::new();
+                for entry in entries {
+                    match tokio::net::lookup_host(&entry).await {
+                        Ok(addrs) => {
+                            for addr in addrs {
+                                if !bootstrap.contains(&addr) {
+                                    bootstrap.push(addr);
+                                }
+                            }
+                        }
+                        Err(err) => tracing::warn!(
+                            bootstrap = %entry,
+                            error = %err,
+                            "DHT bootstrap 地址解析失败，已忽略"
+                        ),
+                    }
+                }
+                tracing::info!(bootstrap = ?bootstrap, "DHT 已启用（每任务随机 UDP 端口）");
+                let mut config = btd_core::dht::DhtConfig::new(0);
+                config.bootstrap = bootstrap;
+                Some(config)
+            }
+        };
         let (cmd_tx, cmd_rx) = mpsc::channel(64);
         let (events, _) = broadcast::channel(256);
         let default_out_dir = Arc::new(default_out_dir);
@@ -1534,6 +1610,7 @@ impl Session {
             encryption,
             store,
             saved,
+            dht.clone(),
         ));
         Ok(Self {
             cmd_tx,
@@ -1547,6 +1624,7 @@ impl Session {
             encryption,
             bt_port,
             socks5: socks5_for_session,
+            dht,
         })
     }
 
@@ -1800,6 +1878,7 @@ fn make_engine_config(
     upload_limit: &Arc<RateLimiter>,
     global_download: &Arc<RateLimiter>,
     global_upload: &Arc<RateLimiter>,
+    dht: &Option<btd_core::dht::DhtConfig>,
 ) -> EngineConfig {
     EngineConfig {
         // 每个 torrent 使用一次性随机 peer_id。
@@ -1818,6 +1897,8 @@ fn make_engine_config(
             global_upload: Some(Arc::clone(global_upload)),
         },
         resume_dir,
+        // M28 适配：每个 torrent 启动 DHT 节点（随机 UDP 端口；bootstrap 已在启动时解析）。
+        dht: dht.clone(),
         ..EngineConfig::default()
     }
 }
@@ -1840,6 +1921,7 @@ fn restore_entry(
     encryption: btd_core::mse::EncryptionPolicy,
     global_download: &Arc<RateLimiter>,
     global_upload: &Arc<RateLimiter>,
+    dht: &Option<btd_core::dht::DhtConfig>,
 ) -> Option<Entry> {
     let info_hash = persisted.info_hash.clone();
     if !is_valid_info_hash_hex(&info_hash) {
@@ -1913,6 +1995,7 @@ fn restore_entry(
         &upload_limit,
         global_download,
         global_upload,
+        dht,
     );
     handle.set_file_priorities(config.file_priorities.clone());
     Some(Entry {
@@ -2061,6 +2144,7 @@ async fn session_actor(
     encryption: btd_core::mse::EncryptionPolicy,
     store: Option<Arc<StateStore>>,
     saved: PersistedState,
+    dht: Option<btd_core::dht::DhtConfig>,
 ) {
     let mut entries: BTreeMap<u64, Entry> = BTreeMap::new();
     let mut next_id: u64 = saved.next_id.max(1);
@@ -2091,6 +2175,7 @@ async fn session_actor(
                 encryption,
                 &global_download,
                 &global_upload,
+                &dht,
             ) {
                 Some(entry) => {
                     next_id = next_id.max(entry.handle.id.saturating_add(1));
@@ -2159,6 +2244,7 @@ async fn session_actor(
                             &upload_limit,
                             &global_download,
                             &global_upload,
+                            &dht,
                         );
                         entries.insert(
                             id,
@@ -3042,6 +3128,7 @@ async fn add_torrent_link(
             btd_core::magnet::MagnetOptions::new(btd_core::tracker::generate_peer_id());
         options.port = state.session.bt_port;
         options.encryption = state.session.encryption;
+        options.dht = state.session.dht.clone();
         let resolved = tokio::time::timeout(
             METADATA_RESOLVE_TIMEOUT,
             btd_core::magnet::resolve_metadata(&parsed, &options),
@@ -3777,6 +3864,27 @@ mod tests {
         seeding: bool,
         security: SecurityConfig,
     ) -> TestServer {
+        start_server_with_options(out_dir, web_dir, seeding, security, None).await
+    }
+
+    /// 以自定义 DHT bootstrap 启动测试服务器（M28 适配：默认回环 + 不鉴权）。
+    async fn start_server_with_dht(
+        out_dir: tempfile::TempDir,
+        web_dir: tempfile::TempDir,
+        seeding: bool,
+        dht: Option<Vec<String>>,
+    ) -> TestServer {
+        start_server_with_options(out_dir, web_dir, seeding, SecurityConfig::default(), dht).await
+    }
+
+    /// 测试服务器公共实现：`security` 为 M29 鉴权配置，`dht` 为 M28 DHT bootstrap 配置。
+    async fn start_server_with_options(
+        out_dir: tempfile::TempDir,
+        web_dir: tempfile::TempDir,
+        seeding: bool,
+        security: SecurityConfig,
+        dht: Option<Vec<String>>,
+    ) -> TestServer {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
             .await
             .expect("绑定失败");
@@ -3799,7 +3907,9 @@ mod tests {
             None,
             btd_core::mse::EncryptionPolicy::Disabled,
             None,
+            dht,
         )
+        .await
         .expect("启动 Session 失败");
         let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
         let task = tokio::spawn(run_server(
@@ -5965,7 +6075,9 @@ mod tests {
             None,
             btd_core::mse::EncryptionPolicy::Disabled,
             None,
+            None,
         )
+        .await
         .expect("启动 Session 失败");
         let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
 
@@ -6222,7 +6334,9 @@ mod tests {
             None,
             btd_core::mse::EncryptionPolicy::Disabled,
             state_dir.map(Path::to_path_buf),
+            None,
         )
+        .await
         .expect("启动 Session 失败");
         let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
         let task = tokio::spawn(run_server(
@@ -7772,5 +7886,144 @@ mod tests {
         let body: serde_json::Value = response.json().await.expect("JSON 解析失败");
         assert_eq!(body["code"], "metadata_failed");
         server.stop().await;
+    }
+
+    /// 解析 serve CLI 参数并合并配置文件（M28 适配 DHT 选项测试用）。
+    fn resolve_serve_for_test(args: &[&str]) -> anyhow::Result<ResolvedServeArgs> {
+        use clap::{CommandFactory, FromArgMatches};
+        let matches = crate::Cli::command()
+            .try_get_matches_from(args)
+            .expect("CLI 解析失败");
+        let cli = crate::Cli::from_arg_matches(&matches).expect("构造 Cli 失败");
+        let crate::Command::Serve(serve_args) = cli.command else {
+            panic!("应为 serve 子命令");
+        };
+        let serve_matches = matches
+            .subcommand_matches("serve")
+            .expect("缺少 serve 子命令解析结果");
+        resolve_serve_args(&serve_args, serve_matches)
+    }
+
+    #[test]
+    fn resolve_serve_args_merges_dht_defaults_and_overrides() {
+        // 默认启用 DHT，使用默认 bootstrap 列表。
+        let resolved = resolve_serve_for_test(&["btd", "serve", "--out", "dl"]).expect("应成功");
+        assert_eq!(
+            resolved.dht,
+            Some(
+                DEFAULT_DHT_BOOTSTRAP
+                    .iter()
+                    .map(|item| (*item).to_string())
+                    .collect::<Vec<_>>()
+            )
+        );
+        // --no-dht 关闭 DHT。
+        let resolved =
+            resolve_serve_for_test(&["btd", "serve", "--out", "dl", "--no-dht"]).expect("应成功");
+        assert!(resolved.dht.is_none());
+        // --dht-bootstrap 替代默认列表。
+        let resolved = resolve_serve_for_test(&[
+            "btd",
+            "serve",
+            "--out",
+            "dl",
+            "--dht-bootstrap",
+            "127.0.0.1:7001",
+            "--dht-bootstrap",
+            "127.0.0.1:7002",
+        ])
+        .expect("应成功");
+        assert_eq!(
+            resolved.dht,
+            Some(vec![
+                "127.0.0.1:7001".to_string(),
+                "127.0.0.1:7002".to_string()
+            ])
+        );
+
+        // 配置文件：dht = false 关闭；显式 --dht-bootstrap 覆盖配置的关闭。
+        let dir = tempfile::tempdir().expect("创建临时目录失败");
+        let config_path = dir.path().join("serve.toml");
+        std::fs::write(&config_path, "out = \"dl\"\ndht = false\n").expect("写配置失败");
+        let config_str = config_path.to_str().expect("路径应为 UTF-8");
+        let resolved =
+            resolve_serve_for_test(&["btd", "serve", "--config", config_str]).expect("应成功");
+        assert!(resolved.dht.is_none(), "配置 dht = false 应关闭 DHT");
+        let resolved = resolve_serve_for_test(&[
+            "btd",
+            "serve",
+            "--config",
+            config_str,
+            "--dht-bootstrap",
+            "127.0.0.1:7003",
+        ])
+        .expect("应成功");
+        assert_eq!(resolved.dht, Some(vec!["127.0.0.1:7003".to_string()]));
+
+        // --no-dht 与 --dht-bootstrap 互斥（clap 用法错误）。
+        use clap::CommandFactory;
+        let matches = crate::Cli::command().try_get_matches_from([
+            "btd",
+            "serve",
+            "--out",
+            "dl",
+            "--no-dht",
+            "--dht-bootstrap",
+            "127.0.0.1:7004",
+        ]);
+        assert!(matches.is_err(), "--no-dht 与 --dht-bootstrap 应互斥");
+    }
+
+    #[tokio::test]
+    async fn add_torrent_by_magnet_link_uses_dht_when_no_tracker() {
+        // 本地 DHT 节点：把 mock 元数据对端登记为该 info_hash 的 peer（磁力链接无任何 tracker）。
+        let data = sample_data(20_000, 63);
+        let info_bytes = build_info_bytes("dht.bin", &data, 16384);
+        let info_hash: [u8; 20] = Sha1::digest(&info_bytes).into();
+        let hash_hex = crate::hex_lower(&info_hash);
+        let peer_addr = spawn_metadata_peer(info_bytes.clone(), info_hash).await;
+        let (peers_tx, _peers_rx) = mpsc::unbounded_channel::<Vec<SocketAddr>>();
+        let dht_cancel = CancellationToken::new();
+        let handle = btd_core::dht::spawn_dht(
+            btd_core::dht::DhtConfig::new(0),
+            info_hash,
+            peer_addr,
+            peers_tx,
+            dht_cancel.clone(),
+        )
+        .await
+        .expect("启动本地 DHT 节点失败");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let out_dir = tempfile::tempdir().expect("创建临时目录失败");
+        std::fs::write(out_dir.path().join("dht.bin"), &data).expect("写入失败");
+        let web_dir = tempfile::tempdir().expect("创建临时目录失败");
+        std::fs::write(web_dir.path().join("index.html"), "<html></html>").expect("写入失败");
+        let bootstrap = vec![format!("127.0.0.1:{}", handle.local_addr.port())];
+        let server = start_server_with_dht(out_dir, web_dir, true, Some(bootstrap)).await;
+        let client = reqwest::Client::new();
+
+        // 无 tr 的 magnet 链接：经 DHT bootstrap 节点发现 mock 元数据对端 → 获取 metadata → 添加。
+        let magnet = format!("magnet:?xt=urn:btih:{hash_hex}");
+        let response = client
+            .post(format!("{}/api/v1/torrents", server.base))
+            .json(&serde_json::json!({ "link": magnet }))
+            .send()
+            .await
+            .expect("请求失败");
+        assert_eq!(response.status(), 201);
+        let created: serde_json::Value = response.json().await.expect("JSON 解析失败");
+        assert_eq!(created["name"], "dht.bin");
+        assert_eq!(created["info_hash"], hash_hex.as_str());
+        let id = created["id"].as_u64().expect("应有 id");
+        assert_eq!(
+            wait_for_state(&client, &server.base, id, "seeding").await["state"],
+            "seeding"
+        );
+
+        server.stop().await;
+        dht_cancel.cancel();
+        let _ = handle.server.await;
+        let _ = handle.client.await;
     }
 }
