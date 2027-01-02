@@ -71,7 +71,7 @@
 | M9 | magnet（BEP 9/10） | 2–3 天 | 仅验收标准 |
 | M10 | DHT + UDP tracker + PEX | 4–6 天 | 仅验收标准 |
 
-> 实现状态（2027-01-01）：M0–M10 已全部实现并通过 v0.5 验收（`cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`、`web` 的 `vue-tsc --noEmit` + `npm run build`、ignored 的 rqbit 互通测试 6 项全部通过）；2027-01-01 M11（pause/resume）、M12（守护进程做种，含 `--no-seed`）、M13（文件选择/优先级/顺序下载）、M14（限速）已完成并通过验收（同上命令 + rqbit 互通 7 项；v0.6 进行中）；后续规划见 §9 路线图（v0.6–v1.0）。
+> 实现状态（2027-01-01）：M0–M10 已全部实现并通过 v0.5 验收（`cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`、`web` 的 `vue-tsc --noEmit` + `npm run build`、ignored 的 rqbit 互通测试 6 项全部通过）；2027-01-01 M11（pause/resume）、M12（守护进程做种，含 `--no-seed`）、M13（文件选择/优先级/顺序下载）、M14（限速）、M15（队列与并发上限）已完成并通过验收（同上命令 + rqbit 互通 7 项；v0.6 进行中）；后续规划见 §9 路线图（v0.6–v1.0）。
 
 估算假设：熟悉 Rust、每天 4–6 小时、含测试；仅作相对参考。
 
@@ -143,13 +143,13 @@ shoals/
 
 ### 3.5 守护进程与 HTTP API（M6）
 
-- 启动：`btd serve --port 3030 --listen-port 6881 --out <dir> [--no-seed] [--max-down <B/s>] [--max-up <B/s>]`：HTTP 默认只绑 `127.0.0.1`；同时托管 `web/dist`。`--listen-port`（默认 6881，`0` 随机）是共享 BT 监听（M12，绑 `0.0.0.0`）：单端口按对端握手 `info_hash` 路由到对应 torrent 的入站队列，未知/已释放的 `info_hash` 与非法握手立即关闭。`--no-seed` 关闭完成后做种（默认做种），完成后状态为 `done` 且入站连接关闭。`--max-down`/`--max-up` 为全局限速初值（M14，字节/秒，0 = 不限）。
+- 启动：`btd serve --port 3030 --listen-port 6881 --out <dir> [--no-seed] [--max-down <B/s>] [--max-up <B/s>] [--max-active-downloads N] [--max-active-seeds N]`：HTTP 默认只绑 `127.0.0.1`；同时托管 `web/dist`。`--listen-port`（默认 6881，`0` 随机）是共享 BT 监听（M12，绑 `0.0.0.0`）：单端口按对端握手 `info_hash` 路由到对应 torrent 的入站队列，未知/已释放的 `info_hash` 与非法握手立即关闭。`--no-seed` 关闭完成后做种（默认做种），完成后状态为 `done` 且入站连接关闭。`--max-down`/`--max-up` 为全局限速初值（M14，字节/秒，0 = 不限）。`--max-active-downloads`/`--max-active-seeds` 为队列并发上限初值（M15，0 = 不限）。
 - 端点（`/api/v1`）：
 
 | 方法与路径 | 作用 |
 |---|---|
-| `GET /api/v1/session` | 版本、默认下载目录与全局限速（M14 起含 `max_down_bps`/`max_up_bps`） |
-| `PATCH /api/v1/session` | 动态更新全局限速（M14）：JSON `{"max_down_bps": u64, "max_up_bps": u64}`；返回 SessionInfo |
+| `GET /api/v1/session` | 版本、默认下载目录、全局限速与队列并发上限（含 `max_down_bps`/`max_up_bps`/`max_active_downloads`/`max_active_seeds`） |
+| `PATCH /api/v1/session` | 动态更新会话设置（M14/M15）：字段均可选（缺省保持原值）；返回 SessionInfo |
 | `GET /api/v1/torrents` | torrent 摘要列表 |
 | `POST /api/v1/torrents` | 添加：multipart 上传 `.torrent`（≤ 10 MiB） |
 | `GET /api/v1/torrents/{id}` | 详情：状态、进度、速率、文件、peer 数、错误 |
@@ -163,7 +163,8 @@ shoals/
 - pause/resume（M11）：成功返回 200 + 详情 DTO；不存在 404；状态不合法（暂停 `done`/`error`、恢复非 `paused`）409 `invalid_state`（`seeding` 可暂停与恢复）；暂停中再次 pause 幂等成功；重启 serve 不保留 `paused`（M27 持久化）。
 - 文件选择/优先级（M13）：`files` 每项含 `priority`（`skip`/`normal`/`high`，默认 `normal`）。`PATCH /api/v1/torrents/{id}/files` 的 `priorities` 长度必须等于文件数且至少一个非 `skip`（否则 400 `invalid_request`）；不存在 404；`error` 状态 409 `invalid_state`；`paused` 只保存待恢复生效，其余状态取消当前任务后以新选择重启（重校验 needed piece，状态回到 `verifying`）。跨文件边界规则与进度口径见 §6 M13 任务单：`progress` 以 needed piece 覆盖字节数（`Progress::target_bytes`）为分母，`total_bytes` 仍为 torrent 总长度。
 - 限速（M14）：令牌桶（字节/秒，`0` = 不限）；每 torrent 桶（详情 `max_down_bps`/`max_up_bps`，0 = 不单独限制）+ 全局限速桶（SessionInfo 字段）两级同时生效，有效速率取较慢者。下载在出站 peer 读到 `Piece` 块后按块字节数申请配额，上传在入站做种发出 `Piece` 前申请（跨连接/跨 torrent 聚合）；`PATCH /api/v1/session` 与 `PATCH /api/v1/torrents/{id}/limits` 动态改速率，不重启任务、不改变状态、不新增 SSE 事件；非法 JSON/负数 400，不存在 404。
-- 做种（M12）：serve 默认所有 torrent 以 `seed_after_complete` 运行，下载/校验完成即进入 `seeding` 并保持做种（入站连接经共享监听路由）；暂停/删除时注销路由并断开入站连接，恢复时重新注册；`up_bps` 由入站上传字节驱动。`--no-seed` 时 `seed_after_complete = false`：完成后进入 `done`（仍广播 `completed`），入站连接关闭，`done` 不可暂停/恢复。
+- 限速（M14）：令牌桶（字节/秒，`0` = 不限）；每 torrent 桶（详情 `max_down_bps`/`max_up_bps`，0 = 不单独限制）+ 全局限速桶（SessionInfo 字段）两级同时生效，有效速率取较慢者。下载在出站 peer 读到 `Piece` 块后按块字节数申请配额，上传在入站做种发出 `Piece` 前申请（跨连接/跨 torrent 聚合）；`PATCH /api/v1/session` 与 `PATCH /api/v1/torrents/{id}/limits` 动态改速率，不重启任务、不改变状态、不新增 SSE 事件；非法 JSON/负数 400，不存在 404。
+- 队列与并发上限（M15）：下载槽 = 处于校验/下载且未完成过的任务；做种槽 = 做种中或已完成任务重校验中。添加/恢复/选择变更时槽位已满 → `queued`（不启动引擎、不注册入站路由）；槽位释放（完成、暂停、删除、出错、调大上限）后按 id 升序自动提升，1 Hz ticker 兜底；下载完成时做种槽满且开启做种 → 取消引擎、标记已完成并 `queued` 等待做种槽（`completed` 在真正进入 seeding 时广播）；`queued` 可 pause，`resume` 遇满槽重新 `queued`。`PATCH /api/v1/session` 的队列字段可动态调整并立即重排。
 - 事件：1 Hz `snapshot`（全部摘要）+ 状态变化即时事件（added/completed/error/removed/paused/resumed）；断线重连；失败回退轮询。
 - DTO 摘要：`{id: u64, name, info_hash(hex), state, total_bytes, downloaded_bytes, progress, down_bps, up_bps, peers, error}`；`state`：`queued | verifying | downloading | paused | seeding | done | error`（`paused` M11、`seeding` M12 加入；serve 下载完成进入 `seeding`，`done` 保留定义但正常不再进入）。详情另含 `files[{path, length, priority}]`（`priority` M13 加入）与 `max_down_bps`/`max_up_bps`（M14 加入，每 torrent 限速）。
 - 并发：`Session` 持有 `HashMap<u64, Arc<TorrentHandle>>`；API 处理经 mpsc 发命令给 Session；SSE 用 `broadcast`；快照用原子计数。Ctrl-C 统一取消。
@@ -576,6 +577,20 @@ Have: 0-1
   - serve：GET session 含全局速率；PATCH session 动态更新；详情含每 torrent 速率；PATCH limits 校验、动态更新且不改变状态；CLI `--help` 列出新参数。
 - 验收命令：`cargo fmt --all --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo test --workspace`；`cd web && npm ci && npm run typecheck && npm run build`；`cargo test -p btd --test rqbit_interop -- --ignored --test-threads=1`。
 
+### M15 任务单：队列与并发上限（v0.6）
+
+- 范围：`btd serve` 的 Session 级并发上限：`--max-active-downloads`（同时处于校验/下载且未完成过的任务数）与 `--max-active-seeds`（同时做种中或已完成任务重校验中的任务数），默认 0 = 不限；可通过 `PATCH /api/v1/session` 动态修改并立即重排。`btd download` 为单任务不涉及。
+- API / DTO：`SessionInfo` 追加 `max_active_downloads`、`max_active_seeds`；`PATCH /api/v1/session` 请求字段全部可选（`max_down_bps`/`max_up_bps`/`max_active_downloads`/`max_active_seeds`，缺省保持原值），非法/负数 400，返回更新后的 SessionInfo。
+- 队列语义：
+  - 添加 / 恢复（paused）/ 选择变更（M13 重启）时若所需槽位已满：任务进入 `queued`——不启动引擎、不注册入站路由、不占槽位，保留元数据/选择/限速/完成标记。
+  - 槽位释放（任务完成进入 seeding、暂停、删除、出错、选择变更释放旧槽、并发上限调大）后按 id 升序自动提升 `queued` 任务并立即重排；1 Hz ticker 兜底重排。
+  - 下载完成（ticker 检测）时：做种槽可用 → `seeding` 并广播 `completed`；做种槽已满且开启做种 → 取消引擎（保留数据）、标记已完成、状态 `queued`，等待做种槽释放后重校验并进入 seeding（`completed` 在真正进入 seeding 时广播）；`--no-seed` 不占做种槽，完成后直接 `done`。
+  - 已完成任务（曾进入 seeding 或被排入做种队列）重校验期间占做种槽而非下载槽；选择变更后重置为未完成（需要下载槽）。
+  - `queued` 可 pause（转 `paused`，不启动引擎）；`resume` 时槽位不足则重新进入 `queued`；删除 `queued` 任务直接移除并提升后续。
+- Web：全局设置面板增加「最大同时下载」「最大同时做种」输入（0 = 不限），与限速一起 PATCH `/api/v1/session`；`queued` 状态沿用现有「排队中」标签与按钮逻辑。
+- 测试（serve 集成）：下载槽 =1 时后续任务 queued，任务完成/暂停/删除释放槽位后自动提升进入 seeding；做种槽 =1 时第二个完成任务排队做种、暂停/删除做种者后提升、恢复已暂停做种者遇满槽重新 queued、调大上限立即提升；PATCH session 部分更新与校验；默认 0=不限全部既有测试不回归。
+- 验收命令：`cargo fmt --all --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo test --workspace`；`cd web && npm ci && npm run typecheck && npm run build`；`cargo test -p btd --test rqbit_interop -- --ignored --test-threads=1`。
+
 ## 7. 主要风险
 
 - `info_hash` 取错字节 → M1 固定向量 + 独立实现交叉核对。
@@ -626,7 +641,7 @@ Have: 0-1
 - **M14 限速**（2–3 天，2027-01-01 已完成）
   - 范围：令牌桶限速（全局 + 每 torrent × 上行/下行），出站 peer 下载与入站上传统一计费；CLI `--max-down`/`--max-up`、API 动态修改、Web 设置。
   - 验收：本地吞吐在目标容差内（±15%）；做种上传同样受限；动态调整即时生效；不限速时无回归。
-- **M15 队列与并发上限**（2–3 天）
+- **M15 队列与并发上限**（2–3 天，2027-01-01 已完成）
   - 范围：Session 级最大同时下载/做种数（`--max-active-downloads`/`--max-active-seeds`），超出进入 `queued`；任务完成/暂停/删除后自动提升下一个；API/Web 可调；与 `paused` 交互明确定义。
   - 验收：N+1 个任务时第 N+1 个 `queued`，释放后自动开始；并发上限单测；重启不保留（M27 持久化）。
 - **M16 多 tracker tier（BEP 12）**（2–3 天）

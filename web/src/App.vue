@@ -9,7 +9,7 @@ import {
   pauseTorrent,
   resumeTorrent,
   subscribeEvents,
-  updateSessionLimits,
+  updateSessionSettings,
   type ConnectionState,
   type TorrentSummary,
 } from './api'
@@ -26,10 +26,12 @@ const dragging = ref(false)
 /** 当前详情页的 torrent id（由 hash 路由 `#/torrent/<id>` 决定；null 表示列表页）。 */
 const routeId = ref<number | null>(readRouteId())
 const fileInput = ref<HTMLInputElement | null>(null)
-/** 全局限速设置面板（M14）：输入单位 KB/s，0 = 不限。 */
+/** 全局设置面板（M14 限速 + M15 队列并发上限）：0 = 不限；限速输入单位 KB/s。 */
 const showSettings = ref(false)
 const limitDownKbps = ref(0)
 const limitUpKbps = ref(0)
+const limitDownloads = ref(0)
+const limitSeeds = ref(0)
 const savingLimits = ref(false)
 const limitsError = ref<string | null>(null)
 
@@ -183,26 +185,45 @@ function kbpsToBps(value: number): number {
   return Number.isFinite(value) ? Math.max(0, Math.round(value * 1024)) : 0
 }
 
-/** 切换顶栏的全局限速设置面板。 */
+/** 并发数量输入 → 非负整数（非法/负数按 0 = 不限处理）。 */
+function countToU64(value: number): number {
+  return Number.isFinite(value) ? Math.max(0, Math.floor(value)) : 0
+}
+
+/** 切换顶栏的全局设置面板。 */
 function toggleSettings(): void {
   showSettings.value = !showSettings.value
   limitsError.value = null
 }
 
-/** 保存全局限速（PATCH /api/v1/session，立即生效）。 */
-async function saveGlobalLimits(): Promise<void> {
+/** 把会话信息同步到全局设置表单。 */
+function applySessionInfo(info: {
+  max_down_bps: number
+  max_up_bps: number
+  max_active_downloads: number
+  max_active_seeds: number
+}): void {
+  limitDownKbps.value = info.max_down_bps / 1024
+  limitUpKbps.value = info.max_up_bps / 1024
+  limitDownloads.value = info.max_active_downloads
+  limitSeeds.value = info.max_active_seeds
+}
+
+/** 保存全局设置（限速 + 队列并发上限；PATCH /api/v1/session，立即生效）。 */
+async function saveSessionSettings(): Promise<void> {
   savingLimits.value = true
   limitsError.value = null
   try {
-    const info = await updateSessionLimits(
-      kbpsToBps(limitDownKbps.value),
-      kbpsToBps(limitUpKbps.value),
-    )
-    limitDownKbps.value = info.max_down_bps / 1024
-    limitUpKbps.value = info.max_up_bps / 1024
+    const info = await updateSessionSettings({
+      max_down_bps: kbpsToBps(limitDownKbps.value),
+      max_up_bps: kbpsToBps(limitUpKbps.value),
+      max_active_downloads: countToU64(limitDownloads.value),
+      max_active_seeds: countToU64(limitSeeds.value),
+    })
+    applySessionInfo(info)
     showSettings.value = false
   } catch (err) {
-    limitsError.value = err instanceof ApiError ? err.message : '保存限速失败'
+    limitsError.value = err instanceof ApiError ? err.message : '保存设置失败'
   } finally {
     savingLimits.value = false
   }
@@ -236,11 +257,10 @@ onMounted(() => {
   void refreshList().finally(() => {
     loading.value = false
   })
-  // 读取全局限速初值（失败时不阻塞页面，保存时会再次校验）。
+  // 读取全局设置初值（失败时不阻塞页面，保存时会再次校验）。
   void getSession()
     .then((info) => {
-      limitDownKbps.value = info.max_down_bps / 1024
-      limitUpKbps.value = info.max_up_bps / 1024
+      applySessionInfo(info)
     })
     .catch(() => {})
 })
@@ -261,7 +281,7 @@ onBeforeUnmount(() => {
         <span v-if="connection !== 'connected'" class="conn conn-off">
           {{ connection === 'connecting' ? '正在连接后端…' : '连接已断开，正在重连…' }}
         </span>
-        <button class="btn ghost" @click="toggleSettings">限速设置</button>
+        <button class="btn ghost" @click="toggleSettings">全局设置</button>
         <button class="btn primary" :disabled="uploading" @click="chooseFile">
           {{ uploading ? '上传中…' : '添加 Torrent' }}
         </button>
@@ -284,19 +304,27 @@ onBeforeUnmount(() => {
       <button class="btn ghost small" @click="errorBanner = null">关闭</button>
     </div>
     <div v-if="showSettings" class="settings-panel">
-      <strong>全局限速</strong>
+      <strong>全局设置</strong>
       <label>
-        下载
+        下载限速
         <input v-model.number="limitDownKbps" type="number" min="0" step="any" />
         KB/s
       </label>
       <label>
-        上传
+        上传限速
         <input v-model.number="limitUpKbps" type="number" min="0" step="any" />
         KB/s
       </label>
+      <label>
+        最大同时下载
+        <input v-model.number="limitDownloads" type="number" min="0" step="1" />
+      </label>
+      <label>
+        最大同时做种
+        <input v-model.number="limitSeeds" type="number" min="0" step="1" />
+      </label>
       <span class="muted">0 = 不限</span>
-      <button class="btn primary small" :disabled="savingLimits" @click="saveGlobalLimits">
+      <button class="btn primary small" :disabled="savingLimits" @click="saveSessionSettings">
         {{ savingLimits ? '保存中…' : '保存' }}
       </button>
       <button class="btn ghost small" @click="showSettings = false">取消</button>

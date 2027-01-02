@@ -87,6 +87,12 @@ pub(crate) struct ServeArgs {
     /// 全局上传限速（字节/秒；0 = 不限）
     #[arg(long, default_value_t = 0)]
     pub(crate) max_up: u64,
+    /// 最大同时下载任务数（校验中/下载中；0 = 不限；M15）
+    #[arg(long, default_value_t = 0)]
+    pub(crate) max_active_downloads: u64,
+    /// 最大同时做种任务数（含已完成任务重校验中；0 = 不限；M15）
+    #[arg(long, default_value_t = 0)]
+    pub(crate) max_active_seeds: u64,
     /// 默认下载目录（相对路径的文件下载到此目录；不存在时在添加 torrent 时创建）
     #[arg(long)]
     pub(crate) out: PathBuf,
@@ -117,6 +123,8 @@ pub(crate) fn cmd_serve(args: &ServeArgs) -> anyhow::Result<()> {
             !args.no_seed,
             args.max_down,
             args.max_up,
+            args.max_active_downloads,
+            args.max_active_seeds,
         )?;
         run_server(listener, session, PathBuf::from(WEB_DIST_DIR), async {
             let _ = tokio::signal::ctrl_c().await;
@@ -274,6 +282,10 @@ struct SessionInfo {
     max_down_bps: u64,
     /// 全局上传限速（字节/秒；0 = 不限）。
     max_up_bps: u64,
+    /// 最大同时下载任务数（校验中/下载中；0 = 不限；M15）。
+    max_active_downloads: u64,
+    /// 最大同时做种任务数（含已完成任务重校验中；0 = 不限；M15）。
+    max_active_seeds: u64,
 }
 
 /// 单个 torrent 的共享句柄（Session 与后台下载任务共同持有）。
@@ -324,14 +336,14 @@ impl TorrentHandle {
         self.state.store(state as u8, Ordering::Relaxed);
     }
 
-    /// 仅当当前状态不是 `paused` 时切换到 `state`；返回是否切换成功。
+    /// 仅当当前状态不是受保护的 `paused`/`queued` 时切换到 `state`；返回是否切换成功。
     ///
-    /// 暂停由 Session actor 写入 `paused` 并取消任务；旧任务退出时仍可能走到完成/失败分支。
-    /// `paused` 是受保护状态：旧任务不得覆盖它，恢复时会用新任务重新得出结果。
-    fn set_state_unless_paused(&self, state: TorrentState) -> bool {
+    /// 暂停/排队由 Session actor 写入 `paused`/`queued` 并取消任务；旧任务退出时仍可能走到
+    /// 完成/失败分支。这两个状态受保护：旧任务不得覆盖它们，恢复/提升时会用新任务重新得出结果。
+    fn set_state_unless_paused_or_queued(&self, state: TorrentState) -> bool {
         let mut current = self.state.load(Ordering::Relaxed);
         loop {
-            if current == TorrentState::Paused as u8 {
+            if current == TorrentState::Paused as u8 || current == TorrentState::Queued as u8 {
                 return false;
             }
             match self.state.compare_exchange_weak(
@@ -346,7 +358,7 @@ impl TorrentHandle {
         }
     }
 
-    /// 下载流程自然结束时切换到 `done`；暂停或已进入 `seeding` 时不覆盖并返回 false。
+    /// 下载流程自然结束时切换到 `done`；暂停、排队等待或已进入 `seeding` 时不覆盖并返回 false。
     ///
     /// serve（M12 起）始终以 `seed_after_complete` 运行：下载完成由 ticker 检测并进入
     /// `seeding`，引擎正常不会以 `Ok` 返回；这里只兜底非做种完成路径。
@@ -355,7 +367,8 @@ impl TorrentHandle {
         loop {
             if matches!(
                 TorrentState::from_u8(current),
-                TorrentState::Paused
+                TorrentState::Queued
+                    | TorrentState::Paused
                     | TorrentState::Seeding
                     | TorrentState::Done
                     | TorrentState::Error
@@ -403,7 +416,7 @@ impl TorrentHandle {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             *guard = Some(message);
         }
-        if self.set_state_unless_paused(TorrentState::Error) {
+        if self.set_state_unless_paused_or_queued(TorrentState::Error) {
             true
         } else {
             // 暂停与失败竞态：丢弃失败信息，恢复后重试。
@@ -608,6 +621,10 @@ enum SessionCommand {
         max_up_bps: u64,
         reply: oneshot::Sender<Result<TorrentDetail, LimitsError>>,
     },
+    /// 重新计算并提升可运行的 queued 条目（M15；并发上限更新后调用）。
+    Reschedule {
+        reply: oneshot::Sender<()>,
+    },
     List {
         reply: oneshot::Sender<Vec<TorrentSummary>>,
     },
@@ -722,6 +739,157 @@ async fn dispatch_inbound(stream: TcpStream, addr: SocketAddr, router: InboundRo
     }
 }
 
+/// 会话级队列并发上限（M15）：0 = 不限。
+#[derive(Debug)]
+struct QueueLimits {
+    max_active_downloads: AtomicU64,
+    max_active_seeds: AtomicU64,
+}
+
+impl QueueLimits {
+    fn new(max_active_downloads: u64, max_active_seeds: u64) -> Self {
+        Self {
+            max_active_downloads: AtomicU64::new(max_active_downloads),
+            max_active_seeds: AtomicU64::new(max_active_seeds),
+        }
+    }
+
+    fn max_active_downloads(&self) -> u64 {
+        self.max_active_downloads.load(Ordering::Relaxed)
+    }
+
+    fn max_active_seeds(&self) -> u64 {
+        self.max_active_seeds.load(Ordering::Relaxed)
+    }
+
+    fn set(&self, max_active_downloads: Option<u64>, max_active_seeds: Option<u64>) {
+        if let Some(value) = max_active_downloads {
+            self.max_active_downloads.store(value, Ordering::Relaxed);
+        }
+        if let Some(value) = max_active_seeds {
+            self.max_active_seeds.store(value, Ordering::Relaxed);
+        }
+    }
+}
+
+/// 当前占用的并发槽位（M15）。
+///
+/// - 下载槽：处于 `verifying`/`downloading` 且未完成过的任务；
+/// - 做种槽：`seeding`，或已完成任务（`entry.completed`）在重校验期间占用的槽位。
+#[derive(Debug, Default, Clone, Copy)]
+struct SlotUsage {
+    downloads: u64,
+    seeds: u64,
+}
+
+/// 计算除 `skip_id` 之外各条目的槽位占用。
+fn current_slot_usage(entries: &BTreeMap<u64, Entry>, skip_id: Option<u64>) -> SlotUsage {
+    let mut usage = SlotUsage::default();
+    for (id, entry) in entries {
+        if Some(*id) == skip_id {
+            continue;
+        }
+        match entry.handle.state() {
+            TorrentState::Verifying | TorrentState::Downloading => {
+                if entry.completed {
+                    usage.seeds += 1;
+                } else {
+                    usage.downloads += 1;
+                }
+            }
+            TorrentState::Seeding => usage.seeds += 1,
+            _ => {}
+        }
+    }
+    usage
+}
+
+/// 给定任务类型（已完成 → 需要做种槽，否则需要下载槽）下是否还有空槽位。
+fn slot_available(completed: bool, usage: SlotUsage, limits: &QueueLimits) -> bool {
+    if completed {
+        let max = limits.max_active_seeds();
+        max == 0 || usage.seeds < max
+    } else {
+        let max = limits.max_active_downloads();
+        max == 0 || usage.downloads < max
+    }
+}
+
+/// 为条目启动后台任务（M15 统一入口：重置取消令牌、状态、入站队列与速度统计）。
+///
+/// 调用方必须已确认槽位可用（见 [`slot_available`]）。
+fn start_entry_task(
+    entry: &mut Entry,
+    router: &InboundRouter,
+    events: &broadcast::Sender<SessionEvent>,
+    bt_port: u16,
+) {
+    entry.cancel = CancellationToken::new();
+    entry.handle.set_state(TorrentState::Verifying);
+    let (inbound_tx, inbound_rx) = mpsc::unbounded_channel::<(TcpStream, SocketAddr)>();
+    router.register(entry.metainfo.info_hash, inbound_tx);
+    entry.join = Some(spawn_torrent(
+        &entry.handle,
+        &entry.metainfo,
+        &entry.config,
+        &entry.cancel,
+        events,
+        inbound_rx,
+        bt_port,
+    ));
+    entry.handle.down_bps.store(0, Ordering::Relaxed);
+    entry.handle.up_bps.store(0, Ordering::Relaxed);
+    entry.last_bytes = entry.handle.downloaded_bytes();
+    entry.last_uploaded = entry.handle.uploaded_bytes();
+    entry.last_instant = Instant::now();
+}
+
+/// 尝试启动一个 `queued` 条目；槽位不足时保持 `queued` 并返回 false。
+fn try_start_entry(
+    entry: &mut Entry,
+    usage: SlotUsage,
+    limits: &QueueLimits,
+    router: &InboundRouter,
+    events: &broadcast::Sender<SessionEvent>,
+    bt_port: u16,
+) -> bool {
+    if entry.join.is_some() || entry.handle.state() != TorrentState::Queued {
+        return false;
+    }
+    if !slot_available(entry.completed, usage, limits) {
+        return false;
+    }
+    start_entry_task(entry, router, events, bt_port);
+    tracing::info!(
+        id = entry.handle.id,
+        info_hash = %entry.handle.info_hash,
+        completed = entry.completed,
+        "queued torrent 开始运行"
+    );
+    true
+}
+
+/// 按 id 升序尽可能提升 `queued` 的条目（M15）；每启动一个后重新计算槽位占用。
+fn promote_queued(
+    entries: &mut BTreeMap<u64, Entry>,
+    limits: &QueueLimits,
+    router: &InboundRouter,
+    events: &broadcast::Sender<SessionEvent>,
+    bt_port: u16,
+) {
+    let ids: Vec<u64> = entries
+        .iter()
+        .filter(|(_, entry)| entry.handle.state() == TorrentState::Queued && entry.join.is_none())
+        .map(|(id, _)| *id)
+        .collect();
+    for id in ids {
+        let usage = current_slot_usage(entries, Some(id));
+        if let Some(entry) = entries.get_mut(&id) {
+            try_start_entry(entry, usage, limits, router, events, bt_port);
+        }
+    }
+}
+
 /// 会话入口（可 Clone 共享）：向 actor 任务发命令、订阅事件广播。
 #[derive(Clone)]
 struct Session {
@@ -731,6 +899,8 @@ struct Session {
     /// 全局下载/上传限速桶（M14；跨全部 torrent 共享，可动态改速率）。
     global_down: Arc<RateLimiter>,
     global_up: Arc<RateLimiter>,
+    /// 会话级队列并发上限（M15；与 actor 共享）。
+    queue_limits: Arc<QueueLimits>,
     /// 共享 BT 监听的关闭令牌与任务句柄（关闭时等待监听退出，释放端口）。
     bt_cancel: CancellationToken,
     bt_task: Arc<Mutex<Option<JoinHandle<()>>>>,
@@ -748,8 +918,10 @@ struct Entry {
     upload_limit: Arc<RateLimiter>,
     /// 当前后台任务的取消令牌（恢复时换成新的）。
     cancel: CancellationToken,
-    /// 当前后台任务句柄；暂停并等待结束后为 None。
+    /// 当前后台任务句柄；暂停、排队并等待结束后为 None。
     join: Option<JoinHandle<()>>,
+    /// 是否已完成过下载（M15）：已完成任务重校验/做种占做种槽，否则占下载槽。
+    completed: bool,
     /// 上次计算速度时的已校验字节数。
     last_bytes: u64,
     /// 上次计算速度时的已上传字节数。
@@ -764,12 +936,15 @@ impl Session {
     /// `bt_listener` 已绑定；其端口用于向 tracker 通告并转发给各引擎。
     /// `seeding` 为 false 时（`--no-seed`）任务完成后停在 `done` 并停止做种。
     /// `max_down_bps`/`max_up_bps` 为全局限速初值（字节/秒；0 = 不限）。
+    /// `max_active_downloads`/`max_active_seeds` 为队列并发上限初值（0 = 不限；M15）。
     fn start(
         default_out_dir: PathBuf,
         bt_listener: TcpListener,
         seeding: bool,
         max_down_bps: u64,
         max_up_bps: u64,
+        max_active_downloads: u64,
+        max_active_seeds: u64,
     ) -> anyhow::Result<Self> {
         let bt_port = bt_listener
             .local_addr()
@@ -781,6 +956,7 @@ impl Session {
         let router = InboundRouter::new();
         let global_down = Arc::new(RateLimiter::new(max_down_bps));
         let global_up = Arc::new(RateLimiter::new(max_up_bps));
+        let queue_limits = Arc::new(QueueLimits::new(max_active_downloads, max_active_seeds));
         let bt_cancel = CancellationToken::new();
         let bt_task = tokio::spawn(run_bt_listener(
             bt_listener,
@@ -796,6 +972,7 @@ impl Session {
             seeding,
             Arc::clone(&global_down),
             Arc::clone(&global_up),
+            Arc::clone(&queue_limits),
         ));
         Ok(Self {
             cmd_tx,
@@ -803,25 +980,41 @@ impl Session {
             default_out_dir,
             global_down,
             global_up,
+            queue_limits,
             bt_cancel,
             bt_task: Arc::new(Mutex::new(Some(bt_task))),
         })
     }
 
-    /// 当前会话信息（版本、默认目录与全局限速）。
+    /// 当前会话信息（版本、默认目录、全局限速与队列并发上限）。
     fn info(&self) -> SessionInfo {
         SessionInfo {
             version: env!("CARGO_PKG_VERSION"),
             default_out_dir: self.default_out_dir.display().to_string(),
             max_down_bps: self.global_down.rate(),
             max_up_bps: self.global_up.rate(),
+            max_active_downloads: self.queue_limits.max_active_downloads(),
+            max_active_seeds: self.queue_limits.max_active_seeds(),
         }
     }
 
-    /// 动态更新全局限速（M14；字节/秒，0 = 不限）。
-    fn set_global_limits(&self, max_down_bps: u64, max_up_bps: u64) {
-        self.global_down.set_rate(max_down_bps);
-        self.global_up.set_rate(max_up_bps);
+    /// 动态更新队列并发上限（M15）并让 actor 立即重排 queued 任务。
+    async fn set_queue_limits(
+        &self,
+        max_active_downloads: Option<u64>,
+        max_active_seeds: Option<u64>,
+    ) {
+        self.queue_limits
+            .set(max_active_downloads, max_active_seeds);
+        let (reply, rx) = oneshot::channel();
+        if self
+            .cmd_tx
+            .send(SessionCommand::Reschedule { reply })
+            .await
+            .is_ok()
+        {
+            let _ = rx.await;
+        }
     }
 
     /// 订阅会话事件（SSE 使用）。
@@ -998,6 +1191,7 @@ async fn session_actor(
     seeding: bool,
     global_download: Arc<RateLimiter>,
     global_upload: Arc<RateLimiter>,
+    queue_limits: Arc<QueueLimits>,
 ) {
     let mut entries: BTreeMap<u64, Entry> = BTreeMap::new();
     let mut next_id: u64 = 1;
@@ -1042,15 +1236,6 @@ async fn session_actor(
                             },
                             ..EngineConfig::default()
                         };
-                        let cancel = CancellationToken::new();
-                        // 共享监听按 info_hash 把入站连接路由到该 torrent 的入站队列。
-                        let (inbound_tx, inbound_rx) =
-                            mpsc::unbounded_channel::<(TcpStream, SocketAddr)>();
-                        router.register(metainfo.info_hash, inbound_tx);
-                        let join = spawn_torrent(
-                            &handle, &metainfo, &config, &cancel, &events, inbound_rx, bt_port,
-                        );
-                        let summary = handle.summary();
                         entries.insert(
                             id,
                             Entry {
@@ -1059,14 +1244,24 @@ async fn session_actor(
                                 config,
                                 download_limit,
                                 upload_limit,
-                                cancel,
-                                join: Some(join),
+                                cancel: CancellationToken::new(),
+                                join: None,
+                                completed: false,
                                 last_bytes: 0,
                                 last_uploaded: 0,
                                 last_instant: Instant::now(),
                             },
                         );
-                        tracing::info!(id, info_hash = %info_hash, "torrent 已添加");
+                        // M15：槽位可用才立即启动，否则保持 queued 等待调度。
+                        let usage = current_slot_usage(&entries, Some(id));
+                        let summary = if let Some(entry) = entries.get_mut(&id) {
+                            try_start_entry(entry, usage, &queue_limits, &router, &events, bt_port);
+                            entry.handle.summary()
+                        } else {
+                            let _ = reply.send(Err(AddError::Closed));
+                            continue;
+                        };
+                        tracing::info!(id, info_hash = %info_hash, state = summary.state, "torrent 已添加");
                         let _ = events.send(SessionEvent::json("added", &summary));
                         let _ = reply.send(Ok(summary));
                     }
@@ -1086,6 +1281,7 @@ async fn session_actor(
                         tracing::info!(id, info_hash = %entry.handle.info_hash, "torrent 已移除");
                         let _ = events.send(SessionEvent::json("removed", &serde_json::json!({ "id": id })));
                         let _ = reply.send(Ok(()));
+                        promote_queued(&mut entries, &queue_limits, &router, &events, bt_port);
                     }
                     SessionCommand::Pause { id, reply } => {
                         let Some(entry) = entries.get_mut(&id) else {
@@ -1124,48 +1320,48 @@ async fn session_actor(
                                 let _ = reply.send(Ok(entry.handle.detail()));
                             }
                         }
+                        promote_queued(&mut entries, &queue_limits, &router, &events, bt_port);
                     }
                     SessionCommand::Resume { id, reply } => {
-                        let Some(entry) = entries.get_mut(&id) else {
+                        let Some(state) = entries.get(&id).map(|entry| entry.handle.state())
+                        else {
                             let _ = reply.send(Err(ControlError::NotFound));
                             continue;
                         };
-                        let state = entry.handle.state();
                         if state != TorrentState::Paused {
                             let _ = reply.send(Err(ControlError::InvalidState(state)));
                             continue;
                         }
-                        // 换新的取消令牌并重新启动任务（重校验已有数据）；入站队列也换新的并重新注册。
-                        entry.cancel = CancellationToken::new();
-                        entry.handle.set_state(TorrentState::Verifying);
-                        let (inbound_tx, inbound_rx) =
-                            mpsc::unbounded_channel::<(TcpStream, SocketAddr)>();
-                        router.register(entry.metainfo.info_hash, inbound_tx);
-                        entry.join = Some(spawn_torrent(
-                            &entry.handle,
-                            &entry.metainfo,
-                            &entry.config,
-                            &entry.cancel,
-                            &events,
-                            inbound_rx,
-                            bt_port,
-                        ));
-                        entry.handle.down_bps.store(0, Ordering::Relaxed);
-                        entry.handle.up_bps.store(0, Ordering::Relaxed);
-                        entry.last_bytes = entry.handle.downloaded_bytes();
-                        entry.last_uploaded = entry.handle.uploaded_bytes();
-                        entry.last_instant = Instant::now();
-                        tracing::info!(id, info_hash = %entry.handle.info_hash, "torrent 已恢复");
+                        let usage = current_slot_usage(&entries, Some(id));
+                        let Some(entry) = entries.get_mut(&id) else {
+                            let _ = reply.send(Err(ControlError::NotFound));
+                            continue;
+                        };
+                        if slot_available(entry.completed, usage, &queue_limits) {
+                            start_entry_task(entry, &router, &events, bt_port);
+                            tracing::info!(id, info_hash = %entry.handle.info_hash, "torrent 已恢复");
+                        } else {
+                            // 槽位已满（M15）：转为 queued，等待槽位释放后提升。
+                            entry.handle.set_state(TorrentState::Queued);
+                            tracing::info!(
+                                id,
+                                info_hash = %entry.handle.info_hash,
+                                completed = entry.completed,
+                                "torrent 已恢复但进入排队"
+                            );
+                        }
                         let summary = entry.handle.summary();
                         let _ = events.send(SessionEvent::json("resumed", &summary));
                         let _ = reply.send(Ok(entry.handle.detail()));
                     }
                     SessionCommand::SetFilePriorities { id, priorities, reply } => {
-                        let Some(entry) = entries.get_mut(&id) else {
+                        let Some((expected, state)) = entries
+                            .get(&id)
+                            .map(|entry| (entry.metainfo.files.len(), entry.handle.state()))
+                        else {
                             let _ = reply.send(Err(SelectionError::NotFound));
                             continue;
                         };
-                        let expected = entry.metainfo.files.len();
                         if priorities.len() != expected {
                             let _ = reply.send(Err(SelectionError::Invalid(format!(
                                 "priorities 长度 {} 与文件数 {expected} 不符",
@@ -1179,50 +1375,64 @@ async fn session_actor(
                             )));
                             continue;
                         }
-                        let state = entry.handle.state();
                         if state == TorrentState::Error {
                             let _ = reply.send(Err(SelectionError::InvalidState(state)));
                             continue;
                         }
-                        // 保存新选择：更新引擎配置（恢复/重启使用）与句柄（详情 DTO 展示）。
-                        entry.config.file_priorities = priorities.clone();
-                        entry.handle.set_file_priorities(priorities);
                         if state == TorrentState::Paused {
                             // 暂停中只保存，恢复时生效。
-                            let _ = reply.send(Ok(entry.handle.detail()));
+                            if let Some(entry) = entries.get_mut(&id) {
+                                entry.config.file_priorities = priorities.clone();
+                                entry.handle.set_file_priorities(priorities);
+                                let _ = reply.send(Ok(entry.handle.detail()));
+                            }
                             continue;
                         }
-                        // 取消当前任务后以新选择重新启动（重校验 needed piece）。
-                        router.unregister(&entry.metainfo.info_hash);
-                        entry.cancel.cancel();
-                        if let Some(join) = entry.join.take() {
+                        // 取消当前任务（保留已落盘数据），并把任务放回 queued 再按槽位重新启动或排队。
+                        let old_join = if let Some(entry) = entries.get_mut(&id) {
+                            entry.config.file_priorities = priorities.clone();
+                            entry.handle.set_file_priorities(priorities);
+                            // 选择变更后需要重校验 needed piece：重置完成标记（占下载槽）。
+                            entry.completed = false;
+                            router.unregister(&entry.metainfo.info_hash);
+                            entry.cancel.cancel();
+                            entry.handle.set_state(TorrentState::Queued);
+                            entry.handle.down_bps.store(0, Ordering::Relaxed);
+                            entry.handle.up_bps.store(0, Ordering::Relaxed);
+                            entry.last_bytes = entry.handle.downloaded_bytes();
+                            entry.last_uploaded = entry.handle.uploaded_bytes();
+                            entry.last_instant = Instant::now();
+                            entry.join.take()
+                        } else {
+                            let _ = reply.send(Err(SelectionError::NotFound));
+                            continue;
+                        };
+                        if let Some(join) = old_join {
                             let _ = tokio::time::timeout(TASK_STOP_TIMEOUT, join).await;
                         }
-                        entry.cancel = CancellationToken::new();
-                        entry.handle.set_state(TorrentState::Verifying);
-                        let (inbound_tx, inbound_rx) =
-                            mpsc::unbounded_channel::<(TcpStream, SocketAddr)>();
-                        router.register(entry.metainfo.info_hash, inbound_tx);
-                        entry.join = Some(spawn_torrent(
-                            &entry.handle,
-                            &entry.metainfo,
-                            &entry.config,
-                            &entry.cancel,
-                            &events,
-                            inbound_rx,
-                            bt_port,
-                        ));
-                        entry.handle.down_bps.store(0, Ordering::Relaxed);
-                        entry.handle.up_bps.store(0, Ordering::Relaxed);
-                        entry.last_bytes = entry.handle.downloaded_bytes();
-                        entry.last_uploaded = entry.handle.uploaded_bytes();
-                        entry.last_instant = Instant::now();
-                        tracing::info!(
-                            id,
-                            info_hash = %entry.handle.info_hash,
-                            "已更新文件选择并重启任务"
-                        );
-                        let _ = reply.send(Ok(entry.handle.detail()));
+                        let usage = current_slot_usage(&entries, Some(id));
+                        let detail = if let Some(entry) = entries.get_mut(&id) {
+                            if slot_available(false, usage, &queue_limits) {
+                                start_entry_task(entry, &router, &events, bt_port);
+                                tracing::info!(
+                                    id,
+                                    info_hash = %entry.handle.info_hash,
+                                    "已更新文件选择并重启任务"
+                                );
+                            } else {
+                                tracing::info!(
+                                    id,
+                                    info_hash = %entry.handle.info_hash,
+                                    "已更新文件选择，任务进入排队"
+                                );
+                            }
+                            entry.handle.detail()
+                        } else {
+                            let _ = reply.send(Err(SelectionError::NotFound));
+                            continue;
+                        };
+                        let _ = reply.send(Ok(detail));
+                        promote_queued(&mut entries, &queue_limits, &router, &events, bt_port);
                     }
                     SessionCommand::SetTorrentLimits {
                         id,
@@ -1246,6 +1456,10 @@ async fn session_actor(
                             "已更新 torrent 限速"
                         );
                         let _ = reply.send(Ok(entry.handle.detail()));
+                    }
+                    SessionCommand::Reschedule { reply } => {
+                        promote_queued(&mut entries, &queue_limits, &router, &events, bt_port);
+                        let _ = reply.send(());
                     }
                     SessionCommand::List { reply } => {
                         let list: Vec<TorrentSummary> =
@@ -1274,25 +1488,72 @@ async fn session_actor(
             }
             _ = ticker.tick() => {
                 let now = Instant::now();
-                for entry in entries.values_mut() {
-                    // 下载完成检测（M12）：开启做种时引擎完成下载后不返回，校验进度达到全部
-                    // piece 时切换为 seeding 并广播 completed；`--no-seed` 时由引擎返回 Ok 后
-                    // 在 run_torrent 中直接进入 `done`，这里不切换到 seeding。
-                    let complete = seeding
-                        && entry.handle.state() == TorrentState::Downloading
-                        && entry
-                            .handle
-                            .current_progress()
-                            .is_some_and(|progress| progress.pieces_done() == progress.pieces_total());
-                    if complete && entry.handle.set_state_unless_paused(TorrentState::Seeding) {
-                        tracing::info!(
-                            id = entry.handle.id,
-                            info_hash = %entry.handle.info_hash,
-                            "torrent 下载完成，进入做种"
-                        );
-                        let summary = entry.handle.summary();
-                        let _ = events.send(SessionEvent::json("completed", &summary));
+                // 1) 下载完成检测（M12 + M15）：开启做种时引擎完成下载后不返回，校验收齐全部
+                //    piece 时按做种槽位决定进入 seeding 还是排队等待做种槽；`--no-seed` 由
+                //    run_torrent 走 done 路径，这里不处理。
+                let completed_ids: Vec<u64> = entries
+                    .iter()
+                    .filter(|(_, entry)| {
+                        seeding
+                            && entry.handle.state() == TorrentState::Downloading
+                            && entry.handle.current_progress().is_some_and(|progress| {
+                                progress.pieces_done() == progress.pieces_total()
+                            })
+                    })
+                    .map(|(id, _)| *id)
+                    .collect();
+                for id in completed_ids {
+                    if entries
+                        .get(&id)
+                        .is_none_or(|entry| entry.handle.state() != TorrentState::Downloading)
+                    {
+                        continue;
                     }
+                    let usage = current_slot_usage(&entries, Some(id));
+                    let max_seeds = queue_limits.max_active_seeds();
+                    let allow_seed = max_seeds == 0 || usage.seeds < max_seeds;
+                    let mut join_to_stop = None;
+                    if let Some(entry) = entries.get_mut(&id) {
+                        entry.completed = true;
+                        if allow_seed
+                            && entry
+                                .handle
+                                .set_state_unless_paused_or_queued(TorrentState::Seeding)
+                        {
+                            tracing::info!(
+                                id = entry.handle.id,
+                                info_hash = %entry.handle.info_hash,
+                                "torrent 下载完成，进入做种"
+                            );
+                            let summary = entry.handle.summary();
+                            let _ = events.send(SessionEvent::json("completed", &summary));
+                        } else if !allow_seed
+                            && entry
+                                .handle
+                                .set_state_unless_paused_or_queued(TorrentState::Queued)
+                        {
+                            // 做种槽已满：取消引擎并进入 queued，等待做种槽释放后重新校验做种。
+                            router.unregister(&entry.metainfo.info_hash);
+                            entry.cancel.cancel();
+                            join_to_stop = entry.join.take();
+                            entry.handle.down_bps.store(0, Ordering::Relaxed);
+                            entry.handle.up_bps.store(0, Ordering::Relaxed);
+                            entry.last_bytes = entry.handle.downloaded_bytes();
+                            entry.last_uploaded = entry.handle.uploaded_bytes();
+                            entry.last_instant = now;
+                            tracing::info!(
+                                id = entry.handle.id,
+                                info_hash = %entry.handle.info_hash,
+                                "做种槽已满，torrent 进入排队"
+                            );
+                        }
+                    }
+                    if let Some(join) = join_to_stop {
+                        let _ = tokio::time::timeout(TASK_STOP_TIMEOUT, join).await;
+                    }
+                }
+                // 2) 速度统计。
+                for entry in entries.values_mut() {
                     let bytes = entry.handle.downloaded_bytes();
                     let uploaded = entry.handle.uploaded_bytes();
                     let elapsed = now.duration_since(entry.last_instant).as_secs_f64();
@@ -1311,6 +1572,9 @@ async fn session_actor(
                     entry.last_uploaded = uploaded;
                     entry.last_instant = now;
                 }
+                // 3) 槽位释放/任务出错后兜底提升 queued（ticker 每秒重排一次）。
+                promote_queued(&mut entries, &queue_limits, &router, &events, bt_port);
+                // 4) 广播快照。
                 let summaries: Vec<TorrentSummary> =
                     entries.values().map(|entry| entry.handle.summary()).collect();
                 let _ = events.send(SessionEvent::json("snapshot", &summaries));
@@ -1344,7 +1608,7 @@ fn spawn_torrent(
 /// 后台任务：对一个已添加的 torrent 运行 `TorrentEngine`，并广播完成/失败事件。
 ///
 /// 任务可能在任意 await 点被暂停/移除/关闭取消：取消后不再改写状态或广播事件；对状态的写入
-/// 统一走 [`TorrentHandle::set_state_unless_paused`]，保证暂停期间旧任务不会覆盖 `paused`。
+/// 统一走 [`TorrentHandle::set_state_unless_paused_or_queued`]，保证暂停期间旧任务不会覆盖 `paused`。
 /// 入站连接来自共享监听的路由队列（M12），与通告端口一起注入引擎。
 #[allow(clippy::too_many_arguments)]
 async fn run_torrent(
@@ -1359,7 +1623,7 @@ async fn run_torrent(
     if cancel.is_cancelled() {
         return;
     }
-    if !handle.set_state_unless_paused(TorrentState::Verifying) {
+    if !handle.set_state_unless_paused_or_queued(TorrentState::Verifying) {
         return;
     }
     let engine = match TorrentEngine::new(metainfo, &handle.out_dir, config).await {
@@ -1375,7 +1639,7 @@ async fn run_torrent(
     }
     handle.set_progress(engine.progress());
     // 若此刻已被暂停，状态保持 paused；run() 会立刻观察到取消并返回 Cancelled。
-    let _ = handle.set_state_unless_paused(TorrentState::Downloading);
+    let _ = handle.set_state_unless_paused_or_queued(TorrentState::Downloading);
     match engine.run(cancel).await {
         Ok(stats) => {
             // 下载完成由 ticker 检测进入 seeding；这里只兜底非做种模式返回 Ok 的情形，
@@ -1533,20 +1797,44 @@ struct LimitsRequest {
     max_up_bps: u64,
 }
 
-/// `PATCH /api/v1/session`：动态更新全局限速（M14）；返回更新后的 SessionInfo。
+/// `PATCH /api/v1/session` 的请求体（M14/M15）：字段均可选，缺省表示保持原值。
+#[derive(Debug, Default, Deserialize)]
+struct PatchSessionRequest {
+    /// 全局下载限速（字节/秒；0 = 不限）。
+    max_down_bps: Option<u64>,
+    /// 全局上传限速（字节/秒；0 = 不限）。
+    max_up_bps: Option<u64>,
+    /// 最大同时下载任务数（0 = 不限；M15）。
+    max_active_downloads: Option<u64>,
+    /// 最大同时做种任务数（0 = 不限；M15）。
+    max_active_seeds: Option<u64>,
+}
+
+/// `PATCH /api/v1/session`：动态更新全局限速与队列并发上限（M14/M15）；返回更新后的 SessionInfo。
 async fn patch_session(
     State(state): State<AppState>,
-    payload: Result<Json<LimitsRequest>, JsonRejection>,
+    payload: Result<Json<PatchSessionRequest>, JsonRejection>,
 ) -> Result<Json<SessionInfo>, ApiError> {
     let Json(request) =
         payload.map_err(|err| ApiError::bad_request(format!("请求体无效：{}", err.body_text())))?;
-    state
-        .session
-        .set_global_limits(request.max_down_bps, request.max_up_bps);
+    if let Some(down) = request.max_down_bps {
+        state.session.global_down.set_rate(down);
+    }
+    if let Some(up) = request.max_up_bps {
+        state.session.global_up.set_rate(up);
+    }
+    if request.max_active_downloads.is_some() || request.max_active_seeds.is_some() {
+        state
+            .session
+            .set_queue_limits(request.max_active_downloads, request.max_active_seeds)
+            .await;
+    }
     tracing::info!(
         max_down_bps = request.max_down_bps,
         max_up_bps = request.max_up_bps,
-        "已更新全局限速"
+        max_active_downloads = request.max_active_downloads,
+        max_active_seeds = request.max_active_seeds,
+        "已更新会话设置"
     );
     Ok(Json(state.session.info()))
 }
@@ -1929,8 +2217,16 @@ mod tests {
             .await
             .expect("绑定 BT 端口失败");
         let bt_port = bt_listener.local_addr().expect("获取 BT 地址失败").port();
-        let session = Session::start(out_dir.path().to_path_buf(), bt_listener, seeding, 0, 0)
-            .expect("启动 Session 失败");
+        let session = Session::start(
+            out_dir.path().to_path_buf(),
+            bt_listener,
+            seeding,
+            0,
+            0,
+            0,
+            0,
+        )
+        .expect("启动 Session 失败");
         let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
         let task = tokio::spawn(run_server(
             listener,
@@ -2144,10 +2440,20 @@ mod tests {
         server: &TestServer,
         client: &reqwest::Client,
     ) -> StallingTorrent {
+        upload_stalling_torrent_named(server, client, "pause.bin", 77).await
+    }
+
+    /// 同 [`upload_stalling_torrent`]，可指定文件名与数据种子（保证不同 info_hash）。
+    async fn upload_stalling_torrent_named(
+        server: &TestServer,
+        client: &reqwest::Client,
+        name: &str,
+        seed: u8,
+    ) -> StallingTorrent {
         let (peer_addr, mut accepted_rx, closed_rx) = start_silent_peer().await;
         let (tracker_url, tracker_rx) = start_mock_tracker(peer_addr).await;
-        let data = sample_data(40_000, 77);
-        let torrent = build_torrent_with_announce("pause.bin", &data, 16384, &tracker_url);
+        let data = sample_data(40_000, seed);
+        let torrent = build_torrent_with_announce(name, &data, 16384, &tracker_url);
         let created: serde_json::Value = upload(client, &server.base, &torrent)
             .await
             .json()
@@ -3331,6 +3637,224 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn queue_download_limit_promotes_on_completion_pause_and_delete() {
+        let server = start_test_server().await;
+        let client = reqwest::Client::new();
+
+        // 限制最多 1 个下载任务（做种不限）。
+        let response = client
+            .patch(format!("{}/api/v1/session", server.base))
+            .json(&serde_json::json!({ "max_active_downloads": 1 }))
+            .send()
+            .await
+            .expect("请求失败");
+        assert_eq!(response.status(), 200);
+        let info: serde_json::Value = response.json().await.expect("JSON");
+        assert_eq!(info["max_active_downloads"], 1);
+        assert_eq!(info["max_active_seeds"], 0);
+
+        // 预置完整数据：先添加 T（占下载槽校验），立即添加 U → U 排队；
+        // T 校验完成进入 seeding 释放下载槽 → U 被提升并完成。
+        let data_t = sample_data(1000, 41);
+        let data_u = sample_data(1200, 42);
+        std::fs::write(server.out_dir.path().join("t.bin"), &data_t).expect("写入失败");
+        std::fs::write(server.out_dir.path().join("u.bin"), &data_u).expect("写入失败");
+        let created_t: serde_json::Value = upload(
+            &client,
+            &server.base,
+            &build_torrent("t.bin", &data_t, 16384),
+        )
+        .await
+        .json()
+        .await
+        .expect("JSON");
+        let id_t = created_t["id"].as_u64().expect("id");
+        let created_u: serde_json::Value = upload(
+            &client,
+            &server.base,
+            &build_torrent("u.bin", &data_u, 16384),
+        )
+        .await
+        .json()
+        .await
+        .expect("JSON");
+        let id_u = created_u["id"].as_u64().expect("id");
+        assert_eq!(created_u["state"], "queued", "下载槽已满，新任务应排队");
+        assert_eq!(
+            wait_for_state(&client, &server.base, id_t, "seeding").await["state"],
+            "seeding"
+        );
+        assert_eq!(
+            wait_for_state(&client, &server.base, id_u, "seeding").await["state"],
+            "seeding",
+            "下载槽释放后应自动提升排队任务"
+        );
+
+        // 暂停释放：下载任务 S1 占下载槽，D 排队；暂停 S1 → D 被提升。
+        let stall1 = upload_stalling_torrent_named(&server, &client, "stall1.bin", 101).await;
+        let data_d = sample_data(900, 43);
+        std::fs::write(server.out_dir.path().join("d.bin"), &data_d).expect("写入失败");
+        let created_d: serde_json::Value = upload(
+            &client,
+            &server.base,
+            &build_torrent("d.bin", &data_d, 16384),
+        )
+        .await
+        .json()
+        .await
+        .expect("JSON");
+        let id_d = created_d["id"].as_u64().expect("id");
+        assert_eq!(created_d["state"], "queued");
+        let response = client
+            .post(format!(
+                "{}/api/v1/torrents/{}/pause",
+                server.base, stall1.id
+            ))
+            .send()
+            .await
+            .expect("请求失败");
+        assert_eq!(response.status(), 200);
+        assert_eq!(
+            wait_for_state(&client, &server.base, id_d, "seeding").await["state"],
+            "seeding",
+            "暂停释放下载槽后应提升排队任务"
+        );
+
+        // 删除释放：S2 占下载槽，E 排队；删除 S2 → E 被提升。
+        let stall2 = upload_stalling_torrent_named(&server, &client, "stall2.bin", 102).await;
+        let data_e = sample_data(800, 44);
+        std::fs::write(server.out_dir.path().join("e.bin"), &data_e).expect("写入失败");
+        let created_e: serde_json::Value = upload(
+            &client,
+            &server.base,
+            &build_torrent("e.bin", &data_e, 16384),
+        )
+        .await
+        .json()
+        .await
+        .expect("JSON");
+        let id_e = created_e["id"].as_u64().expect("id");
+        assert_eq!(created_e["state"], "queued");
+        let response = client
+            .delete(format!("{}/api/v1/torrents/{}", server.base, stall2.id))
+            .send()
+            .await
+            .expect("请求失败");
+        assert_eq!(response.status(), 204);
+        assert_eq!(
+            wait_for_state(&client, &server.base, id_e, "seeding").await["state"],
+            "seeding",
+            "删除释放下载槽后应提升排队任务"
+        );
+        server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn queue_seed_limit_and_dynamic_limits() {
+        let server = start_test_server().await;
+        let client = reqwest::Client::new();
+
+        // 做种并发上限 1（下载不限）。
+        let response = client
+            .patch(format!("{}/api/v1/session", server.base))
+            .json(&serde_json::json!({ "max_active_seeds": 1 }))
+            .send()
+            .await
+            .expect("请求失败");
+        assert_eq!(response.status(), 200);
+        let info: serde_json::Value = response.json().await.expect("JSON");
+        assert_eq!(info["max_active_downloads"], 0);
+        assert_eq!(info["max_active_seeds"], 1);
+
+        let data_a = sample_data(1000, 51);
+        let data_b = sample_data(1100, 52);
+        std::fs::write(server.out_dir.path().join("sa.bin"), &data_a).expect("写入失败");
+        std::fs::write(server.out_dir.path().join("sb.bin"), &data_b).expect("写入失败");
+        let created_a: serde_json::Value = upload(
+            &client,
+            &server.base,
+            &build_torrent("sa.bin", &data_a, 16384),
+        )
+        .await
+        .json()
+        .await
+        .expect("JSON");
+        let id_a = created_a["id"].as_u64().expect("id");
+        assert_eq!(
+            wait_for_state(&client, &server.base, id_a, "seeding").await["state"],
+            "seeding"
+        );
+
+        // 第二个完整 torrent：校验完成后做种槽已满 → 进入 queued 等待做种槽。
+        let created_b: serde_json::Value = upload(
+            &client,
+            &server.base,
+            &build_torrent("sb.bin", &data_b, 16384),
+        )
+        .await
+        .json()
+        .await
+        .expect("JSON");
+        let id_b = created_b["id"].as_u64().expect("id");
+        let detail_b = wait_for_state(&client, &server.base, id_b, "queued").await;
+        assert_eq!(detail_b["state"], "queued", "做种槽已满应排队：{detail_b}");
+        assert_eq!(detail_b["progress"], 1.0, "完成的任务排队做种仍应保留进度");
+
+        // 暂停 A 释放做种槽 → B 被提升并进入 seeding。
+        let response = client
+            .post(format!("{}/api/v1/torrents/{id_a}/pause", server.base))
+            .send()
+            .await
+            .expect("请求失败");
+        assert_eq!(response.status(), 200);
+        assert_eq!(
+            wait_for_state(&client, &server.base, id_b, "seeding").await["state"],
+            "seeding",
+            "做种槽释放后应提升排队做种的任务"
+        );
+
+        // 恢复已暂停的 A：做种槽仍被 B 占用 → 重新进入 queued。
+        let response = client
+            .post(format!("{}/api/v1/torrents/{id_a}/resume", server.base))
+            .send()
+            .await
+            .expect("请求失败");
+        assert_eq!(response.status(), 200);
+        let resumed: serde_json::Value = response.json().await.expect("JSON");
+        assert_eq!(
+            resumed["state"], "queued",
+            "满槽时恢复应重新排队：{resumed}"
+        );
+
+        // 动态调大做种上限到 2：立即提升 A 并进入 seeding；未给出的字段保持原值。
+        let response = client
+            .patch(format!("{}/api/v1/session", server.base))
+            .json(&serde_json::json!({ "max_active_seeds": 2 }))
+            .send()
+            .await
+            .expect("请求失败");
+        assert_eq!(response.status(), 200);
+        let info: serde_json::Value = response.json().await.expect("JSON");
+        assert_eq!(info["max_active_seeds"], 2);
+        assert_eq!(info["max_down_bps"], 0, "未给出的字段应保持原值");
+        assert_eq!(
+            wait_for_state(&client, &server.base, id_a, "seeding").await["state"],
+            "seeding",
+            "调大上限后应立即提升排队任务"
+        );
+
+        // 非法值（负数）→ 400。
+        let response = client
+            .patch(format!("{}/api/v1/session", server.base))
+            .json(&serde_json::json!({ "max_active_downloads": -1 }))
+            .send()
+            .await
+            .expect("请求失败");
+        assert_error_json(response, 400, "invalid_request").await;
+        server.stop().await;
+    }
+
+    #[tokio::test]
     async fn pause_and_resume_emit_sse_events_and_snapshots() {
         let server = start_test_server().await;
         let client = reqwest::Client::new();
@@ -3828,7 +4352,7 @@ mod tests {
             .await
             .expect("绑定 BT 端口失败");
         let bt_addr = bt_listener.local_addr().expect("获取 BT 地址失败");
-        let session = Session::start(out_dir.path().to_path_buf(), bt_listener, true, 0, 0)
+        let session = Session::start(out_dir.path().to_path_buf(), bt_listener, true, 0, 0, 0, 0)
             .expect("启动 Session 失败");
         let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
 

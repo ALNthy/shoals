@@ -53,13 +53,13 @@ cargo run -p btd -- download <torrent|magnet> --out <dir> [--peer 127.0.0.1:6881
 ## 守护进程与 HTTP API（serve）
 
 ```bash
-cargo run -p btd -- serve --port 3030 --listen-port 6881 --out <dir> [--no-seed] [--max-down <B/s>] [--max-up <B/s>]
+cargo run -p btd -- serve --port 3030 --listen-port 6881 --out <dir> [--no-seed] [--max-down <B/s>] [--max-up <B/s>] [--max-active-downloads N] [--max-active-seeds N]
 ```
 
 - HTTP 只监听 `127.0.0.1`（默认端口 3030；`--port 0` 由系统分配）；`--out` 为默认下载目录；同时托管 `web/dist` 静态资源（未知路径回退 `index.html`）。启动时 stderr 打印 `listening on http://127.0.0.1:<port>` 与 `bt listening on 0.0.0.0:<port>`。
 - `--listen-port`（M12，绑定 `0.0.0.0`，默认 6881，`0` 随机）：共享 BT 监听端口。accept 后窥视对端 68 字节握手按 `info_hash` 路由到对应 torrent 的入站队列；未知/已释放的 `info_hash`、非法握手或握手超时立即关闭；多个 torrent 共享同一端口互不干扰。
 - API（前缀 `/api/v1`）：
-  - `GET /session`：版本、默认下载目录与全局限速（`max_down_bps`/`max_up_bps`，字节/秒，0 = 不限）；`PATCH /session`（M14）：请求 `{"max_down_bps": u64, "max_up_bps": u64}` 动态更新全局限速并返回会话信息；`--max-down/--max-up` 为全局初值（字节/秒）；
+  - `GET /session`：版本、默认下载目录、全局限速（`max_down_bps`/`max_up_bps`，字节/秒，0 = 不限）与队列并发上限（`max_active_downloads`/`max_active_seeds`，0 = 不限）；`PATCH /session`（M14/M15）：请求字段均可选（`max_down_bps`/`max_up_bps`/`max_active_downloads`/`max_active_seeds`，缺省保持原值），动态更新并返回会话信息；`--max-down/--max-up/--max-active-downloads/--max-active-seeds` 为对应初值；
   - `GET /torrents`：摘要列表；`POST /torrents`：multipart 上传 `.torrent`（字段 `file`，≤ 10 MiB）；
   - `GET /torrents/{id}`：详情（摘要 + 文件列表，文件项含 `priority`：`skip`/`normal`/`high`；含每 torrent 限速 `max_down_bps`/`max_up_bps`）；`DELETE /torrents/{id}?delete_files=false`：移除；
   - `POST /torrents/{id}/pause`：暂停（M11：取消任务、断开 peer、尽力 announce `stopped`、保留已落盘数据；对已暂停幂等）；`POST /torrents/{id}/resume`：恢复（重新启动并重校验已有数据；仅 `paused` 允许）；成功均返回 200 + 详情 DTO，不存在 404，状态不合法 409 `invalid_state`；重启 serve 不保留 `paused`；
@@ -68,6 +68,7 @@ cargo run -p btd -- serve --port 3030 --listen-port 6881 --out <dir> [--no-seed]
   - `GET /events`：SSE（1 Hz `snapshot` + 即时 `added`/`completed`/`error`/`removed`/`paused`/`resumed`），`state` 含 `paused`（M11）与 `seeding`（M12）。
 - 文件选择（M13）：`skip` 文件不请求、不校验、不写盘；只含纯 `skip` piece 的文件不创建。跨文件 piece 边界规则：需要下载的 piece 若同时覆盖选中文件与 `skip` 文件，仍整块下载并校验，`skip` 文件的边界部分字节也会写入（仅按需惰性创建，保持整 piece 可续传重校验）；重启重校验只覆盖 needed piece。
 - 做种（M12）：所有 torrent 下载/校验完成后进入 `seeding` 并保持做种（未完成时也可向入站 peer 提供已校验 piece）；`seeding` 可暂停/恢复；删除或暂停时注销路由并断开入站连接；`up_bps` 由入站上传字节计算。`--no-seed` 可关闭做种：完成后停在 `done`（仍广播 `completed`），入站连接关闭，`done` 状态不可暂停/恢复。
+- 队列与并发（M15）：超过 `max_active_downloads`（校验/下载中）或 `max_active_seeds`（做种中或已完成任务重校验中）的任务进入 `queued`（不启动引擎、不注册入站路由）；槽位释放（完成、暂停、删除、出错、调大上限）后按 id 升序自动提升；下载完成遇做种槽已满时取消引擎并排队等待做种槽（`completed` 在真正进入 seeding 时广播）；`queued` 可暂停，`resume` 遇满槽重新排队。
 
 ## Web 前端（web）
 
@@ -81,7 +82,7 @@ npm run dev   # Vite 把 /api（含 SSE）代理到 127.0.0.1:3030
 ```
 
 - 构建与校验：`cd web && npm ci && npx vue-tsc --noEmit && npm run build`（产物在 `web/dist`，已 gitignore）；生产环境由 `btd serve` 托管 `web/dist`（SPA 回退 `index.html`；`/assets/` 下 hash 资源长缓存，HTML `no-cache`）。
-- 功能：列表页（进度条、速度、状态、错误；添加按钮与拖拽上传 `.torrent`；暂停/恢复按钮（下载中与做种中可暂停）；带确认的删除，可选同时删除文件）；详情页（进度、速率、peer 数、文件列表与勾选（M13：取消勾选即 `skip`，调用 PATCH 更新选择并重启任务）；每 torrent 限速输入（M14，KB/s，0 = 不单独限制）；暂停/恢复按钮）；顶栏「限速设置」面板（M14：全局限速，KB/s，0 = 不限）；1 Hz SSE 快照实时更新；断线时提示并以指数退避自动重连（期间回退轮询）。
+- 功能：列表页（进度条、速度、状态、错误；添加按钮与拖拽上传 `.torrent`；暂停/恢复按钮（下载中与做种中可暂停）；带确认的删除，可选同时删除文件）；详情页（进度、速率、peer 数、文件列表与勾选（M13：取消勾选即 `skip`，调用 PATCH 更新选择并重启任务）；每 torrent 限速输入（M14，KB/s，0 = 不单独限制）；暂停/恢复按钮）；顶栏「全局设置」面板（M14/M15：全局限速 KB/s、最大同时下载/做种数，0 = 不限）；1 Hz SSE 快照实时更新；断线时提示并以指数退避自动重连（期间回退轮询）。
 
 ## 生成测试夹具（fixturegen）
 

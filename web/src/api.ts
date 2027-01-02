@@ -54,6 +54,10 @@ export interface SessionInfo {
   max_down_bps: number
   /** 全局上传限速（字节/秒；0 = 不限）。 */
   max_up_bps: number
+  /** 最大同时下载任务数（0 = 不限；M15）。 */
+  max_active_downloads: number
+  /** 最大同时做种任务数（0 = 不限；M15）。 */
+  max_active_seeds: number
 }
 
 /** API 错误（后端统一 `{code, message}` JSON，或网络错误）。 */
@@ -149,12 +153,20 @@ export function updateFilePriorities(
   })
 }
 
-/** 更新全局限速（M14；字节/秒，0 = 不限）；返回更新后的会话信息。 */
-export function updateSessionLimits(maxDownBps: number, maxUpBps: number): Promise<SessionInfo> {
+/** `PATCH /api/v1/session` 的可选字段（M14/M15）：未给出的字段保持不变。 */
+export interface SessionSettingsPatch {
+  max_down_bps?: number
+  max_up_bps?: number
+  max_active_downloads?: number
+  max_active_seeds?: number
+}
+
+/** 更新会话设置（全局限速与队列并发上限）；返回更新后的会话信息。 */
+export function updateSessionSettings(patch: SessionSettingsPatch): Promise<SessionInfo> {
   return request<SessionInfo>('/api/v1/session', {
     method: 'PATCH',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ max_down_bps: maxDownBps, max_up_bps: maxUpBps }),
+    body: JSON.stringify(patch),
   })
 }
 
