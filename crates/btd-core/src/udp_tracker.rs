@@ -273,6 +273,7 @@ mod tests {
             left: 32768,
             numwant: 50,
             event: Some(AnnounceEvent::Started),
+            ip: None,
         }
     }
 

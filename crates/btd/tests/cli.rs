@@ -1026,7 +1026,13 @@ fn download_help_lists_tracker_flag() {
 fn download_help_lists_rate_limit_flags() {
     let (code, stdout, _) = run(&["download", "--help"]);
     assert_eq!(code, Some(0), "download --help 应退出 0");
-    for flag in ["--max-down", "--max-up"] {
+    for flag in [
+        "--max-down",
+        "--max-up",
+        "--ipv4-only",
+        "--announce-ip",
+        "--announce-port",
+    ] {
         assert!(
             stdout.contains(flag),
             "download --help 应列出 {flag}：\n{stdout}"
@@ -1043,6 +1049,9 @@ fn serve_help_lists_rate_limit_flags() {
         "--max-up",
         "--max-active-downloads",
         "--max-active-seeds",
+        "--ipv4-only",
+        "--announce-ip",
+        "--announce-port",
     ] {
         assert!(
             stdout.contains(flag),

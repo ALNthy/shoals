@@ -178,11 +178,15 @@ impl Storage {
                         path: path.display().to_string(),
                         detail: err.to_string(),
                     })?;
-                file.set_len(entry.length)
-                    .map_err(|err| StorageError::PrepareFile {
-                        path: path.display().to_string(),
-                        detail: err.to_string(),
-                    })?;
+                // 仅长度不符时 set_len：避免无谓修改文件 mtime（M17 断点缓存依赖 mtime 快照）。
+                let current_len = file.metadata().map(|meta| meta.len()).unwrap_or(u64::MAX);
+                if current_len != entry.length {
+                    file.set_len(entry.length)
+                        .map_err(|err| StorageError::PrepareFile {
+                            path: path.display().to_string(),
+                            detail: err.to_string(),
+                        })?;
+                }
             }
             files.push(StoredFile {
                 path,

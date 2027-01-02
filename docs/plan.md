@@ -71,7 +71,7 @@
 | M9 | magnet（BEP 9/10） | 2–3 天 | 仅验收标准 |
 | M10 | DHT + UDP tracker + PEX | 4–6 天 | 仅验收标准 |
 
-> 实现状态（2027-01-01）：M0–M10 已全部实现并通过 v0.5 验收（`cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`、`web` 的 `vue-tsc --noEmit` + `npm run build`、ignored 的 rqbit 互通测试 6 项全部通过）；2027-01-01 M11（pause/resume）、M12（守护进程做种，含 `--no-seed`）、M13（文件选择/优先级/顺序下载）、M14（限速）、M15（队列与并发上限）、M16（多 tracker tier）、M17（断点缓存 fastresume）已完成并通过验收（同上命令 + rqbit 互通 7 项；v0.6 进行中）；后续规划见 §9 路线图（v0.6–v1.0）。
+> 实现状态（2027-01-01）：M0–M10 已全部实现并通过 v0.5 验收（`cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`、`web` 的 `vue-tsc --noEmit` + `npm run build`、ignored 的 rqbit 互通测试 6 项全部通过）；2027-01-01 M11（pause/resume）、M12（守护进程做种，含 `--no-seed`）、M13（文件选择/优先级/顺序下载）、M14（限速）、M15（队列与并发上限）、M16（多 tracker tier）、M17（断点缓存 fastresume）、M18（IPv6 与通告地址）已完成并通过验收（同上命令 + rqbit 互通 7 项；v0.6 进行中）；后续规划见 §9 路线图（v0.6–v1.0）。
 
 估算假设：熟悉 Rust、每天 4–6 小时、含测试；仅作相对参考。
 
@@ -143,7 +143,7 @@ shoals/
 
 ### 3.5 守护进程与 HTTP API（M6）
 
-- 启动：`btd serve --port 3030 --listen-port 6881 --out <dir> [--no-seed] [--max-down <B/s>] [--max-up <B/s>] [--max-active-downloads N] [--max-active-seeds N]`：HTTP 默认只绑 `127.0.0.1`；同时托管 `web/dist`。`--listen-port`（默认 6881，`0` 随机）是共享 BT 监听（M12，绑 `0.0.0.0`）：单端口按对端握手 `info_hash` 路由到对应 torrent 的入站队列，未知/已释放的 `info_hash` 与非法握手立即关闭。`--no-seed` 关闭完成后做种（默认做种），完成后状态为 `done` 且入站连接关闭。`--max-down`/`--max-up` 为全局限速初值（M14，字节/秒，0 = 不限）。`--max-active-downloads`/`--max-active-seeds` 为队列并发上限初值（M15，0 = 不限）。
+- 启动：`btd serve --port 3030 --listen-port 6881 --out <dir> [--no-seed] [--max-down <B/s>] [--max-up <B/s>] [--max-active-downloads N] [--max-active-seeds N]`：HTTP 默认只绑 `127.0.0.1`；同时托管 `web/dist`。`--listen-port`（默认 6881，`0` 随机）是共享 BT 监听（M12，绑 `0.0.0.0`）：单端口按对端握手 `info_hash` 路由到对应 torrent 的入站队列，未知/已释放的 `info_hash` 与非法握手立即关闭。`--no-seed` 关闭完成后做种（默认做种），完成后状态为 `done` 且入站连接关闭。`--max-down`/`--max-up` 为全局限速初值（M14，字节/秒，0 = 不限）。`--ipv4-only`/`--announce-ip`/`--announce-port` 控制双栈监听、IPv4-only 拨号与 tracker/DHT 通告地址（M18）。`--max-active-downloads`/`--max-active-seeds` 为队列并发上限初值（M15，0 = 不限）。
 - 端点（`/api/v1`）：
 
 | 方法与路径 | 作用 |
@@ -607,6 +607,14 @@ Have: 0-1
 - 测试：引擎首次下载生成缓存；无 peer 重启直接续传；合法缓存命中确实跳过重校验（全 0 文件 + 全拥有缓存直接成功）；文件改写/截断 → 缓存不匹配回退重校验（无 peer 时报 NoPeers）；缓存损坏回退完整校验并成功；既有续传/选择/限速测试不回归。
 - 验收命令：`cargo fmt --all --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo test --workspace`；`cd web && npm ci && npm run typecheck && npm run build`；`cargo test -p btd --test rqbit_interop -- --ignored --test-threads=1`。
 
+### M18 任务单：IPv6 与通告地址（v0.7）
+
+- 监听（M18）：`bind_inbound_listener`：默认同时服务 IPv6 与 IPv4（先绑 `[::]:port`，Linux 双栈覆盖 IPv4 则只用一个套接字；Windows `[::]` 为 V6ONLY 时再绑 `0.0.0.0:port`）；系统无 IPv6 或 `--ipv4-only` 时仅绑 `0.0.0.0`；engine 自监听与 `btd serve` 共享监听共用该函数。
+- 拨号：候选（extra_peers、tracker、DHT、PEX）在 `--ipv4-only` 时过滤掉 IPv6 地址，不进入拨号队列（避免占用候选/退避）；其余情况 IPv6 候选正常拨号与下载/做种。
+- 通告地址：`EngineConfig.ipv4_only/announce_ip/announce_port`；tracker announce 的 `port` 与 `ip` 参数可被覆盖（`--announce-ip` 未给出时不发送 `ip`）；DHT `announce_peer` 使用 `announce_ip`（仅 IPv4；DHT 仍为 IPv4 协议）与 `announce_port`，不再写死 `127.0.0.1`；DHT IPv6（BEP 32）后置并记为已知限制。
+- CLI：`btd download` 与 `btd serve` 新增 `--ipv4-only`、`--announce-ip <IP>`、`--announce-port <PORT>`；serve 将其透传给每个 torrent 引擎。
+- 测试：IPv6 回环 mock seeder 下载成功；`--ipv4-only` 跳过 IPv6 候选返回 NoPeers；IPv6 与 IPv4 回环均可从双栈做种端完整下载；`announce_ip`/`announce_port` 反映到 tracker query（`ip=` 与 `port=`）；两命令 `--help` 列出新参数；rqbit 互通不回归。
+
 ## 7. 主要风险
 
 - `info_hash` 取错字节 → M1 固定向量 + 独立实现交叉核对。
@@ -669,7 +677,7 @@ Have: 0-1
 
 #### v0.7 网络互通（M18–M22，约 13–20 天）
 
-- **M18 IPv6 与通告地址**（3–4 天）
+- **M18 IPv6 与通告地址**（3–4 天，2027-01-01 已完成）
   - 范围：双栈监听（策略在任务单定）、出站拨号 IPv6（`peers6`、DHT/手动地址）、`--ipv4-only`；`--announce-ip`/`--announce-port`；DHT 通告地址不再写死 `127.0.0.1`；DHT IPv6（BEP 32）在本里程碑或其后单独确认。
   - 验收：IPv6 回环的下载/做种/mock tracker 测试；`--ipv4-only` 不拨 IPv6；rqbit 互通不回归；纯 IPv4 环境行为不变。
 - **M19 Fast 扩展（BEP 6）**（2–3 天）

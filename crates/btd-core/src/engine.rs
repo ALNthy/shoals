@@ -20,7 +20,7 @@
 //! 日志：core 只发出 `tracing` 事件（`info_hash`/`peer`/`piece` 字段），由 `btd` 初始化 subscriber。
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::Path;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -111,6 +111,12 @@ pub struct EngineConfig {
     pub tracker_retry_initial: Duration,
     /// tracker 失败退避上限（M16，默认 30 分钟）。
     pub tracker_retry_max: Duration,
+    /// 是否仅使用 IPv4（M18）：不拨号 IPv6、监听仅绑 0.0.0.0、DHT 忽略 IPv6 通告地址。
+    pub ipv4_only: bool,
+    /// 向 tracker/DHT 通告的本端 IP（M18；`None` = tracker 自动识别 / DHT 用 127.0.0.1）。
+    pub announce_ip: Option<IpAddr>,
+    /// 向 tracker/DHT 通告的本端端口（M18；`None` 使用实际监听端口）。
+    pub announce_port: Option<u16>,
     /// DHT（BEP 5，M10）配置；`None` 表示不启用 DHT。
     pub dht: Option<crate::dht::DhtConfig>,
     /// 是否启用 PEX（BEP 11 `ut_pex`，M10）：出站连接声明并收发 PEX，主循环周期分享已知 peer。
@@ -156,6 +162,9 @@ impl Default for EngineConfig {
             announce_interval_override: None,
             tracker_retry_initial: Duration::from_secs(30),
             tracker_retry_max: Duration::from_secs(1800),
+            ipv4_only: false,
+            announce_ip: None,
+            announce_port: None,
             dht: None,
             pex_enabled: true,
             pex_interval: Duration::from_secs(60),
@@ -289,6 +298,75 @@ pub enum EngineError {
         /// 传入的优先级数量。
         actual: usize,
     },
+}
+
+/// 入站监听（M18）：可能同时持有 IPv4 与 IPv6 两个监听套接字（Windows 的 `[::]` 默认 `V6ONLY`；
+/// Linux 上 `[::]` 双栈已覆盖 IPv4 时只需一个）。
+pub struct InboundListener {
+    primary: tokio::net::TcpListener,
+    secondary: Option<tokio::net::TcpListener>,
+}
+
+impl InboundListener {
+    /// 仅包装一个已有监听套接字（测试/兼容用）。
+    pub fn from_listener(primary: tokio::net::TcpListener) -> Self {
+        Self {
+            primary,
+            secondary: None,
+        }
+    }
+
+    /// 监听地址（用于获取随机分配的端口）。
+    pub fn local_addr(&self) -> std::io::Result<SocketAddr> {
+        self.primary.local_addr()
+    }
+
+    /// 接受下一个连接（同时等待两个套接字）。
+    pub async fn accept(&self) -> std::io::Result<(tokio::net::TcpStream, SocketAddr)> {
+        match &self.secondary {
+            None => self.primary.accept().await,
+            Some(secondary) => {
+                tokio::select! {
+                    result = self.primary.accept() => result,
+                    result = secondary.accept() => result,
+                }
+            }
+        }
+    }
+}
+
+/// 绑定 BT 入站监听（M18）：默认同时服务 IPv4 与 IPv6（`ipv4_only` 仅绑 `0.0.0.0`）。
+///
+/// 先尝试绑定 `[::]:port`：Linux 上其双栈已接受 IPv4，再绑 IPv4 会冲突而只用 IPv6 套接字；
+/// Windows 上 `[::]` 默认仅 IPv6，再补绑 `0.0.0.0:port`。系统无 IPv6 时退回仅 IPv4。
+pub async fn bind_inbound_listener(port: u16, ipv4_only: bool) -> std::io::Result<InboundListener> {
+    if ipv4_only {
+        let primary = tokio::net::TcpListener::bind(SocketAddr::from(([0u8; 4], port))).await?;
+        return Ok(InboundListener {
+            primary,
+            secondary: None,
+        });
+    }
+    let Ok(v6) = tokio::net::TcpListener::bind(SocketAddr::from(([0u16; 8], port))).await else {
+        let primary = tokio::net::TcpListener::bind(SocketAddr::from(([0u8; 4], port))).await?;
+        return Ok(InboundListener {
+            primary,
+            secondary: None,
+        });
+    };
+    let bound_port = v6.local_addr().map(|addr| addr.port()).unwrap_or(port);
+    match tokio::net::TcpListener::bind(SocketAddr::from(([0u8; 4], bound_port))).await {
+        // Linux 双栈：`[::]` 已覆盖 IPv4。
+        Err(_) => Ok(InboundListener {
+            primary: v6,
+            secondary: None,
+        }),
+        // Windows（V6ONLY）：两个套接字分别服务 IPv4/IPv6。
+        Ok(v4) => Ok(InboundListener {
+            primary: v4,
+            secondary: Some(v6),
+        }),
+    }
 }
 
 /// engine 内部：peer 任务 → PieceManager actor 的命令。
@@ -748,13 +826,12 @@ impl TorrentEngine {
                 }
                 (None, Some(port)) => {
                     let bind_addr = SocketAddr::from(([0, 0, 0, 0], port));
-                    let listener =
-                        tokio::net::TcpListener::bind(bind_addr)
-                            .await
-                            .map_err(|source| EngineError::Listen {
-                                addr: bind_addr,
-                                source,
-                            })?;
+                    let listener = bind_inbound_listener(port, self.config.ipv4_only)
+                        .await
+                        .map_err(|source| EngineError::Listen {
+                            addr: bind_addr,
+                            source,
+                        })?;
                     let local = listener
                         .local_addr()
                         .map_err(|source| EngineError::Listen {
@@ -798,7 +875,15 @@ impl TorrentEngine {
         if let Some(dht_config) = self.config.dht.clone() {
             let (peers_tx, peers_rx) = mpsc::unbounded_channel::<Vec<SocketAddr>>();
             let token = CancellationToken::new();
-            let announce_peer = SocketAddr::from(([127, 0, 0, 1], claimed_port));
+            // M18：DHT 通告地址可用 announce_ip（仅 IPv4；DHT 仍为 IPv4 协议）/announce_port 覆盖。
+            let announce_ip = match self.config.announce_ip {
+                Some(IpAddr::V4(v4)) => v4,
+                _ => Ipv4Addr::LOCALHOST,
+            };
+            let announce_peer = SocketAddr::from((
+                announce_ip,
+                self.config.announce_port.unwrap_or(claimed_port),
+            ));
             let handle = match crate::dht::spawn_dht(
                 dht_config,
                 self.metainfo.info_hash,
@@ -873,7 +958,8 @@ impl TorrentEngine {
                     .total_length
                     .saturating_sub(self.progress.downloaded_bytes.load(Ordering::Relaxed)),
             );
-            params.port = claimed_port;
+            params.port = self.config.announce_port.unwrap_or(claimed_port);
+            params.ip = self.config.announce_ip;
             params.numwant = self.config.numwant;
             let handle = tokio::spawn(tracker_task(
                 tracker_tiers,
@@ -903,7 +989,7 @@ impl TorrentEngine {
             self.config.initial_backoff,
             self.config.max_backoff,
         );
-        manager.add_peers(self.config.extra_peers.iter().copied());
+        manager.add_peers(allowed_peers(&self.config, self.config.extra_peers.clone()));
         let mut peers: HashMap<PeerId, PeerRuntime> = HashMap::new();
         let mut inbound_peers: HashMap<PeerId, mpsc::UnboundedSender<InboundDirective>> =
             HashMap::new();
@@ -924,6 +1010,10 @@ impl TorrentEngine {
             // 做种后不再发起新的出站拨号。
             if !seeding {
                 while let Some(addr) = manager.next_dial(Instant::now()) {
+                    // M18：`--ipv4-only` 跳过 IPv6 候选（不计入坏 peer）。
+                    if self.config.ipv4_only && addr.is_ipv6() {
+                        continue;
+                    }
                     let peer = next_peer_id;
                     next_peer_id += 1;
                     let (directive_tx, directive_rx) = mpsc::unbounded_channel::<PeerDirective>();
@@ -1166,7 +1256,7 @@ impl TorrentEngine {
                         PeerEvent::PeersDiscovered { peer, peers: found } => {
                             tracing::info!(info_hash = %info_hash_hex, peer, count = found.len(), "收到 PEX peer 列表");
                             if !seeding && !found.is_empty() {
-                                manager.add_peers(found);
+                                manager.add_peers(allowed_peers(&self.config, found));
                             }
                         }
                     }
@@ -1176,7 +1266,7 @@ impl TorrentEngine {
                         Some(found) => {
                             if !seeding && !found.is_empty() {
                                 tracing::debug!(info_hash = %info_hash_hex, count = found.len(), "DHT 发现 peer");
-                                manager.add_peers(found);
+                                manager.add_peers(allowed_peers(&self.config, found));
                             }
                         }
                         // 通道关闭（DHT 任务已退出）：之后该分支永远挂起。
@@ -1201,7 +1291,7 @@ impl TorrentEngine {
                     match event {
                         Some(TrackerEvent::Peers(new_peers)) => {
                             if !seeding && !new_peers.is_empty() {
-                                manager.add_peers(new_peers);
+                                manager.add_peers(allowed_peers(&self.config, new_peers));
                             }
                         }
                         Some(TrackerEvent::AllFailed) | None => {
@@ -1460,6 +1550,15 @@ struct TrackerBackoff {
     fails: u32,
     /// 退避结束、允许再次尝试的时刻。
     next_allowed: Instant,
+}
+
+/// 按 `--ipv4-only` 过滤候选 peer（M18）：IPv4-only 时丢弃 IPv6 地址，不进入拨号队列。
+fn allowed_peers(config: &EngineConfig, peers: Vec<SocketAddr>) -> Vec<SocketAddr> {
+    if config.ipv4_only {
+        peers.into_iter().filter(|addr| addr.is_ipv4()).collect()
+    } else {
+        peers
+    }
 }
 
 /// 计算第 `fails` 次连续失败后的退避时长：初始值指数增长，封顶 `max`。
@@ -1832,7 +1931,17 @@ mod tests {
         data: Arc<Vec<u8>>,
         behavior: MockBehavior,
     ) -> (SocketAddr, Arc<Mutex<MockStats>>) {
-        let listener = TcpListener::bind("127.0.0.1:0")
+        spawn_mock_seeder_bound("127.0.0.1:0", meta, data, behavior).await
+    }
+
+    /// 绑定在指定地址（如 `[::1]:0`）的 mock 做种端（M18 IPv6 测试用）。
+    async fn spawn_mock_seeder_bound(
+        bind: &str,
+        meta: Metainfo,
+        data: Arc<Vec<u8>>,
+        behavior: MockBehavior,
+    ) -> (SocketAddr, Arc<Mutex<MockStats>>) {
+        let listener = TcpListener::bind(bind)
             .await
             .expect("绑定 mock seeder 失败");
         let addr = listener.local_addr().expect("获取 mock seeder 地址失败");
@@ -3888,5 +3997,119 @@ mod tests {
             .expect("缓存命中应跳过重校验直接完成");
         assert_eq!(skipped.resumed_pieces, 2);
         assert_eq!(skipped.downloaded_pieces, 0);
+    }
+
+    // ---------- M18 IPv6 与通告地址 ----------
+
+    #[tokio::test]
+    async fn ipv6_peer_download_ipv4_only_skips_and_announce_address() {
+        let data = sample_data(1000);
+        let meta = make_metainfo(16384, &data);
+        let (addr6, _stats) = spawn_mock_seeder_bound(
+            "[::1]:0",
+            meta.clone(),
+            Arc::new(data.clone()),
+            MockBehavior::default(),
+        )
+        .await;
+        assert!(addr6.is_ipv6(), "应绑定 IPv6 回环地址");
+
+        // IPv6 拨号下载成功。
+        let dir = tempfile::tempdir().expect("创建临时目录失败");
+        let stats = run_engine(meta.clone(), dir.path(), test_config(vec![addr6]))
+            .await
+            .expect("IPv6 对端下载应成功");
+        assert_eq!(stats.downloaded_pieces, 1);
+        assert_eq!(
+            std::fs::read(dir.path().join("file.bin")).expect("读回文件失败"),
+            data
+        );
+
+        // --ipv4-only：跳过 IPv6 候选 → 无可用 peer（不消耗连接退避）。
+        let dir2 = tempfile::tempdir().expect("创建临时目录失败");
+        let mut config = test_config(vec![addr6]);
+        config.ipv4_only = true;
+        let result = run_engine(meta.clone(), dir2.path(), config).await;
+        assert!(
+            matches!(result, Err(EngineError::NoPeers)),
+            "--ipv4-only 不应拨号 IPv6：{result:?}"
+        );
+
+        // announce_ip / announce_port 覆盖 tracker 参数。
+        let (tracker_url, recorded) = spawn_mock_tracker(Vec::new(), 1800).await;
+        let mut meta_announce = meta;
+        meta_announce.trackers = vec![tracker_url];
+        let mut config = test_config(Vec::new());
+        config.announce_ip = Some(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7)));
+        config.announce_port = Some(4242);
+        let dir3 = tempfile::tempdir().expect("创建临时目录失败");
+        let engine = TorrentEngine::new(meta_announce, dir3.path(), config)
+            .await
+            .expect("创建引擎失败");
+        let cancel = CancellationToken::new();
+        let run_cancel = cancel.clone();
+        let task = tokio::spawn(async move { engine.run(run_cancel).await });
+        assert!(
+            wait_until(
+                || recorded
+                    .lock()
+                    .expect("锁")
+                    .iter()
+                    .any(|q| q.contains("event=started")),
+                Duration::from_secs(2),
+            )
+            .await,
+            "应收到 started announce"
+        );
+        let query = recorded.lock().expect("锁")[0].clone();
+        assert!(query.contains("ip=203.0.113.7"), "应带 ip 参数：{query}");
+        assert!(query.contains("port=4242"), "应带覆盖端口：{query}");
+        cancel.cancel();
+        let result = tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("取消后应尽快返回")
+            .expect("任务不应 panic");
+        assert!(
+            matches!(result, Err(EngineError::Cancelled)),
+            "实际：{result:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn ipv6_inbound_seeding_accepts_v6_and_v4() {
+        let data = sample_data(20000);
+        let meta = make_metainfo(16384, &data);
+        let dir = tempfile::tempdir().expect("创建临时目录失败");
+        std::fs::write(dir.path().join("file.bin"), &data).expect("写入预置文件失败");
+        let port = pick_free_port();
+        let mut config = test_config(Vec::new());
+        config.listen_port = Some(port);
+        config.seed_after_complete = true;
+        let engine = TorrentEngine::new(meta.clone(), dir.path(), config)
+            .await
+            .expect("创建引擎失败");
+        let cancel = CancellationToken::new();
+        let run_cancel = cancel.clone();
+        let task = tokio::spawn(async move { engine.run(run_cancel).await });
+        let addr4: SocketAddr = ([127, 0, 0, 1], port).into();
+        wait_port_ready(addr4).await;
+        // IPv6 回环进入做种端下载完整数据；IPv4 回环同样可用。
+        let addr6: SocketAddr = (std::net::Ipv6Addr::LOCALHOST, port).into();
+        let received6 =
+            tokio::time::timeout(Duration::from_secs(5), leecher_download(addr6, &meta))
+                .await
+                .expect("IPv6 leecher 下载超时");
+        assert_eq!(received6, data, "IPv6 入站下载数据应一致");
+        let received4 =
+            tokio::time::timeout(Duration::from_secs(5), leecher_download(addr4, &meta))
+                .await
+                .expect("IPv4 leecher 下载超时");
+        assert_eq!(received4, data, "IPv4 入站下载数据应一致");
+        cancel.cancel();
+        let result = tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("退出超时")
+            .expect("任务不应 panic");
+        assert!(result.is_ok(), "做种取消应返回 Ok：{result:?}");
     }
 }

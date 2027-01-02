@@ -25,7 +25,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::convert::Infallible;
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -52,7 +52,7 @@ use tokio_stream::wrappers::BroadcastStream;
 use tokio_util::sync::CancellationToken;
 use tower_http::services::{ServeDir, ServeFile};
 
-use btd_core::engine::{EngineConfig, EngineError, Progress, TorrentEngine};
+use btd_core::engine::{EngineConfig, EngineError, InboundListener, Progress, TorrentEngine};
 use btd_core::metainfo::{self, FileEntry, FilePriority, Metainfo};
 use btd_core::peer::handshake;
 use btd_core::rate::{RateLimitHandles, RateLimiter};
@@ -93,6 +93,15 @@ pub(crate) struct ServeArgs {
     /// 最大同时做种任务数（含已完成任务重校验中；0 = 不限；M15）
     #[arg(long, default_value_t = 0)]
     pub(crate) max_active_seeds: u64,
+    /// 仅使用 IPv4（M18）：BT 监听只绑 0.0.0.0，不拨号 IPv6 候选，DHT 忽略 IPv6 通告地址
+    #[arg(long)]
+    pub(crate) ipv4_only: bool,
+    /// 向 tracker/DHT 通告的本端 IP（M18）
+    #[arg(long, value_name = "IP")]
+    pub(crate) announce_ip: Option<IpAddr>,
+    /// 向 tracker/DHT 通告的本端端口（M18；默认使用实际监听端口）
+    #[arg(long, value_name = "PORT")]
+    pub(crate) announce_port: Option<u16>,
     /// 默认下载目录（相对路径的文件下载到此目录；不存在时在添加 torrent 时创建）
     #[arg(long)]
     pub(crate) out: PathBuf,
@@ -109,7 +118,7 @@ pub(crate) fn cmd_serve(args: &ServeArgs) -> anyhow::Result<()> {
             .await
             .with_context(|| format!("监听 127.0.0.1:{} 失败", args.port))?;
         let addr = listener.local_addr().context("获取监听地址失败")?;
-        let bt_listener = TcpListener::bind((Ipv4Addr::UNSPECIFIED, args.listen_port))
+        let bt_listener = btd_core::engine::bind_inbound_listener(args.listen_port, args.ipv4_only)
             .await
             .with_context(|| format!("监听 BT 端口 {} 失败", args.listen_port))?;
         let bt_addr = bt_listener.local_addr().context("获取 BT 监听地址失败")?;
@@ -125,6 +134,9 @@ pub(crate) fn cmd_serve(args: &ServeArgs) -> anyhow::Result<()> {
             args.max_up,
             args.max_active_downloads,
             args.max_active_seeds,
+            args.ipv4_only,
+            args.announce_ip,
+            args.announce_port,
         )?;
         run_server(listener, session, PathBuf::from(WEB_DIST_DIR), async {
             let _ = tokio::signal::ctrl_c().await;
@@ -684,7 +696,11 @@ impl InboundRouter {
 }
 
 /// 共享 BT 监听循环：accept 后把连接交给 [`dispatch_inbound`] 按 info_hash 路由。
-async fn run_bt_listener(listener: TcpListener, router: InboundRouter, cancel: CancellationToken) {
+async fn run_bt_listener(
+    listener: InboundListener,
+    router: InboundRouter,
+    cancel: CancellationToken,
+) {
     loop {
         tokio::select! {
             biased;
@@ -937,14 +953,19 @@ impl Session {
     /// `seeding` 为 false 时（`--no-seed`）任务完成后停在 `done` 并停止做种。
     /// `max_down_bps`/`max_up_bps` 为全局限速初值（字节/秒；0 = 不限）。
     /// `max_active_downloads`/`max_active_seeds` 为队列并发上限初值（0 = 不限；M15）。
+    /// `ipv4_only`/`announce_ip`/`announce_port` 为网络选项（M18）。
+    #[allow(clippy::too_many_arguments)]
     fn start(
         default_out_dir: PathBuf,
-        bt_listener: TcpListener,
+        bt_listener: InboundListener,
         seeding: bool,
         max_down_bps: u64,
         max_up_bps: u64,
         max_active_downloads: u64,
         max_active_seeds: u64,
+        ipv4_only: bool,
+        announce_ip: Option<IpAddr>,
+        announce_port: Option<u16>,
     ) -> anyhow::Result<Self> {
         let bt_port = bt_listener
             .local_addr()
@@ -973,6 +994,9 @@ impl Session {
             Arc::clone(&global_down),
             Arc::clone(&global_up),
             Arc::clone(&queue_limits),
+            ipv4_only,
+            announce_ip,
+            announce_port,
         ));
         Ok(Self {
             cmd_tx,
@@ -1192,6 +1216,9 @@ async fn session_actor(
     global_download: Arc<RateLimiter>,
     global_upload: Arc<RateLimiter>,
     queue_limits: Arc<QueueLimits>,
+    ipv4_only: bool,
+    announce_ip: Option<IpAddr>,
+    announce_port: Option<u16>,
 ) {
     let mut entries: BTreeMap<u64, Entry> = BTreeMap::new();
     let mut next_id: u64 = 1;
@@ -1228,6 +1255,9 @@ async fn session_actor(
                         let config = EngineConfig {
                             peer_id: btd_core::tracker::generate_peer_id(),
                             seed_after_complete: seeding,
+                            ipv4_only,
+                            announce_ip,
+                            announce_port,
                             rate_limits: RateLimitHandles {
                                 download: Some(Arc::clone(&download_limit)),
                                 upload: Some(Arc::clone(&upload_limit)),
@@ -2213,7 +2243,7 @@ mod tests {
             .await
             .expect("绑定失败");
         let addr = listener.local_addr().expect("获取地址失败");
-        let bt_listener = TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0))
+        let bt_listener = btd_core::engine::bind_inbound_listener(0, false)
             .await
             .expect("绑定 BT 端口失败");
         let bt_port = bt_listener.local_addr().expect("获取 BT 地址失败").port();
@@ -2225,6 +2255,9 @@ mod tests {
             0,
             0,
             0,
+            false,
+            None,
+            None,
         )
         .expect("启动 Session 失败");
         let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
@@ -4348,12 +4381,23 @@ mod tests {
             .await
             .expect("绑定失败");
         let addr = listener.local_addr().expect("获取地址失败");
-        let bt_listener = TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0))
+        let bt_listener = btd_core::engine::bind_inbound_listener(0, false)
             .await
             .expect("绑定 BT 端口失败");
         let bt_addr = bt_listener.local_addr().expect("获取 BT 地址失败");
-        let session = Session::start(out_dir.path().to_path_buf(), bt_listener, true, 0, 0, 0, 0)
-            .expect("启动 Session 失败");
+        let session = Session::start(
+            out_dir.path().to_path_buf(),
+            bt_listener,
+            true,
+            0,
+            0,
+            0,
+            0,
+            false,
+            None,
+            None,
+        )
+        .expect("启动 Session 失败");
         let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
 
         // 放一个未完成的 torrent（无 peer，会很快进入 error；不影响关闭验证）。

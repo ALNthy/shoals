@@ -92,6 +92,8 @@ pub struct AnnounceParams {
     pub numwant: u32,
     /// 生命周期事件；`None` 表示不发送 `event` 参数。
     pub event: Option<AnnounceEvent>,
+    /// 向 tracker 通告的本端 IP（M18；`None` 不发送 `ip` 参数，由 tracker 按来源地址识别）。
+    pub ip: Option<std::net::IpAddr>,
 }
 
 impl AnnounceParams {
@@ -107,6 +109,7 @@ impl AnnounceParams {
             left,
             numwant: DEFAULT_NUMWANT,
             event: None,
+            ip: None,
         }
     }
 }
@@ -292,6 +295,10 @@ pub fn build_announce_url(
         "&port={}&uploaded={}&downloaded={}&left={}&compact=1&numwant={}",
         params.port, params.uploaded, params.downloaded, params.left, params.numwant
     );
+    // M18：显式通告 IP（`--announce-ip`）；未给出时不发送，保持旧行为。
+    if let Some(ip) = params.ip {
+        let _ = write!(url, "&ip={ip}");
+    }
     // event 只在显式设置时附加在参数末尾；None 时保持 M2 行为（不发送 event）。
     if let Some(event) = params.event {
         url.push_str("&event=");
@@ -563,6 +570,7 @@ mod tests {
             left: 32768,
             numwant: 50,
             event: None,
+            ip: None,
         }
     }
 
@@ -695,6 +703,7 @@ mod tests {
             left: 7,
             numwant: 9,
             event: None,
+            ip: None,
         };
         let url =
             build_announce_url("https://tracker.example/announce", &params).expect("应成功构造");

@@ -12,7 +12,7 @@ use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::fs;
 use std::io::IsTerminal;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -128,6 +128,15 @@ struct DownloadArgs {
     /// 追加 tracker URL（可重复；重复 URL 忽略；每项作为新的一层追加在 torrent 自带 tracker 之后）
     #[arg(long = "tracker", value_name = "URL")]
     trackers: Vec<String>,
+    /// 仅使用 IPv4（M18）：监听只绑 0.0.0.0，不拨号 IPv6 候选
+    #[arg(long)]
+    ipv4_only: bool,
+    /// 向 tracker/DHT 通告的本端 IP（M18）
+    #[arg(long, value_name = "IP")]
+    announce_ip: Option<IpAddr>,
+    /// 向 tracker/DHT 通告的本端端口（M18；默认使用实际监听端口）
+    #[arg(long, value_name = "PORT")]
+    announce_port: Option<u16>,
     /// 启用 DHT（BEP 5）的 UDP 监听端口（0 表示由系统分配随机端口）
     #[arg(long)]
     dht_port: Option<u16>,
@@ -377,6 +386,9 @@ fn cmd_download(args: &DownloadArgs) -> Result<()> {
         listen_port: Some(args.port),
         seed_after_complete: args.seed,
         sequential: args.sequential,
+        ipv4_only: args.ipv4_only,
+        announce_ip: args.announce_ip,
+        announce_port: args.announce_port,
         rate_limits: RateLimitHandles {
             download: (args.max_down > 0).then(|| Arc::new(RateLimiter::new(args.max_down))),
             upload: (args.max_up > 0).then(|| Arc::new(RateLimiter::new(args.max_up))),
@@ -543,6 +555,7 @@ async fn announce_all(metainfo: &Metainfo, args: &PeersArgs) -> Result<Vec<Track
         numwant: args.numwant,
         // peers 子命令不发送 event（M2 行为）。
         event: None,
+        ip: None,
     };
     let timeout = Duration::from_secs(args.timeout);
     let client =

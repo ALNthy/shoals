@@ -34,11 +34,12 @@ cargo run -p btd -- --help
 下载（M5：多 peer、多文件、续传；M8：入站监听与做种；M9：magnet；M10：DHT/UDP tracker/PEX；M12：多 tracker tier（BEP 12）、`--tracker` 追加；M13：`--sequential` 顺序下载）：
 
 ```bash
-cargo run -p btd -- download <torrent|magnet> --out <dir> [--peer 127.0.0.1:6881 ...] [--port 6881] [--seed] [--sequential] [--max-down <B/s>] [--max-up <B/s>] [--tracker <URL> ...] [--dht-port <port>] [--dht-bootstrap <addr> ...]
+cargo run -p btd -- download <torrent|magnet> --out <dir> [--peer 127.0.0.1:6881 ...] [--port 6881] [--seed] [--sequential] [--max-down <B/s>] [--max-up <B/s>] [--tracker <URL> ...] [--ipv4-only] [--announce-ip <IP>] [--announce-port <PORT>] [--dht-port <port>] [--dht-bootstrap <addr> ...]
 ```
 
 - `<torrent>` 也可以是 `magnet:?xt=urn:btih:<40 位 hex 或 32 位 base32>[&tr=...][&dn=...]`（M9）：先通过 BEP 10 扩展握手 + BEP 9 `ut_metadata` 从 `--peer` 或 tracker 返回的 peer 拉取 info 原始字节（16 KiB 分块；拼接后 SHA-1 必须等于 `btih`，错误 metadata 被拒绝并尝试下一个 peer），成功后把重建的 `.torrent` 保存到 `<out>/<name>.torrent`，再走与普通 `.torrent` 相同的下载/做种流程；`dn` 仅作展示，v2（`btmh`）不支持；
 
+- IPv6（M18）：入站默认双栈监听（无 IPv6 环境自动退回 `0.0.0.0`），出站可拨号 tracker/DHT/手动提供的 IPv6 候选；`--ipv4-only` 仅 IPv4 监听且过滤 IPv6 候选；`--announce-ip`/`--announce-port` 覆盖 tracker `ip`/`port` 参数与 DHT 通告地址（DHT 仍仅 IPv4）；
 - `--peer` 可重复且可选，候选与 tracker 返回的 peers 合并；输出目录已有数据时会先重校验（续传），只下载缺失/损坏的 piece；
 - 输出布局：单文件写到 `<out>/<name>`；多文件写到 `<out>/<name>/<路径...>`（`info.name` 作为目录名，与标准客户端/rqbit 一致，便于互通时互相使用对方的数据目录）；断点缓存（M17）写到 `<out>/.shoals-resume-<info_hash>.state`（文件快照 + 已拥有位图），重启时若文件大小/mtime 未变则跳过全量重校验直接续传，文件被修改/截断/删除或缓存损坏时回退完整重校验；
 - `--port`：入站监听端口（绑定 `0.0.0.0`，默认 6881，`0` 由系统分配随机端口）；下载期间即接受入站连接，只提供已通过校验的 piece；对端 request 严格按 plan §3.4 校验，非法/越界请求忽略；
@@ -54,7 +55,7 @@ cargo run -p btd -- download <torrent|magnet> --out <dir> [--peer 127.0.0.1:6881
 ## 守护进程与 HTTP API（serve）
 
 ```bash
-cargo run -p btd -- serve --port 3030 --listen-port 6881 --out <dir> [--no-seed] [--max-down <B/s>] [--max-up <B/s>] [--max-active-downloads N] [--max-active-seeds N]
+cargo run -p btd -- serve --port 3030 --listen-port 6881 --out <dir> [--no-seed] [--max-down <B/s>] [--max-up <B/s>] [--max-active-downloads N] [--max-active-seeds N] [--ipv4-only] [--announce-ip <IP>] [--announce-port <PORT>]
 ```
 
 - HTTP 只监听 `127.0.0.1`（默认端口 3030；`--port 0` 由系统分配）；`--out` 为默认下载目录；同时托管 `web/dist` 静态资源（未知路径回退 `index.html`）。启动时 stderr 打印 `listening on http://127.0.0.1:<port>` 与 `bt listening on 0.0.0.0:<port>`。
