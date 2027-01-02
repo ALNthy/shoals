@@ -23,6 +23,40 @@ cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 ```
 
+## 安装与发布（M33）
+
+### 下载预编译版本
+
+GitHub Releases（<https://github.com/ALNthy/shoals/releases>，由推送 `v*` tag 触发 `.github/workflows/release.yml` 自动构建）提供：
+
+- `shoals-<version>-x86_64-pc-windows-msvc.zip`：含单个 `btd.exe`（**内嵌 `web/dist`**，无需额外前端文件）与 `README.md`/`CHANGELOG.md`
+- `shoals-<version>-x86_64-unknown-linux-gnu.tar.gz`：含 `btd`（同样内嵌 `web/dist`）与 `README.md`/`CHANGELOG.md`
+- `SHA256SUMS.txt`：两平台产物的 SHA-256 校验和
+
+校验并运行（当前版本 `1.0.0`，见 `Cargo.toml` 与 `CHANGELOG.md`）：
+
+```bash
+# Linux
+sha256sum -c SHA256SUMS.txt
+tar -xzf shoals-*-x86_64-unknown-linux-gnu.tar.gz -C shoals
+./shoals/btd --help
+./shoals/btd serve --out ./downloads            # 打开 http://127.0.0.1:3030/
+```
+
+```powershell
+# Windows（PowerShell）
+Get-FileHash .\shoals-*-x86_64-pc-windows-msvc.zip -Algorithm SHA256   # 与 SHA256SUMS.txt 对照
+Expand-Archive .\shoals-*-x86_64-pc-windows-msvc.zip -DestinationPath .\shoals
+.\shoals\btd.exe --help
+.\shoals\btd.exe serve --out .\downloads          # 浏览器打开 http://127.0.0.1:3030/
+```
+
+- 静态资源优先级：`btd serve` 在**当前工作目录**存在 `web/dist/index.html` 时使用文件系统目录（开发模式），否则使用构建时嵌入的资源（发布单二进制）；两者都没有时静态路径返回 404（API 仍可用）。嵌入由 `crates/btd/build.rs` 在构建时扫描 `web/dist` 生成（`cargo:rerun-if-changed` 跟踪每个文件）。
+- 从源码构建发布二进制：`cd web && npm ci && npm run build && cd .. && cargo build --release -p btd`（产物 `target/release/btd[.exe]`）。
+- 本地 dry-run 打包：`bash scripts/release-package.sh`（先构建前端；`--skip-web` 跳过 npm 构建）→ 输出 `dist/shoals-<version>-<host>.{zip|tar.gz}` 与 `dist/SHA256SUMS.txt`（`cd dist && sha256sum -c SHA256SUMS.txt`）。
+- 发布流程：更新 `Cargo.toml` 的 `version` 与 `CHANGELOG.md` → 提交 → `git tag v<version>` 并推送 tag → CI（`release.yml`）在两平台构建、打包、生成 `SHA256SUMS.txt` 并创建 GitHub Release。
+- Docker 镜像未提供（可选；可用官方 Rust 镜像多阶段构建并复制 `btd` 二进制，无额外系统依赖）。
+
 ## 运行
 
 ```bash
@@ -202,6 +236,7 @@ cargo test -p btd-core --release soak -- --ignored --nocapture --test-threads=1
 - **远程访问与鉴权（M29）**：仅单令牌（无多用户/角色/会话/登出/令牌轮换）；令牌经明文 HTTP 传输，远程访问必须配合反向代理 TLS；`--token` 出现在进程命令行参数中且配置文件中的 `token` 明文落盘（注意权限）；令牌存 `localStorage` 并下发 HttpOnly Cookie（可被 XSS 读取）；非回环模式放宽 Host 白名单，防 DNS rebinding 仅依赖令牌；Cookie 为 `SameSite=Strict` 不带 `Secure`；限流按客户端 IP（反向代理后共享代理 IP 桶）且 SSE 长连接只计建立请求；无 CORS 响应头、无 IP 白名单/自动封禁；SSE 的 `?token=` 可能出现在反向代理日志中。
 - **网页添加 BT 链接（M28 适配）**：magnet 元数据获取先并发尝试 magnet 内 `tr` tracker（`http(s)://` 与 `udp://`）与额外 peer，全部失败或无候选时再经 DHT（启用时；serve 无 `--peer` 额外候选）；DHT 查找为并行迭代（每批最多 16 个节点、`request_timeout` 1 s、最多 64 个节点，发现首批 peer 后最多再等 1.5 s 或收满 16 个后 200 ms 即返回，最长 `dht_timeout` 20 s）；元数据拉取对候选 peer 并发进行（最多 16 个同时，单 peer 连接/握手 5 s、读请求 10 s）；公网大量候选 peer 不可达或在握手阶段关闭时返回最后一条失败原因。DHT 每任务独立随机 UDP 端口、仅 IPv4、仅支持 v1/`btih`（v2-only 磁力链接不使用 DHT）；DHT 默认启用但离线环境或公网 bootstrap 不可达时会等满 DHT 查找超时（20 s）后才报 `NoPeers`；`POST /torrents` 的链接请求同步等待后端解析/下载（magnet 最长 60 s、`.torrent` URL 最长 20 s，期间占用该 HTTP 请求）；magnet 的 tracker announce 与 DHT 查找不经 SOCKS5（与 CLI 一致，仅 HTTP `.torrent` 链接下载经代理）；`.torrent` URL 仅支持 `http(s)`、跟随最多 10 次重定向、不校验 `Content-Type`；v2/hybrid magnet 的既有约束（hybrid 仅给 `btmh` 需同时给 `btih` 等）沿用；链接输入上限 8192 字节。
 - **文件选择/优先级/顺序**：跨文件边界 piece 会向 `Skip` 文件写入边界字节（纯 `Skip` 文件不创建）；`high` 优先级仅 core/API 可用（Web 只有 normal/skip 勾选，CLI 无文件选择参数）；`--sequential` 仅 `btd download`；选择变更会取消并重启任务，`error` 状态更新返回 409；serve 的 `progress` 以选中 piece 覆盖字节为分母，`total_bytes` 仍是整个 torrent 大小。
+- **发布工程（M33）**：发布二进制内嵌 `web/dist` 仅在构建时存在 `web/dist` 时生效（未构建前端时嵌入表为空，运行时回退文件系统 `web/dist` 或 404）；无代码签名、自动更新与安装包，仅提供 zip/tar.gz 与 `SHA256SUMS.txt`；Docker 镜像未提供；GitHub Release 由推送 `v*` tag 的 CI 生成（本地无推送时用 `scripts/release-package.sh` dry-run）；交叉编译产物取决于 CI runner 默认工具链（`x86_64-unknown-linux-gnu` 依赖系统 glibc）；发布包只含 `btd` 二进制与 README/CHANGELOG（不含 `fixturegen` 与源码）。
 - **安全加固（M30）**：输出路径逐级拒绝符号链接组件（`StorageError::Symlink`；Windows 无创建符号链接权限时相应测试跳过）；`btd serve` 共享 BT 监听全局并发入站连接上限 256，serve→torrent 与 engine 自建监听的入站队列为有界 64（满时暂停 accept/投递），每 torrent 入站 peer 上限沿用 30；`fuzz/` 为独立 cargo-fuzz crate（7 个目标），本地 Windows 无 nightly/clang 不跑 libFuzzer，由 `cargo test -p btd-core --test fuzz_smoke` 等价覆盖，CI `fuzz` job 在每周定时与手动触发时各跑 60 s；`cargo audit` 在 CI `audit` job 运行（本地曾因无法访问 github.com 拉取 advisory-db 未能执行）；出站连接无进程级总上限、入站不按 IP 限速、BT/HTTP 泛洪防护依赖系统与反向代理、symlink 检查存在本地 TOCTOU 窗口（详见 `docs/security.md`）。
 - **限速、队列与断点缓存**：限速单位为字节/秒（Web 用 KB/s 取整）；上传限速只作用于入站做种，协议控制帧与 magnet 元数据交换不计费，动态调整最多 50ms 生效；队列并发上限默认 0 = 不限；fastresume 无法检测「大小与 mtime 均未变化」的替换，缓存文件默认位于输出目录（启用 `--state-dir` 时统一到 `<state-dir>/fastresume/`，M27），每批写盘成功后额外一次小文件原子写（单 piece 批次等价每 piece 一次）；限速吞吐测试为真实计时 ±15%，极端负载下 CI 可能抖动。
 - **web seed**：仅 `http://`/`https://` 源，不校验 `Content-Range`/ETag/If-Range；`200`（源忽略 Range）会读取完整响应体再切片；单任务在途块上限 4，所有源共享同一伪 peer 身份；源失败退避期间仍持有其 piece 租约，真实 peer 需等源被禁用或租约到期后接手。

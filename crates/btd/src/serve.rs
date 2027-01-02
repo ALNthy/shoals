@@ -31,6 +31,14 @@
 //!   - `--config <PATH>`（可选）：TOML 配置文件提供缺省的启动参数；优先级 CLI 显式 > 配置文件 >
 //!     默认；会话设置的启动初值为 CLI 显式 > 配置文件 > 状态文件保存值 > 默认 0。
 
+/// 构建时嵌入的 `web/dist` 资源（M33，由 `crates/btd/build.rs` 生成）：`(相对路径, 字节)`。
+/// 运行时若工作目录下不存在 `web/dist/index.html` 且该表非空，则用嵌入资源托管 Web UI
+/// （发布单二进制自带前端）；工作目录存在 `web/dist/index.html` 时优先文件系统（开发时改前端
+/// 无需重新编译）。
+mod embedded {
+    include!(concat!(env!("OUT_DIR"), "/embedded_assets.rs"));
+}
+
 use std::collections::{BTreeMap, HashMap};
 use std::convert::Infallible;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -3882,23 +3890,73 @@ fn build_router(session: Session, web_dir: PathBuf, security: SecurityConfig) ->
         rate_limiter: RateLimiterState::default(),
     });
     let index = web_dir.join("index.html");
-    let static_service = ServeDir::new(&web_dir).fallback(ServeFile::new(index));
-    Router::new()
-        .nest("/api/v1", api)
-        .fallback_service(static_service)
-        .layer(middleware::from_fn_with_state(
-            Arc::clone(&state),
-            auth_guard,
-        ))
-        .layer(middleware::from_fn_with_state(
-            Arc::clone(&state),
-            host_origin_guard,
-        ))
-        .layer(middleware::from_fn_with_state(
-            Arc::clone(&state),
-            rate_limit_guard,
-        ))
-        .layer(middleware::from_fn(cache_headers_guard))
+    // M33：静态资源来源——工作目录存在 web/dist/index.html 时用文件系统（开发模式），否则使用
+    // 构建时嵌入的资源（发布单二进制）；两者都没有时回退文件系统（保持 404 行为）。
+    let app = if index.is_file() || embedded::EMBEDDED_ASSETS.is_empty() {
+        let static_service = ServeDir::new(&web_dir).fallback(ServeFile::new(index));
+        Router::new()
+            .nest("/api/v1", api)
+            .fallback_service(static_service)
+    } else {
+        Router::new()
+            .nest("/api/v1", api)
+            .fallback(embedded_assets_handler)
+    };
+    app.layer(middleware::from_fn_with_state(
+        Arc::clone(&state),
+        auth_guard,
+    ))
+    .layer(middleware::from_fn_with_state(
+        Arc::clone(&state),
+        host_origin_guard,
+    ))
+    .layer(middleware::from_fn_with_state(
+        Arc::clone(&state),
+        rate_limit_guard,
+    ))
+    .layer(middleware::from_fn(cache_headers_guard))
+}
+
+/// 托管构建时嵌入的 `web/dist` 资源（M33）：命中返回字节与 Content-Type；非 `/assets/` 的
+/// 未知路径回退 `index.html`（SPA）；`/assets/` 未命中返回 404。缓存头由 `cache_headers_guard` 统一添加。
+async fn embedded_assets_handler(uri: axum::extract::OriginalUri) -> Response {
+    let path = uri.0.path().trim_start_matches('/');
+    let path = if path.is_empty() { "index.html" } else { path };
+    if let Some((name, bytes)) = embedded::EMBEDDED_ASSETS
+        .iter()
+        .find(|(name, _)| *name == path)
+    {
+        return embedded_response(name, bytes);
+    }
+    if !path.starts_with("assets/") {
+        if let Some((name, bytes)) = embedded::EMBEDDED_ASSETS
+            .iter()
+            .find(|(name, _)| *name == "index.html")
+        {
+            return embedded_response(name, bytes);
+        }
+    }
+    (StatusCode::NOT_FOUND, "not found").into_response()
+}
+
+/// 构造嵌入资源的 HTTP 响应（Content-Type 按扩展名推断）。
+fn embedded_response(path: &str, bytes: &'static [u8]) -> Response {
+    let content_type = match path.rsplit('.').next().unwrap_or("") {
+        "html" => "text/html; charset=utf-8",
+        "js" | "mjs" => "text/javascript; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "ico" => "image/x-icon",
+        "json" | "map" => "application/json",
+        "webmanifest" => "application/manifest+json",
+        "txt" => "text/plain; charset=utf-8",
+        "woff2" => "font/woff2",
+        _ => "application/octet-stream",
+    };
+    ([(CONTENT_TYPE, content_type)], bytes).into_response()
 }
 
 #[cfg(test)]
@@ -8435,5 +8493,95 @@ mod tests {
                 "docs/api.md 应记录子命令 `{sub}`"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn embedded_assets_served_when_web_dir_missing() {
+        if embedded::EMBEDDED_ASSETS.is_empty() {
+            // 构建时没有 web/dist（例如未构建前端的 CI test job）：跳过；发布构建与本地构建了
+            // 前端时该表非空并执行以下断言（M33）。
+            return;
+        }
+        let out_dir = tempfile::tempdir().expect("创建临时目录失败");
+        let web_dir = tempfile::tempdir().expect("创建临时目录失败"); // 空目录：无 index.html
+        let server = start_server_with_seeding(out_dir, web_dir, true).await;
+        let client = reqwest::Client::new();
+
+        // 根路径返回嵌入的 index.html，且带 no-cache。
+        let response = client.get(&server.base).send().await.expect("请求失败");
+        assert_eq!(response.status(), 200);
+        let content_type = response
+            .headers()
+            .get("content-type")
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        assert!(
+            content_type.starts_with("text/html"),
+            "content-type 应为 html：{content_type}"
+        );
+        assert_eq!(
+            response
+                .headers()
+                .get("cache-control")
+                .and_then(|value| value.to_str().ok()),
+            Some("no-cache")
+        );
+        let body = response.text().await.expect("读取响应失败");
+        assert!(
+            body.contains("<div id=\"app\">"),
+            "嵌入 index.html 应含 #app：{body}"
+        );
+
+        // /assets/ 命中返回 200 + 长缓存；未命中 404。
+        let asset_path = embedded::EMBEDDED_ASSETS
+            .iter()
+            .map(|(name, _)| *name)
+            .find(|name| name.starts_with("assets/"))
+            .expect("嵌入资源应包含 assets/ 文件");
+        let response = client
+            .get(format!("{}/{}", server.base, asset_path))
+            .send()
+            .await
+            .expect("请求失败");
+        assert_eq!(response.status(), 200);
+        assert_eq!(
+            response
+                .headers()
+                .get("cache-control")
+                .and_then(|value| value.to_str().ok()),
+            Some("public, max-age=31536000, immutable")
+        );
+        assert!(!response.bytes().await.expect("读取响应失败").is_empty());
+        let response = client
+            .get(format!("{}/assets/missing-file.js", server.base))
+            .send()
+            .await
+            .expect("请求失败");
+        assert_eq!(response.status(), 404, "未命中的 assets 路径应 404");
+
+        // SPA 回退：非 /assets/ 未知路径返回嵌入 index.html。
+        let response = client
+            .get(format!("{}/some/spa/route", server.base))
+            .send()
+            .await
+            .expect("请求失败");
+        assert_eq!(response.status(), 200);
+        assert!(
+            response
+                .text()
+                .await
+                .expect("读取响应失败")
+                .contains("<div id=\"app\">")
+        );
+
+        // API 照常工作。
+        let response = client
+            .get(format!("{}/api/v1/session", server.base))
+            .send()
+            .await
+            .expect("请求失败");
+        assert_eq!(response.status(), 200);
+        server.stop().await;
     }
 }
