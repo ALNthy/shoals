@@ -29,12 +29,12 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo run -p btd -- --help
 ```
 
-子命令：`info`、`peers`、`probe`、`download`（多 peer、多文件、续传、入站与做种、magnet、DHT/UDP tracker/PEX、文件选择/优先级/顺序下载、限速、多 tracker tier、IPv6、Fast 扩展、LSD、端口映射、web seed、SOCKS5 代理、BEP 52 v2/hybrid、MSE 加密、uTP）、`serve`（本地守护进程 + HTTP API + Web）——均已实现。
+子命令：`info`、`peers`、`probe`、`download`（多 peer、多文件、续传、入站与做种、magnet、DHT/UDP tracker/PEX、文件选择/优先级/顺序下载、限速、多 tracker tier、IPv6、Fast 扩展、LSD、端口映射、web seed、SOCKS5 代理、BEP 52 v2/hybrid、MSE 加密、uTP）、`doctor`（M31，环境/端口/网络诊断）、`serve`（本地守护进程 + HTTP API + Web）——均已实现。
 
 下载（M5：多 peer、多文件、续传；M8：入站监听与做种；M9：magnet；M10：DHT/UDP tracker/PEX；M12：多 tracker tier（BEP 12）、`--tracker` 追加；M13：`--sequential` 顺序下载）：
 
 ```bash
-cargo run -p btd -- download <torrent|magnet> --out <dir> [--peer 127.0.0.1:6881 ...] [--port 6881] [--seed] [--sequential] [--max-down <B/s>] [--max-up <B/s>] [--tracker <URL> ...] [--ipv4-only] [--announce-ip <IP>] [--announce-port <PORT>] [--lsd] [--portmap] [--portmap-gateway <ADDR>] [--dht-port <port>] [--dht-bootstrap <addr> ...] [--socks5 <ADDR>] [--socks5-user <USER> --socks5-password <PASS>] [--encrypt <disabled|enabled|forced>] [--utp] [--utp-port <PORT>]
+cargo run -p btd -- download <torrent|magnet> --out <dir> [--peer 127.0.0.1:6881 ...] [--port 6881] [--seed] [--sequential] [--skip <PATH> ...] [--high <PATH> ...] [--max-down <B/s>] [--max-up <B/s>] [--tracker <URL> ...] [--ipv4-only] [--announce-ip <IP>] [--announce-port <PORT>] [--lsd] [--portmap] [--portmap-gateway <ADDR>] [--dht-port <port>] [--dht-bootstrap <addr> ...] [--socks5 <ADDR>] [--socks5-user <USER> --socks5-password <PASS>] [--encrypt <disabled|enabled|forced>] [--utp] [--utp-port <PORT>] [--json]
 ```
 
 - `<torrent>` 也可以是 `magnet:?xt=urn:btih:<40 位 hex 或 32 位 base32>[&tr=...][&dn=...]`（M9）：先通过 BEP 10 扩展握手 + BEP 9 `ut_metadata` 从 `--peer`、tracker（`tr=` 中的 `http(s)://` 与 `udp://`，M28 适配补充 udp）或启用 DHT（`--dht-port`/`--dht-bootstrap`）时的 DHT 发现的 peer 拉取 info 原始字节（16 KiB 分块；拼接后 SHA-1 必须等于 `btih`，错误 metadata 被拒绝并尝试下一个 peer），成功后把重建的 `.torrent` 保存到 `<out>/<name>.torrent`，再走与普通 `.torrent` 相同的下载/做种流程；`dn` 仅作展示；v2 magnet 支持 `btmh`（单 piece 文件直接用 `pieces root` 校验，多 piece 文件经 BEP 52 `hash request` 拉取 piece 层）；
@@ -45,6 +45,7 @@ cargo run -p btd -- download <torrent|magnet> --out <dir> [--peer 127.0.0.1:6881
 - `--port`：入站监听端口（绑定 `0.0.0.0`，默认 6881，`0` 由系统分配随机端口）；下载期间即接受入站连接，只提供已通过校验的 piece；对端 request 严格按 plan §3.4 校验，非法/越界请求忽略；
 - 做种（M8）：最多同时 unchoke 4 个入站 peer，默认每 30s 周期轮换；`--seed` 时下载完成后继续做种（tracker 收到 `completed` 后保持周期 announce，Ctrl-C 退出时 announce `stopped` 并以退出码 0 结束）；不做种时 Ctrl-C 取消下载，已落盘的 piece 保留可再次运行续传；
 - `--sequential`（M13）：顺序下载，按 piece index 从小到大请求（忽略优先级与 rarest-first）；
+- 文件选择（M31）：`--skip <PATH>`（可重复）跳过指定文件（不创建、不下载、不写盘），`--high <PATH>`（可重复）优先下载指定文件；路径为 torrent 内相对路径（多文件用 `/` 连接，如 `sub/b.bin`；单文件为文件名）；未知路径或同一文件同时出现在两者中报错退出 1；`--sequential` 时 `--high` 不改变请求顺序（`--skip` 仍生效）。`download --help` 按「网络 / 文件与顺序 / 限速 / 输出」分组列出全部参数；
 - 限速（M14）：`--max-down <字节/秒>`、`--max-up <字节/秒>`（0/省略 = 不限）用令牌桶限制本 torrent 的下载/上传吞吐（本地回环下载与做种上传同样受限，取消时立即退出等待）；
 - 多 tracker 层级（M16，BEP 12）：按 `announce-list` 的层顺序尝试 tracker、层内按顺序轮换；当前 tracker 失败时切换到层内下一个、再切后续层；每个 tracker 独立指数退避（30s 起、上限 30min，成功后清零）；周期阶段全部 tracker 退避时等待最早到期再试（可恢复）；`--tracker <URL>` 可重复，每项作为新层追加在末尾（重复 URL 忽略）；
 - LSD（M20，BEP 14）：`--lsd` 启用本地服务发现（组播 239.192.152.143:6771，默认关闭）：周期发送 `NOTIFY ssdp:alive`，按 info_hash 发现局域网 peer，并响应 `BT-SEARCH`（单播回复 alive）；加入组播失败只记日志；
@@ -58,7 +59,26 @@ cargo run -p btd -- download <torrent|magnet> --out <dir> [--peer 127.0.0.1:6881
 - UDP tracker（M10，BEP 15）：tracker URL 支持 `udp://host:port/announce`（connect + announce，超时重试 3 次，错误包按失败处理）；
 - Fast 扩展（M19，BEP 6）：握手声明 fast 位；支持 `HaveAll`/`HaveNone`（全拥有/全无时替代 bitfield）、`SuggestPiece`/`AllowedFast` 解码忽略、`RejectRequest`（被拒绝的块退回重排，租约到期前不再向同一 peer 重试同一块，避免死循环）；
 - PEX（M10，BEP 11）：出站连接默认置扩展位并发送只声明 `ut_pex` 的 BEP 10 扩展握手，收到对端 PEX 的 `added` 列表即加入候选并拨号；默认每 60s 把已知未拉黑候选（排除对端自身）发送给声明了 `ut_pex` 的对端；
-- 进度行与 tracing 日志写 stderr，完成时 stdout 输出一行结果；`up_bps` 按入站上传字节统计。
+- 进度行与 tracing 日志写 stderr，完成时 stdout 输出一行结果（`--json` 时为一行 JSON，见下「输出约定（M31）」）；`up_bps` 按入站上传字节统计。
+
+## 诊断（doctor，M31）
+
+```bash
+cargo run -p btd -- doctor [--json] [--port 3030] [--listen-port 6881] [--dht-bootstrap <HOST:PORT> ...] [--out <DIR>]
+```
+
+- 检查项（固定顺序）：`env`（版本/OS/架构）、`web_dist`（`web/dist/index.html` 存在，缺失为 warn）、`cwd_writable`（当前目录写探测）、`out_dir`（仅 `--out` 给出：存在目录写探测，不存在检查最近已存在祖先目录，路径是文件或不可写为 fail）、`http_port`（绑定 `127.0.0.1:<port>`）、`bt_port`（绑定 `0.0.0.0:<listen-port>`）、`dht_udp`（随机 UDP 端口可绑定）、`dht_bootstrap`（默认列表与 `btd serve` 相同；解析 IPv4 后并发发 DHT `ping`，最多等 1.5 s：≥1 响应 ok、0 响应或无法解析 warn）。
+- 人类可读输出每行 `[ok|warn|fail] <name>: <detail>`；`--json` 输出 `{ok, version, checks:[{name, status, detail}]}`（pretty）。
+- 退出码：存在 `fail` 项 → 退出 1（报告仍写 stdout，stderr `error: 诊断发现 N 项失败`）；否则退出 0（warn 不影响退出码）；参数错误 2。
+- 限制：DHT 探测仅 IPv4 且为尽力而为（离线环境 `dht_bootstrap` 为 warn）；`--out` 不存在时不创建目录；`web_dist` 相对当前工作目录检查（与 `btd serve` 默认一致）。
+
+## 输出约定（M31）
+
+- 所有子命令结果写 stdout；`download` 进度行（每秒 `progress: <done>/<total> pieces, <bytes>/<total> bytes, peers=<n>`）、tracing 日志与错误（`error: ...`）写 stderr；退出码 0 成功 / 1 可处理失败 / 2 用法错误。
+- `--json` 覆盖 `info`、`peers`、`probe`、`download`、`doctor`（`btd serve` 是长驻进程，不提供 `--json`）：启用时 stdout 只输出一个合法 JSON 文档（`info`/`doctor` 为 pretty；`peers`/`probe`/`download` 为单行 compact），不混入进度或日志。
+  - `probe --json`：`{addr, peer_id, reserved, extensions:{extended, dht, fast}, pieces:{have, total}|null, have:[u32]}`。
+  - `download --json`：`{name, info_hash, out_dir, total_bytes, piece_count, resumed_pieces, downloaded_pieces, peers_used, seeding}`（`--seed` 做种模式在下载完成时输出后继续做种）。
+  - `doctor --json`：`{ok, version, checks:[{name, status, detail}]}`。
 
 ## 守护进程与 HTTP API（serve）
 

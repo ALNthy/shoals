@@ -41,12 +41,12 @@ fn run(args: &[&str]) -> (Option<i32>, String, String) {
 
 // ---------- M0 冒烟 ----------
 
-/// `--help` 应成功退出并列出全部 5 个子命令。
+/// `--help` 应成功退出并列出全部 6 个子命令（M31 新增 doctor）。
 #[test]
 fn help_lists_all_subcommands() {
     let (code, stdout, _) = run(&["--help"]);
     assert_eq!(code, Some(0), "--help 应退出 0");
-    for name in ["info", "peers", "probe", "download", "serve"] {
+    for name in ["info", "peers", "probe", "download", "doctor", "serve"] {
         assert!(
             stdout.contains(name),
             "--help 应列出子命令 {name}，实际输出：\n{stdout}"
@@ -2584,4 +2584,429 @@ fn serve_with_token_requires_token_for_http() {
     assert_eq!(status, 200, "带令牌首页应返回 200：{body}");
     assert!(body.contains("shoals-token"), "首页应返回构建产物：{body}");
     server.kill();
+}
+
+// ---------- M31：CLI 完善与诊断 ----------
+
+/// 把字节转小写 hex（测试断言用）。
+fn hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        out.push_str(&format!("{byte:02x}"));
+    }
+    out
+}
+
+#[test]
+fn download_help_lists_json_skip_high_and_groups() {
+    let (code, stdout, _) = run(&["download", "--help"]);
+    assert_eq!(code, Some(0), "download --help 应退出 0");
+    for needle in [
+        "--json",
+        "--skip",
+        "--high",
+        "网络",
+        "文件与顺序",
+        "限速",
+        "输出",
+    ] {
+        assert!(
+            stdout.contains(needle),
+            "download --help 应包含 {needle}：\n{stdout}"
+        );
+    }
+}
+
+#[test]
+fn doctor_help_lists_options() {
+    let (code, stdout, _) = run(&["doctor", "--help"]);
+    assert_eq!(code, Some(0), "doctor --help 应退出 0");
+    for flag in [
+        "--port",
+        "--listen-port",
+        "--dht-bootstrap",
+        "--out",
+        "--json",
+    ] {
+        assert!(
+            stdout.contains(flag),
+            "doctor --help 应列出 {flag}：\n{stdout}"
+        );
+    }
+}
+
+#[test]
+fn probe_json_outputs_fields_with_and_without_bitfield() {
+    // 有 bitfield 与 have 的对端。
+    let mut handshake = Handshake::new(SINGLE_ONE_PIECE_INFO_HASH, DUMMY_PEER_ID);
+    handshake.reserved = [0, 0, 0, 0, 0, 0x10, 0, 0x05];
+    let mut response = handshake.encode().to_vec();
+    response.extend_from_slice(&frame(4, &0u32.to_be_bytes()));
+    response.extend_from_slice(&frame(5, &[0x80]));
+    let addr = spawn_dummy_peer(response);
+    let torrent = fixture("single-one-piece.torrent");
+    let torrent_text = torrent.to_str().expect("夹具路径应为 UTF-8");
+    let addr_text = addr.to_string();
+    let (code, stdout, stderr) = run(&[
+        "probe",
+        &addr_text,
+        "--torrent",
+        torrent_text,
+        "--timeout",
+        "2",
+        "--wait",
+        "1",
+        "--json",
+    ]);
+    assert_eq!(code, Some(0), "probe --json 应退出 0，stderr：\n{stderr}");
+    assert!(stderr.is_empty(), "成功时 stderr 应为空：\n{stderr}");
+    // 单行 JSON：除末尾换行外不含换行。
+    assert_eq!(stdout.matches('\n').count(), 1, "应为单行 JSON：\n{stdout}");
+    let json: serde_json::Value = serde_json::from_str(&stdout).expect("stdout 应为 JSON");
+    assert_eq!(json["addr"], addr_text);
+    assert_eq!(json["peer_id"], "33".repeat(20));
+    assert_eq!(json["reserved"], "0000000000100005");
+    assert_eq!(json["extensions"]["extended"], true);
+    assert_eq!(json["extensions"]["dht"], true);
+    assert_eq!(json["extensions"]["fast"], true);
+    assert_eq!(json["pieces"]["have"], 1);
+    assert_eq!(json["pieces"]["total"], 1);
+    assert_eq!(json["have"], serde_json::json!([0]));
+
+    // 无 bitfield：握手后立即关闭。
+    let handshake = Handshake::new(SINGLE_ONE_PIECE_INFO_HASH, DUMMY_PEER_ID);
+    let addr = spawn_dummy_peer(handshake.encode().to_vec());
+    let addr_text = addr.to_string();
+    let (code, stdout, stderr) = run(&[
+        "probe",
+        &addr_text,
+        "--torrent",
+        torrent_text,
+        "--timeout",
+        "2",
+        "--wait",
+        "1",
+        "--json",
+    ]);
+    assert_eq!(code, Some(0), "probe --json 应退出 0，stderr：\n{stderr}");
+    let json: serde_json::Value = serde_json::from_str(&stdout).expect("stdout 应为 JSON");
+    assert_eq!(json["reserved"], "0000000000000000");
+    assert_eq!(json["extensions"]["extended"], false);
+    assert_eq!(json["extensions"]["dht"], false);
+    assert_eq!(json["extensions"]["fast"], false);
+    assert!(
+        json["pieces"].is_null(),
+        "无 bitfield 时 pieces 应为 null：{json}"
+    );
+    assert_eq!(json["have"], serde_json::json!([]));
+}
+
+#[test]
+fn download_json_outputs_single_line_result() {
+    let data = sample_data(40000);
+    let torrent_bytes = build_real_torrent("sample.bin", &data, 16384);
+    let meta = btd_core::metainfo::from_bytes(&torrent_bytes).expect("生成的 torrent 应合法");
+    let addr = spawn_seeder(
+        meta.info_hash,
+        meta.piece_count,
+        data.clone(),
+        meta.piece_length,
+    );
+    let dir = tempfile::tempdir().expect("创建临时目录失败");
+    let torrent_path = write_torrent(&dir, "sample.torrent", &torrent_bytes);
+    let out_dir = dir.path().join("out");
+    let out_text = out_dir.to_str().expect("路径应为 UTF-8");
+    let (code, stdout, stderr) = run(&[
+        "download",
+        &torrent_path,
+        "--out",
+        out_text,
+        "--port",
+        "0",
+        "--peer",
+        &addr.to_string(),
+        "--json",
+    ]);
+    assert_eq!(
+        code,
+        Some(0),
+        "download --json 应退出 0，stderr：\n{stderr}"
+    );
+    assert_eq!(stdout.matches('\n').count(), 1, "应为单行 JSON：\n{stdout}");
+    let json: serde_json::Value = serde_json::from_str(&stdout).expect("stdout 应为 JSON");
+    assert_eq!(json["name"], "sample.bin");
+    assert_eq!(json["info_hash"], hex(&meta.info_hash).as_str());
+    assert_eq!(json["out_dir"], out_text);
+    assert_eq!(json["total_bytes"], 40000);
+    assert_eq!(json["piece_count"], 3);
+    assert_eq!(json["resumed_pieces"], 0);
+    assert_eq!(json["downloaded_pieces"], 3);
+    assert!(
+        json["peers_used"].as_u64().unwrap_or(0) >= 1,
+        "应至少使用 1 个 peer：{json}"
+    );
+    assert_eq!(json["seeding"], false);
+    assert_eq!(
+        std::fs::read(out_dir.join("sample.bin")).expect("应生成 sample.bin"),
+        data
+    );
+}
+
+#[test]
+fn download_file_priority_flags_validate_and_download() {
+    let data = sample_data(40000);
+    let torrent_bytes = build_real_torrent("sample.bin", &data, 16384);
+    let dir = tempfile::tempdir().expect("创建临时目录失败");
+    let torrent_path = write_torrent(&dir, "sample.torrent", &torrent_bytes);
+    let out_dir = dir.path().join("out");
+    let out_text = out_dir.to_str().expect("路径应为 UTF-8");
+    let torrent_text = torrent_path.as_str();
+
+    // 未知路径：退出 1，stderr 列出可用文件。
+    let (code, stdout, stderr) = run(&[
+        "download",
+        torrent_text,
+        "--out",
+        out_text,
+        "--skip",
+        "nope.bin",
+    ]);
+    assert_eq!(code, Some(1), "未知 --skip 路径应退出 1：\n{stderr}");
+    assert!(stdout.is_empty(), "失败时 stdout 应为空：\n{stdout}");
+    assert!(
+        stderr.starts_with("error: ")
+            && stderr.contains("nope.bin")
+            && stderr.contains("sample.bin"),
+        "错误应指明未知路径与可用文件：\n{stderr}"
+    );
+
+    // 同一文件同时在 --skip 与 --high：退出 1。
+    let (code, _, stderr) = run(&[
+        "download",
+        torrent_text,
+        "--out",
+        out_text,
+        "--skip",
+        "sample.bin",
+        "--high",
+        "sample.bin",
+    ]);
+    assert_eq!(code, Some(1), "冲突路径应退出 1：\n{stderr}");
+    assert!(stderr.contains("不能同时在"), "错误应说明冲突：\n{stderr}");
+
+    // --high 指定存在的文件：正常下载（人类可读输出不回归）。
+    let meta = btd_core::metainfo::from_bytes(&torrent_bytes).expect("生成的 torrent 应合法");
+    let addr = spawn_seeder(
+        meta.info_hash,
+        meta.piece_count,
+        data.clone(),
+        meta.piece_length,
+    );
+    let (code, stdout, stderr) = run(&[
+        "download",
+        torrent_text,
+        "--out",
+        out_text,
+        "--port",
+        "0",
+        "--peer",
+        &addr.to_string(),
+        "--high",
+        "sample.bin",
+    ]);
+    assert_eq!(code, Some(0), "--high 下载应成功，stderr：\n{stderr}");
+    let expected = format!("Downloaded sample.bin (40000 bytes, 3 pieces) to {out_text}\n");
+    assert_eq!(stdout, expected);
+}
+
+/// 本地 mock DHT 节点（UDP）：对收到的 KRPC 查询回显事务 id 并回 `ping` 响应（M31 doctor 测试用）。
+fn spawn_mock_dht_udp() -> std::net::SocketAddr {
+    let socket = std::net::UdpSocket::bind("127.0.0.1:0").expect("绑定 mock DHT 失败");
+    let addr = socket.local_addr().expect("获取 mock DHT 地址失败");
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 2048];
+        while let Ok((n, src)) = socket.recv_from(&mut buf) {
+            let Ok(node) = btd_core::bencode::parse(&buf[..n]) else {
+                continue;
+            };
+            let Some(tid) = node.get(b"t").and_then(Node::as_bytes) else {
+                continue;
+            };
+            let response =
+                btd_core::dht::build_response(tid, vec![("id", Node::bytes(vec![0x11u8; 20]))]);
+            let _ = socket.send_to(&response, src);
+        }
+    });
+    addr
+}
+
+/// 从 doctor 的 JSON 报告中取某项检查的状态字符串。
+fn doctor_status(report: &serde_json::Value, name: &str) -> Option<String> {
+    report["checks"]
+        .as_array()?
+        .iter()
+        .find(|check| check["name"] == name)
+        .and_then(|check| check["status"].as_str())
+        .map(ToString::to_string)
+}
+
+#[test]
+fn doctor_json_reports_checks_and_exits_0_with_mock_dht() {
+    let dht = spawn_mock_dht_udp();
+    let dir = tempfile::tempdir().expect("创建临时目录失败");
+    let out = dir.path().join("out");
+    let (code, stdout, stderr) = run(&[
+        "doctor",
+        "--json",
+        "--port",
+        "0",
+        "--listen-port",
+        "0",
+        "--dht-bootstrap",
+        &dht.to_string(),
+        "--out",
+        out.to_str().expect("UTF-8"),
+    ]);
+    assert_eq!(code, Some(0), "doctor 应退出 0，stderr：\n{stderr}");
+    let report: serde_json::Value = serde_json::from_str(&stdout).expect("stdout 应为 JSON");
+    assert_eq!(report["ok"], true, "报告：{report}");
+    assert_eq!(
+        report["version"],
+        format!("shoals {}", env!("CARGO_PKG_VERSION"))
+    );
+    for name in [
+        "env",
+        "cwd_writable",
+        "out_dir",
+        "http_port",
+        "bt_port",
+        "dht_udp",
+        "dht_bootstrap",
+    ] {
+        assert_eq!(
+            doctor_status(&report, name).as_deref(),
+            Some("ok"),
+            "检查项 {name} 应为 ok：{report}"
+        );
+    }
+    assert!(
+        matches!(
+            doctor_status(&report, "web_dist").as_deref(),
+            Some("ok") | Some("warn")
+        ),
+        "web_dist 应为 ok 或 warn：{report}"
+    );
+}
+
+#[test]
+fn doctor_human_output_lines_and_exit_0() {
+    let dht = spawn_mock_dht_udp();
+    let (code, stdout, stderr) = run(&[
+        "doctor",
+        "--port",
+        "0",
+        "--listen-port",
+        "0",
+        "--dht-bootstrap",
+        &dht.to_string(),
+    ]);
+    assert_eq!(code, Some(0), "doctor 应退出 0，stderr：\n{stderr}");
+    for line in stdout.lines() {
+        assert!(
+            line.starts_with("[ok] ") || line.starts_with("[warn] ") || line.starts_with("[fail] "),
+            "每行应以 [ok|warn|fail] 开头：\n{line}"
+        );
+    }
+    assert!(stdout.contains("[ok] env: "), "应包含 env 检查：\n{stdout}");
+    assert!(
+        stdout.contains("[ok] http_port: "),
+        "应包含 http_port 检查：\n{stdout}"
+    );
+    assert!(
+        stdout.contains("[ok] dht_bootstrap: 1/1 "),
+        "应包含 dht_bootstrap 响应：\n{stdout}"
+    );
+}
+
+#[test]
+fn doctor_port_in_use_fails_exit_1_and_still_outputs_json() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("绑定失败");
+    let port = listener.local_addr().expect("获取地址失败").port();
+    let dht = spawn_mock_dht_udp();
+    let (code, stdout, stderr) = run(&[
+        "doctor",
+        "--json",
+        "--port",
+        &port.to_string(),
+        "--listen-port",
+        "0",
+        "--dht-bootstrap",
+        &dht.to_string(),
+    ]);
+    assert_eq!(code, Some(1), "端口被占用应退出 1：\n{stderr}");
+    assert!(
+        stderr.starts_with("error: "),
+        "stderr 应以 error: 开头：\n{stderr}"
+    );
+    let report: serde_json::Value = serde_json::from_str(&stdout).expect("stdout 仍应为 JSON");
+    assert_eq!(report["ok"], false);
+    assert_eq!(doctor_status(&report, "http_port").as_deref(), Some("fail"));
+    drop(listener);
+}
+
+#[test]
+fn doctor_out_is_file_fails_exit_1() {
+    let dht = spawn_mock_dht_udp();
+    let dir = tempfile::tempdir().expect("创建临时目录失败");
+    let file = dir.path().join("not-a-dir");
+    std::fs::write(&file, b"x").expect("写文件失败");
+    let (code, stdout, stderr) = run(&[
+        "doctor",
+        "--json",
+        "--port",
+        "0",
+        "--listen-port",
+        "0",
+        "--dht-bootstrap",
+        &dht.to_string(),
+        "--out",
+        file.to_str().expect("UTF-8"),
+    ]);
+    assert_eq!(code, Some(1), "--out 指向文件应退出 1：\n{stderr}");
+    let report: serde_json::Value = serde_json::from_str(&stdout).expect("stdout 仍应为 JSON");
+    assert_eq!(report["ok"], false);
+    assert_eq!(doctor_status(&report, "out_dir").as_deref(), Some("fail"));
+    assert!(
+        stderr.contains("1 项失败"),
+        "stderr 应说明失败项数：\n{stderr}"
+    );
+}
+
+#[test]
+fn doctor_unreachable_dht_warns_but_exits_0() {
+    // 绑定但不读取的 UDP 端口：doctor 的 ping 不会得到响应 → warn，不影响退出码。
+    let silent = std::net::UdpSocket::bind("127.0.0.1:0").expect("绑定 UDP 失败");
+    let addr = silent.local_addr().expect("获取地址失败");
+    let (code, stdout, stderr) = run(&[
+        "doctor",
+        "--json",
+        "--port",
+        "0",
+        "--listen-port",
+        "0",
+        "--dht-bootstrap",
+        &addr.to_string(),
+    ]);
+    assert_eq!(
+        code,
+        Some(0),
+        "bootstrap 无响应应为 warn 而非失败：\n{stderr}"
+    );
+    let report: serde_json::Value = serde_json::from_str(&stdout).expect("stdout 应为 JSON");
+    assert_eq!(report["ok"], true);
+    assert_eq!(
+        doctor_status(&report, "dht_bootstrap").as_deref(),
+        Some("warn")
+    );
+    drop(silent);
 }

@@ -1,7 +1,8 @@
 //! `btd`：BitTorrent 下载器的命令行入口。
 //!
 //! 子命令：`info`（M1，解析 `.torrent` 并展示元数据）、`peers`（M2，通过 HTTP(S) tracker 查询 peer）、
-//! `probe`（M3，对单个 peer 做握手 + 消息探测）、`download`（M4/M5，多 peer 下载与续传）、
+//! `probe`（M3，对单个 peer 做握手 + 消息探测）、`download`（M4/M5，多 peer 下载与续传；M31 新增
+//! `--skip`/`--high` 文件选择与 `--json`）、`doctor`（M31，环境/端口/网络诊断）、
 //! `serve`（M6，本地守护进程 + HTTP API + 静态资源，见 [`serve`]；M27 支持可选状态目录与
 //! TOML 配置文件，见 [`state`] 与 [`config`]）。
 
@@ -11,11 +12,11 @@ mod config;
 mod serve;
 mod state;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::fmt::Write as _;
 use std::fs;
 use std::io::IsTerminal;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -24,7 +25,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use btd_core::engine::{DownloadStats, EngineConfig, TorrentEngine};
 use btd_core::magnet::{self, MagnetOptions};
-use btd_core::metainfo::{self, Metainfo};
+use btd_core::metainfo::{self, FilePriority, Metainfo};
 use btd_core::peer::bitfield::format_ranges;
 use btd_core::peer::conn::{self, ProbeOptions, ProbeResult};
 use btd_core::rate::{RateLimitHandles, RateLimiter};
@@ -98,6 +99,8 @@ enum Command {
     Probe(ProbeArgs),
     /// 下载 .torrent（M4 已实现：单 peer）
     Download(DownloadArgs),
+    /// 环境 / 端口 / 网络诊断（M31）
+    Doctor(DoctorArgs),
     /// 启动本地守护进程与 HTTP API（M6 已实现）
     Serve(serve::ServeArgs),
 }
@@ -135,6 +138,9 @@ struct ProbeArgs {
     /// 握手成功后收集消息的总时长（秒，默认 3）
     #[arg(long, default_value_t = 3)]
     wait: u64,
+    /// 以 JSON 输出（M31：stdout 只输出 JSON）
+    #[arg(long)]
+    json: bool,
 }
 
 /// `btd download` 的参数。
@@ -143,71 +149,87 @@ struct DownloadArgs {
     /// .torrent 文件路径
     path: PathBuf,
     /// 输出目录（不存在时自动创建）
-    #[arg(long)]
+    #[arg(long, help_heading = "输出")]
     out: PathBuf,
     /// 对端地址（可重复指定；与 tracker 返回的候选合并使用）
-    #[arg(long = "peer", value_name = "ADDR")]
+    #[arg(long = "peer", value_name = "ADDR", help_heading = "网络")]
     peers: Vec<SocketAddr>,
     /// 入站监听端口（绑定 0.0.0.0；默认 6881；0 表示由系统分配随机端口）
-    #[arg(long, default_value_t = 6881)]
+    #[arg(long, default_value_t = 6881, help_heading = "网络")]
     port: u16,
     /// 下载完成后继续做种（端口保持监听，Ctrl-C 退出）
-    #[arg(long)]
+    #[arg(long, help_heading = "输出")]
     seed: bool,
     /// 顺序下载：按 piece index 从小到大请求（忽略优先级与 rarest-first）
-    #[arg(long)]
+    #[arg(long, help_heading = "文件与顺序")]
     sequential: bool,
     /// 每 torrent 下载限速（字节/秒；0 = 不限）
-    #[arg(long, default_value_t = 0)]
+    #[arg(long, default_value_t = 0, help_heading = "限速")]
     max_down: u64,
     /// 每 torrent 上传限速（字节/秒；0 = 不限）
-    #[arg(long, default_value_t = 0)]
+    #[arg(long, default_value_t = 0, help_heading = "限速")]
     max_up: u64,
     /// 追加 tracker URL（可重复；重复 URL 忽略；每项作为新的一层追加在 torrent 自带 tracker 之后）
-    #[arg(long = "tracker", value_name = "URL")]
+    #[arg(long = "tracker", value_name = "URL", help_heading = "网络")]
     trackers: Vec<String>,
     /// 仅使用 IPv4（M18）：监听只绑 0.0.0.0，不拨号 IPv6 候选
-    #[arg(long)]
+    #[arg(long, help_heading = "网络")]
     ipv4_only: bool,
     /// 向 tracker/DHT 通告的本端 IP（M18）
-    #[arg(long, value_name = "IP")]
+    #[arg(long, value_name = "IP", help_heading = "网络")]
     announce_ip: Option<IpAddr>,
     /// 向 tracker/DHT 通告的本端端口（M18；默认使用实际监听端口）
-    #[arg(long, value_name = "PORT")]
+    #[arg(long, value_name = "PORT", help_heading = "网络")]
     announce_port: Option<u16>,
     /// 启用本地服务发现 LSD（M20，BEP 14）
-    #[arg(long)]
+    #[arg(long, help_heading = "网络")]
     lsd: bool,
     /// 启用 NAT-PMP/UPnP 端口映射（M20）
-    #[arg(long)]
+    #[arg(long, help_heading = "网络")]
     portmap: bool,
     /// NAT-PMP 网关地址（默认 192.168.1.1:5351）
-    #[arg(long, value_name = "ADDR")]
+    #[arg(long, value_name = "ADDR", help_heading = "网络")]
     portmap_gateway: Option<SocketAddr>,
     /// 出站 SOCKS5 代理地址（peer 连接与 HTTP(S) tracker/web seed 经代理；UDP tracker 跳过）
-    #[arg(long, value_name = "ADDR")]
+    #[arg(long, value_name = "ADDR", help_heading = "网络")]
     socks5: Option<SocketAddr>,
     /// SOCKS5 用户名（需与 --socks5-password 同时给出）
-    #[arg(long, requires_all = ["socks5", "socks5_password"])]
+    #[arg(long, requires_all = ["socks5", "socks5_password"], help_heading = "网络")]
     socks5_user: Option<String>,
     /// SOCKS5 密码（需与 --socks5-user 同时给出）
-    #[arg(long, requires_all = ["socks5", "socks5_user"])]
+    #[arg(long, requires_all = ["socks5", "socks5_user"], help_heading = "网络")]
     socks5_password: Option<String>,
     /// 出站 MSE/PE 加密策略（M24）：disabled（默认）/enabled（尽力，失败回退明文）/forced（强制）
-    #[arg(long, value_name = "POLICY", value_enum, default_value = "disabled")]
+    #[arg(
+        long,
+        value_name = "POLICY",
+        value_enum,
+        default_value = "disabled",
+        help_heading = "网络"
+    )]
     encrypt: EncryptArg,
     /// 启用 uTP（M25，BEP 29）：出站优先 uTP（失败回退 TCP），监听时同时绑定 UDP uTP 端口
-    #[arg(long)]
+    #[arg(long, help_heading = "网络")]
     utp: bool,
     /// uTP UDP 监听端口（默认与 --port 同号；0 由系统分配随机端口；需与 --utp 同时使用）
-    #[arg(long, value_name = "PORT", requires = "utp")]
+    #[arg(long, value_name = "PORT", requires = "utp", help_heading = "网络")]
     utp_port: Option<u16>,
     /// 启用 DHT（BEP 5）的 UDP 监听端口（0 表示由系统分配随机端口）
-    #[arg(long)]
+    #[arg(long, help_heading = "网络")]
     dht_port: Option<u16>,
     /// DHT bootstrap 节点地址（可重复指定；给出即启用 DHT，未给 --dht-port 时用随机端口）
-    #[arg(long = "dht-bootstrap", value_name = "ADDR")]
+    #[arg(long = "dht-bootstrap", value_name = "ADDR", help_heading = "网络")]
     dht_bootstrap: Vec<SocketAddr>,
+    /// 跳过指定文件（M31；可重复；路径为 torrent 内相对路径：多文件用 `/` 连接、单文件为文件名）：
+    /// 不创建、不下载、不写盘
+    #[arg(long = "skip", value_name = "PATH", help_heading = "文件与顺序")]
+    skip: Vec<String>,
+    /// 优先下载指定文件（M31；可重复；路径规则同 --skip；不能与 --skip 指向同一文件）
+    #[arg(long = "high", value_name = "PATH", help_heading = "文件与顺序")]
+    high: Vec<String>,
+    /// 以 JSON 输出最终结果（M31：stdout 只输出一行 JSON；进度与日志仍写 stderr）
+    #[arg(long, help_heading = "输出")]
+    json: bool,
 }
 
 fn main() -> ExitCode {
@@ -243,6 +265,7 @@ fn run(cli: Cli, matches: &clap::ArgMatches) -> Result<()> {
         Command::Peers(args) => cmd_peers(&args),
         Command::Probe(args) => cmd_probe(&args),
         Command::Download(args) => cmd_download(&args),
+        Command::Doctor(args) => cmd_doctor(&args),
         Command::Serve(args) => {
             let serve_matches = matches
                 .subcommand_matches("serve")
@@ -250,6 +273,346 @@ fn run(cli: Cli, matches: &clap::ArgMatches) -> Result<()> {
             serve::cmd_serve(&args, serve_matches)
         }
     }
+}
+
+/// `btd doctor` 的参数（M31）。
+#[derive(Debug, Args)]
+struct DoctorArgs {
+    /// 以 JSON 输出（stdout 只输出 JSON）
+    #[arg(long)]
+    json: bool,
+    /// 检查的 HTTP 端口（默认 3030，与 btd serve 默认一致）
+    #[arg(long, default_value_t = 3030)]
+    port: u16,
+    /// 检查的 BT 入站端口（默认 6881）
+    #[arg(long, default_value_t = 6881)]
+    listen_port: u16,
+    /// DHT bootstrap 节点（可重复；HOST:PORT 或 IP:PORT；默认与 btd serve 相同的公网路由器）
+    #[arg(long = "dht-bootstrap", value_name = "HOST:PORT")]
+    dht_bootstrap: Vec<String>,
+    /// 额外检查输出目录可写性（不存在时检查最近已存在祖先目录）
+    #[arg(long, value_name = "DIR")]
+    out: Option<PathBuf>,
+}
+
+/// doctor 的单项检查结果（M31）。
+#[derive(Debug, Serialize)]
+struct DoctorCheck {
+    /// 检查项名称（稳定标识）。
+    name: &'static str,
+    /// 状态：`ok` / `warn` / `fail`。
+    status: &'static str,
+    /// 人类可读说明。
+    detail: String,
+}
+
+/// doctor 的完整诊断报告（M31；`--json` 输出）。
+#[derive(Debug, Serialize)]
+struct DoctorReport {
+    /// 是否没有任何 `fail` 项。
+    ok: bool,
+    /// 诊断版本（`shoals <version>`）。
+    version: &'static str,
+    /// 各项检查结果（固定顺序）。
+    checks: Vec<DoctorCheck>,
+}
+
+/// `btd doctor`：环境 / 端口 / 网络诊断（M31）。
+///
+/// 检查项按固定顺序：`env`、`web_dist`、`cwd_writable`、`out_dir`（仅 `--out` 给出时）、
+/// `http_port`、`bt_port`、`dht_udp`、`dht_bootstrap`（向解析出的 IPv4 bootstrap 发 DHT `ping`，
+/// 最多等 1.5 s）。报告写 stdout（人类可读每行 `[ok|warn|fail] name: detail`，或 `--json`）；
+/// 存在 `fail` 项时仍输出报告，然后返回错误（stderr `error:`，退出 1）；warn 不影响退出码。
+fn cmd_doctor(args: &DoctorArgs) -> Result<()> {
+    let version = concat!("shoals ", env!("CARGO_PKG_VERSION"));
+    let make = |name: &'static str, status: &'static str, detail: String| DoctorCheck {
+        name,
+        status,
+        detail,
+    };
+    let mut checks: Vec<DoctorCheck> = Vec::new();
+    checks.push(make(
+        "env",
+        "ok",
+        format!(
+            "{version} ({} {})",
+            std::env::consts::OS,
+            std::env::consts::ARCH
+        ),
+    ));
+    if Path::new("web/dist/index.html").is_file() {
+        checks.push(make(
+            "web_dist",
+            "ok",
+            "web/dist/index.html 存在（btd serve 可托管 Web UI）".to_string(),
+        ));
+    } else {
+        checks.push(make(
+            "web_dist",
+            "warn",
+            "未找到 web/dist/index.html（仅影响 btd serve 的 Web UI；在 web/ 运行 npm run build）"
+                .to_string(),
+        ));
+    }
+    match std::env::current_dir() {
+        Ok(cwd) => match probe_writable(&cwd) {
+            Ok(()) => checks.push(make(
+                "cwd_writable",
+                "ok",
+                format!("当前目录 {} 可写", cwd.display()),
+            )),
+            Err(err) => checks.push(make(
+                "cwd_writable",
+                "fail",
+                format!("当前目录 {} 不可写：{err}", cwd.display()),
+            )),
+        },
+        Err(err) => checks.push(make(
+            "cwd_writable",
+            "fail",
+            format!("无法获取当前目录：{err}"),
+        )),
+    }
+    if let Some(out) = &args.out {
+        checks.push(check_out_dir(out));
+    }
+    match std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, args.port)) {
+        Ok(listener) => {
+            drop(listener);
+            checks.push(make(
+                "http_port",
+                "ok",
+                format!("127.0.0.1:{} 可绑定", args.port),
+            ));
+        }
+        Err(err) => checks.push(make(
+            "http_port",
+            "fail",
+            format!("无法绑定 127.0.0.1:{}：{err}", args.port),
+        )),
+    }
+    match std::net::TcpListener::bind((Ipv4Addr::UNSPECIFIED, args.listen_port)) {
+        Ok(listener) => {
+            drop(listener);
+            checks.push(make(
+                "bt_port",
+                "ok",
+                format!("0.0.0.0:{} 可绑定", args.listen_port),
+            ));
+        }
+        Err(err) => checks.push(make(
+            "bt_port",
+            "fail",
+            format!("无法绑定 0.0.0.0:{}：{err}", args.listen_port),
+        )),
+    }
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .context("创建异步运行时失败")?;
+    let (udp_check, bootstrap_check) = runtime.block_on(async {
+        let udp = match tokio::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).await {
+            Ok(socket) => {
+                let port = socket.local_addr().map(|addr| addr.port()).unwrap_or(0);
+                make(
+                    "dht_udp",
+                    "ok",
+                    format!("UDP 套接字可绑定（随机端口 {port}）"),
+                )
+            }
+            Err(err) => make("dht_udp", "fail", format!("无法绑定 UDP 端口：{err}")),
+        };
+        let entries: Vec<String> = if args.dht_bootstrap.is_empty() {
+            serve::DEFAULT_DHT_BOOTSTRAP
+                .iter()
+                .map(|item| (*item).to_string())
+                .collect()
+        } else {
+            args.dht_bootstrap.clone()
+        };
+        let (resolved, responded) = probe_dht_bootstrap(&entries).await;
+        let bootstrap = if resolved == 0 {
+            make(
+                "dht_bootstrap",
+                "warn",
+                "无法解析任何 IPv4 bootstrap 地址（离线环境可忽略）".to_string(),
+            )
+        } else if responded > 0 {
+            make(
+                "dht_bootstrap",
+                "ok",
+                format!("{responded}/{resolved} 个 DHT bootstrap 节点响应（IPv4）"),
+            )
+        } else {
+            make(
+                "dht_bootstrap",
+                "warn",
+                format!("0/{resolved} 个 DHT bootstrap 节点响应（离线或 UDP 被阻断）"),
+            )
+        };
+        (udp, bootstrap)
+    });
+    checks.push(udp_check);
+    checks.push(bootstrap_check);
+
+    let fail_count = checks.iter().filter(|check| check.status == "fail").count();
+    let report = DoctorReport {
+        ok: fail_count == 0,
+        version,
+        checks,
+    };
+    if args.json {
+        let json = serde_json::to_string_pretty(&report)?;
+        println!("{json}");
+    } else {
+        for check in &report.checks {
+            println!("[{}] {}: {}", check.status, check.name, check.detail);
+        }
+    }
+    if fail_count > 0 {
+        bail!("诊断发现 {fail_count} 项失败");
+    }
+    Ok(())
+}
+
+/// 写探测：在 `dir` 创建并删除一个唯一命名的临时文件（M31 doctor）。
+fn probe_writable(dir: &Path) -> std::result::Result<(), String> {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let probe = dir.join(format!(
+        ".shoals-doctor-probe-{}-{stamp}",
+        std::process::id()
+    ));
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+        .map_err(|err| err.to_string())?;
+    let _ = fs::remove_file(&probe);
+    Ok(())
+}
+
+/// `--out` 目录的可写性检查（M31 doctor）：目录存在则写探测；不存在则检查最近已存在祖先目录。
+fn check_out_dir(out: &Path) -> DoctorCheck {
+    let make = |status: &'static str, detail: String| DoctorCheck {
+        name: "out_dir",
+        status,
+        detail,
+    };
+    let absolute = if out.is_absolute() {
+        out.to_path_buf()
+    } else {
+        match std::env::current_dir() {
+            Ok(cwd) => cwd.join(out),
+            Err(err) => {
+                return make("fail", format!("无法解析输出目录 {}：{err}", out.display()));
+            }
+        }
+    };
+    if absolute.exists() {
+        if !absolute.is_dir() {
+            return make("fail", format!("{} 已存在但不是目录", absolute.display()));
+        }
+        return match probe_writable(&absolute) {
+            Ok(()) => make("ok", format!("{} 可写", absolute.display())),
+            Err(err) => make("fail", format!("{} 不可写：{err}", absolute.display())),
+        };
+    }
+    let mut ancestor = absolute.parent();
+    while let Some(candidate) = ancestor {
+        if candidate.exists() {
+            if !candidate.is_dir() {
+                return make(
+                    "fail",
+                    format!(
+                        "{} 的祖先 {} 不是目录",
+                        absolute.display(),
+                        candidate.display()
+                    ),
+                );
+            }
+            return match probe_writable(candidate) {
+                Ok(()) => make(
+                    "ok",
+                    format!(
+                        "{} 尚未存在（将自动创建）；最近的已存在目录 {} 可写",
+                        absolute.display(),
+                        candidate.display()
+                    ),
+                ),
+                Err(err) => make(
+                    "fail",
+                    format!(
+                        "{} 尚未存在，且祖先目录 {} 不可写：{err}",
+                        absolute.display(),
+                        candidate.display()
+                    ),
+                ),
+            };
+        }
+        ancestor = candidate.parent();
+    }
+    make(
+        "fail",
+        format!("{} 没有可用的已存在祖先目录", absolute.display()),
+    )
+}
+
+/// 解析 bootstrap 并发送 DHT `ping` 探测可达性（M31 doctor）：返回（解析到的 IPv4 地址数，响应节点数）。
+///
+/// 只保留 IPv4（DHT 简化实现仅 IPv4）；向全部地址并发发送 `ping`，最多等 1.5 秒收集合法 KRPC 响应。
+async fn probe_dht_bootstrap(entries: &[String]) -> (usize, usize) {
+    let mut addrs: Vec<SocketAddr> = Vec::new();
+    for entry in entries {
+        if let Ok(found) = tokio::net::lookup_host(entry).await {
+            for addr in found {
+                if addr.is_ipv4() && !addrs.contains(&addr) {
+                    addrs.push(addr);
+                }
+            }
+        }
+    }
+    let total = addrs.len();
+    if total == 0 {
+        return (0, 0);
+    }
+    let Ok(socket) = tokio::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).await else {
+        return (total, 0);
+    };
+    let packet = btd_core::dht::build_query(
+        b"dc",
+        "ping",
+        vec![("id", btd_core::bencode::Node::bytes(vec![0x42u8; 20]))],
+    );
+    for addr in &addrs {
+        let _ = socket.send_to(&packet, addr).await;
+    }
+    let mut responded: HashSet<SocketAddr> = HashSet::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(1500);
+    let mut buf = [0u8; 2048];
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        match tokio::time::timeout(remaining, socket.recv_from(&mut buf)).await {
+            Ok(Ok((n, src))) => {
+                if matches!(
+                    btd_core::dht::parse_message(&buf[..n]),
+                    Ok(btd_core::dht::KrpcMessage::Response { .. })
+                ) {
+                    responded.insert(src);
+                    if responded.len() >= total {
+                        break;
+                    }
+                }
+            }
+            _ => break,
+        }
+    }
+    (total, responded.len())
 }
 
 /// `btd info`：读取 `.torrent`，输出人类可读格式或 JSON。
@@ -343,8 +706,72 @@ fn cmd_probe(args: &ProbeArgs) -> Result<()> {
         .build()
         .context("创建异步运行时失败")?;
     let result = runtime.block_on(conn::probe(&options))?;
-    print!("{}", render_probe_human(&result));
+    if args.json {
+        // M31：--json 时 stdout 只输出 JSON（去掉人类可读文本）。
+        let json = serde_json::to_string(&ProbeJson::new(&result))?;
+        println!("{json}");
+    } else {
+        print!("{}", render_probe_human(&result));
+    }
     Ok(())
+}
+
+/// `btd probe --json` 的输出（M31；单行 JSON，字段与人类可读输出同口径）。
+#[derive(Debug, Serialize)]
+struct ProbeJson {
+    /// 连接的对端地址字符串。
+    addr: String,
+    /// 对端 peer_id（40 位小写 hex）。
+    peer_id: String,
+    /// 对端握手 reserved 字节（16 位小写 hex）。
+    reserved: String,
+    /// 扩展支持位（BEP 10 / DHT / Fast）。
+    extensions: ProbeExtensionsJson,
+    /// 对端位图摘要；未收到 bitfield 时为 `null`。
+    pieces: Option<ProbePiecesJson>,
+    /// 收集到的 have 索引（升序去重）。
+    have: Vec<u32>,
+}
+
+/// probe JSON 的扩展支持位。
+#[derive(Debug, Serialize)]
+struct ProbeExtensionsJson {
+    /// 是否支持 BEP 10 扩展协议。
+    extended: bool,
+    /// 是否支持 DHT。
+    dht: bool,
+    /// 是否支持 Fast 扩展（BEP 6）。
+    fast: bool,
+}
+
+/// probe JSON 的位图摘要。
+#[derive(Debug, Serialize)]
+struct ProbePiecesJson {
+    /// 对端拥有的 piece 数。
+    have: u32,
+    /// piece 总数。
+    total: u32,
+}
+
+impl ProbeJson {
+    /// 由探测结果构造 JSON DTO。
+    fn new(result: &ProbeResult) -> Self {
+        Self {
+            addr: result.addr.to_string(),
+            peer_id: hex_lower(&result.handshake.peer_id),
+            reserved: hex_lower(&result.handshake.reserved),
+            extensions: ProbeExtensionsJson {
+                extended: result.handshake.supports_extended(),
+                dht: result.handshake.supports_dht(),
+                fast: result.handshake.supports_fast(),
+            },
+            pieces: result.bitfield.as_ref().map(|bitfield| ProbePiecesJson {
+                have: bitfield.count(),
+                total: bitfield.piece_count(),
+            }),
+            have: result.have.clone(),
+        }
+    }
 }
 
 /// 把 `bool` 渲染为 `yes` / `no`。
@@ -470,10 +897,13 @@ fn cmd_download(args: &DownloadArgs) -> Result<()> {
     } else {
         None
     };
+    // M31：--skip / --high 文件选择（在 metainfo 上按相对路径匹配；未知路径或冲突报错）。
+    let file_priorities = resolve_download_priorities(&metainfo, &args.skip, &args.high)?;
     let config = EngineConfig {
         peer_id: tracker::generate_peer_id(),
         extra_peers: args.peers.clone(),
         listen_port: Some(args.port),
+        file_priorities,
         seed_after_complete: args.seed,
         sequential: args.sequential,
         ipv4_only: args.ipv4_only,
@@ -504,6 +934,16 @@ fn cmd_download(args: &DownloadArgs) -> Result<()> {
         dht,
         ..EngineConfig::default()
     };
+    // M31：完成结果文本（人类可读一行或 --json 单行 JSON）；做种模式在完成时由打印机输出。
+    let completion_stats = DownloadStats {
+        total_bytes: metainfo.total_length,
+        pieces: metainfo.piece_count,
+        resumed_pieces: 0,
+        downloaded_pieces: metainfo.piece_count,
+        peers_used: 0,
+    };
+    let completion_line =
+        format_download_result(&metainfo, &args.out, &completion_stats, seeding, args.json)?;
     let stats: DownloadStats = runtime.block_on(async {
         let engine = TorrentEngine::new(metainfo.clone(), &args.out, config).await?;
         let progress = engine.progress();
@@ -528,18 +968,7 @@ fn cmd_download(args: &DownloadArgs) -> Result<()> {
                 }
             }))
         };
-        // 做种模式：下载完成（进度达到总数）时打印结果行，然后继续做种直到 Ctrl-C。
-        let completion_line = render_download(
-            &metainfo,
-            &args.out,
-            &DownloadStats {
-                total_bytes: metainfo.total_length,
-                pieces: metainfo.piece_count,
-                resumed_pieces: 0,
-                downloaded_pieces: metainfo.piece_count,
-                peers_used: 0,
-            },
-        );
+        // 做种模式：下载完成（进度达到总数）时打印结果行（completion_line），然后继续做种直到 Ctrl-C。
         let mut printer: Option<tokio::task::JoinHandle<()>> = if seeding {
             let progress = engine.progress();
             let line = completion_line.clone();
@@ -586,7 +1015,10 @@ fn cmd_download(args: &DownloadArgs) -> Result<()> {
         result
     })?;
     if !seeding {
-        print!("{}", render_download(&metainfo, &args.out, &stats));
+        print!(
+            "{}",
+            format_download_result(&metainfo, &args.out, &stats, seeding, args.json)?
+        );
     }
     Ok(())
 }
@@ -598,6 +1030,109 @@ fn render_download(metainfo: &Metainfo, out_dir: &Path, stats: &DownloadStats) -
     let pieces = stats.pieces;
     let out = out_dir.display();
     format!("Downloaded {name} ({total_bytes} bytes, {pieces} pieces) to {out}\n")
+}
+
+/// `btd download --json` 的最终结果（M31；单行 JSON；`seeding` 表示是否以做种模式运行）。
+#[derive(Debug, Serialize)]
+struct DownloadJson {
+    /// torrent 名称。
+    name: String,
+    /// 40 位小写 hex 的 info_hash。
+    info_hash: String,
+    /// 输出目录。
+    out_dir: String,
+    /// 总字节数。
+    total_bytes: u64,
+    /// piece 总数。
+    piece_count: u32,
+    /// 启动时重校验已拥有的 piece 数（续传）。
+    resumed_pieces: u32,
+    /// 本次运行下载完成的 piece 数。
+    downloaded_pieces: u32,
+    /// 本次运行建立过成功连接的 peer 数。
+    peers_used: usize,
+    /// 是否以做种模式运行（`--seed`）。
+    seeding: bool,
+}
+
+impl DownloadJson {
+    /// 由下载结果构造 JSON DTO。
+    fn new(metainfo: &Metainfo, out_dir: &Path, stats: &DownloadStats, seeding: bool) -> Self {
+        Self {
+            name: metainfo.name.clone(),
+            info_hash: hex_lower(&metainfo.info_hash),
+            out_dir: out_dir.display().to_string(),
+            total_bytes: stats.total_bytes,
+            piece_count: stats.pieces,
+            resumed_pieces: stats.resumed_pieces,
+            downloaded_pieces: stats.downloaded_pieces,
+            peers_used: stats.peers_used,
+            seeding,
+        }
+    }
+}
+
+/// 格式化 `btd download` 的完成结果（M31）：人类可读一行或 `--json` 单行 JSON（含换行）。
+fn format_download_result(
+    metainfo: &Metainfo,
+    out_dir: &Path,
+    stats: &DownloadStats,
+    seeding: bool,
+    as_json: bool,
+) -> Result<String> {
+    if as_json {
+        Ok(format!(
+            "{}\n",
+            serde_json::to_string(&DownloadJson::new(metainfo, out_dir, stats, seeding))?
+        ))
+    } else {
+        Ok(render_download(metainfo, out_dir, stats))
+    }
+}
+
+/// 由 `--skip` / `--high` 计算每个文件的优先级（M31）。
+///
+/// 路径按 torrent 内相对路径匹配（`FileEntry.path` 用 `/` 连接；单文件为文件名）。
+/// 未知路径或同一路径同时出现在 `--skip` 与 `--high` 中时报错；未指定文件为 `Normal`。
+fn resolve_download_priorities(
+    metainfo: &Metainfo,
+    skip: &[String],
+    high: &[String],
+) -> Result<Vec<FilePriority>> {
+    let available: Vec<String> = metainfo
+        .files
+        .iter()
+        .map(|file| file.path.join("/"))
+        .collect();
+    let skip_set: HashSet<&str> = skip.iter().map(String::as_str).collect();
+    let high_set: HashSet<&str> = high.iter().map(String::as_str).collect();
+    for (flag, set) in [("--skip", &skip_set), ("--high", &high_set)] {
+        for path in set {
+            if !available.iter().any(|candidate| candidate == path) {
+                bail!(
+                    "{flag} 指定的文件不存在：{path}（可用文件：{}）",
+                    available.join(", ")
+                );
+            }
+        }
+    }
+    for path in &skip_set {
+        if high_set.contains(path) {
+            bail!("文件 {path} 不能同时在 --skip 与 --high 中");
+        }
+    }
+    Ok(available
+        .iter()
+        .map(|path| {
+            if skip_set.contains(path.as_str()) {
+                FilePriority::Skip
+            } else if high_set.contains(path.as_str()) {
+                FilePriority::High
+            } else {
+                FilePriority::Normal
+            }
+        })
+        .collect())
 }
 
 /// 单个 tracker 的查询结果（输出与退出码都基于它）。

@@ -89,7 +89,7 @@ const UPLOAD_BODY_LIMIT: usize = MAX_TORRENT_SIZE + 64 * 1024;
 const WEB_DIST_DIR: &str = "web/dist";
 /// 默认 DHT bootstrap 节点（M28 适配：serve 默认启用 DHT，以支持无 tracker 的磁力链接与
 /// torrent 发现 peer；可用 `--dht-bootstrap` 覆盖，`--no-dht` 关闭）。
-const DEFAULT_DHT_BOOTSTRAP: &[&str] = &[
+pub(crate) const DEFAULT_DHT_BOOTSTRAP: &[&str] = &[
     "router.bittorrent.com:6881",
     "router.utorrent.com:6881",
     "dht.transmissionbt.com:6881",

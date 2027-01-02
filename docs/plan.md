@@ -2,7 +2,7 @@
 
 > 状态：定稿（2027-01-01）。后续所有实现（人工或 AI）以本文件为准。
 > 规范有歧义时：先列问题，不要自行假设。
-> 变更记录：2027-01-01 初版（M0–M3 详细任务单；M4+ 先列验收标准）；2027-01-01 项目名定为 shoals（同步目录树根名）；2027-01-01 v0.5 验收：M0–M10 全部实现并通过验收（fmt/clippy/test/前端类型检查与构建/rqbit 互通 6 项）；2027-01-01 新增 §9 后续路线图（v0.6–v1.0，M11–M35，规划）；2027-01-02 补 M26 详细任务单（磁盘批处理/读缓存、SHA-1 移出主循环、消息解析减拷贝、criterion 基准与 soak，新增 dev 依赖 criterion）；2027-01-02 M26 完成（基准对比与 soak 记录见 docs/benchmarks.md）；2027-01-02 补 M27 详细任务单（serve 状态目录、可选 TOML 配置文件、重启恢复与 fastresume 统一到状态目录，新增 toml 依赖）；2027-01-02 M27 完成；2027-01-02 补 M28 详细任务单（qBittorrent 风格 Web UI、深色主题、zh/en i18n、Playwright E2E 与详情 peers/trackers DTO 扩展；按用户要求放开前端 UI 组件库/状态管理库约束，选用 naive-ui + pinia；新增 dev 依赖 @playwright/test）；2027-01-02 M28 完成；2027-01-02 M28 适配：新版「海雾浅滩」UI（侧栏品牌/连接状态、传输总览 TransferSummary、文件类型徽标）与全局传输统计 API（`GET /api/v1/transfer` + SSE `transfer` 事件）；2027-01-02 M28 适配：网页添加 BT 链接（`POST /api/v1/torrents` JSON `{"link"}` 支持 magnet 与 http(s) `.torrent`、添加对话框；`btd` 新增直接依赖 `reqwest`（同版本，无新 crate））；2027-01-02 M28 适配：magnet 元数据获取支持 `udp://` tracker 与 DHT（`dht::lookup_peers`、`MagnetOptions.dht`），`btd serve` 默认启用 DHT（`--no-dht`/`--dht-bootstrap`、配置 `dht`/`dht_bootstrap`、每个 torrent 接入 `EngineConfig.dht`），CLI magnet 启用 DHT 时同样使用；2027-01-02 补 M29 详细任务单（远程访问 `--bind`、访问令牌鉴权（API/SSE/静态资源）、Origin/CSRF、每 IP 限流与安全文档；不新增依赖）；2027-01-02 M29 完成；2027-01-02 M28 适配：DHT 并行迭代查找与早退收集、magnet 元数据并发拉取（最多 16 peer，单 peer 连接/握手 5 s/请求 10 s）、serve DHT 请求超时 1 s；2027-01-02 补 M30 详细任务单（fuzz 目标、威胁用例、cargo audit CI、资源上限审计文档；主 workspace 不新增依赖，新增独立 fuzz/ crate 与 CI audit/fuzz job）；2027-01-02 M30 完成。
+> 变更记录：2027-01-01 初版（M0–M3 详细任务单；M4+ 先列验收标准）；2027-01-01 项目名定为 shoals（同步目录树根名）；2027-01-01 v0.5 验收：M0–M10 全部实现并通过验收（fmt/clippy/test/前端类型检查与构建/rqbit 互通 6 项）；2027-01-01 新增 §9 后续路线图（v0.6–v1.0，M11–M35，规划）；2027-01-02 补 M26 详细任务单（磁盘批处理/读缓存、SHA-1 移出主循环、消息解析减拷贝、criterion 基准与 soak，新增 dev 依赖 criterion）；2027-01-02 M26 完成（基准对比与 soak 记录见 docs/benchmarks.md）；2027-01-02 补 M27 详细任务单（serve 状态目录、可选 TOML 配置文件、重启恢复与 fastresume 统一到状态目录，新增 toml 依赖）；2027-01-02 M27 完成；2027-01-02 补 M28 详细任务单（qBittorrent 风格 Web UI、深色主题、zh/en i18n、Playwright E2E 与详情 peers/trackers DTO 扩展；按用户要求放开前端 UI 组件库/状态管理库约束，选用 naive-ui + pinia；新增 dev 依赖 @playwright/test）；2027-01-02 M28 完成；2027-01-02 M28 适配：新版「海雾浅滩」UI（侧栏品牌/连接状态、传输总览 TransferSummary、文件类型徽标）与全局传输统计 API（`GET /api/v1/transfer` + SSE `transfer` 事件）；2027-01-02 M28 适配：网页添加 BT 链接（`POST /api/v1/torrents` JSON `{"link"}` 支持 magnet 与 http(s) `.torrent`、添加对话框；`btd` 新增直接依赖 `reqwest`（同版本，无新 crate））；2027-01-02 M28 适配：magnet 元数据获取支持 `udp://` tracker 与 DHT（`dht::lookup_peers`、`MagnetOptions.dht`），`btd serve` 默认启用 DHT（`--no-dht`/`--dht-bootstrap`、配置 `dht`/`dht_bootstrap`、每个 torrent 接入 `EngineConfig.dht`），CLI magnet 启用 DHT 时同样使用；2027-01-02 补 M29 详细任务单（远程访问 `--bind`、访问令牌鉴权（API/SSE/静态资源）、Origin/CSRF、每 IP 限流与安全文档；不新增依赖）；2027-01-02 M29 完成；2027-01-02 M28 适配：DHT 并行迭代查找与早退收集、magnet 元数据并发拉取（最多 16 peer，单 peer 连接/握手 5 s/请求 10 s）、serve DHT 请求超时 1 s；2027-01-02 补 M30 详细任务单（fuzz 目标、威胁用例、cargo audit CI、资源上限审计文档；主 workspace 不新增依赖，新增独立 fuzz/ crate 与 CI audit/fuzz job）；2027-01-02 M30 完成；2027-01-02 补 M31 详细任务单（`--json` 覆盖 probe/download/doctor、`btd doctor` 诊断、download `--skip`/`--high` 与帮助分组、输出约定统一；无新增依赖）；2027-01-02 M31 完成。
 
 ## 0. 一页概览
 
@@ -71,7 +71,7 @@
 | M9 | magnet（BEP 9/10） | 2–3 天 | 仅验收标准 |
 | M10 | DHT + UDP tracker + PEX | 4–6 天 | 仅验收标准 |
 
-> 实现状态（2027-01-02）：M0–M10 已全部实现并通过 v0.5 验收（`cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`、`web` 的 `vue-tsc --noEmit` + `npm run build`、ignored 的 rqbit 互通测试 6 项全部通过）；2027-01-01 M11（pause/resume）、M12（守护进程做种，含 `--no-seed`）、M13（文件选择/优先级/顺序下载）、M14（限速）、M15（队列与并发上限）、M16（多 tracker tier）、M17（断点缓存 fastresume）、M18（IPv6 与通告地址）、M19（Fast 扩展）、M20（LSD 与端口映射）、M21（web seed）、2027-01-02 M22（SOCKS5 代理）、M23（BEP 52 v2/hybrid）、M24（MSE 加密）、M25（uTP）、M26（性能与磁盘 I/O）、2027-01-02 M27（配置与会话持久化）、M28（Web UI 完善：qBittorrent 风格、naive-ui + pinia、深色主题、中文/English i18n、Playwright E2E）、2027-01-02 M29（远程访问与鉴权：`--bind`、访问令牌、Origin/CSRF、每 IP 限流与安全文档）已完成并通过验收（同上命令 + rqbit 互通 8 项 + M26 基准对比记录于 `docs/benchmarks.md` 与 ignored 大种/并发/soak 压测 + `web` 的 `npm run e2e`；v0.6、v0.7 与 v0.8 已完成，2027-01-02 M30（安全加固与 fuzz：storage 符号链接防护、serve 入站并发上限 256 与有界入站队列 64、威胁用例与 `fuzz_smoke`、fuzz/ 7 个目标、CI audit/fuzz job、docs/security.md）已完成并通过验收（同上命令 + 本地 cargo audit 因网络无法访问 github.com 拉取 advisory-db 未执行、由 CI audit job 覆盖；v0.9 进行中（M27–M30 已完成））；后续规划见 §9 路线图（v0.6–v1.0）。
+> 实现状态（2027-01-02）：M0–M10 已全部实现并通过 v0.5 验收（`cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`、`web` 的 `vue-tsc --noEmit` + `npm run build`、ignored 的 rqbit 互通测试 6 项全部通过）；2027-01-01 M11（pause/resume）、M12（守护进程做种，含 `--no-seed`）、M13（文件选择/优先级/顺序下载）、M14（限速）、M15（队列与并发上限）、M16（多 tracker tier）、M17（断点缓存 fastresume）、M18（IPv6 与通告地址）、M19（Fast 扩展）、M20（LSD 与端口映射）、M21（web seed）、2027-01-02 M22（SOCKS5 代理）、M23（BEP 52 v2/hybrid）、M24（MSE 加密）、M25（uTP）、M26（性能与磁盘 I/O）、2027-01-02 M27（配置与会话持久化）、M28（Web UI 完善：qBittorrent 风格、naive-ui + pinia、深色主题、中文/English i18n、Playwright E2E）、2027-01-02 M29（远程访问与鉴权：`--bind`、访问令牌、Origin/CSRF、每 IP 限流与安全文档）已完成并通过验收（同上命令 + rqbit 互通 8 项 + M26 基准对比记录于 `docs/benchmarks.md` 与 ignored 大种/并发/soak 压测 + `web` 的 `npm run e2e`；v0.6、v0.7 与 v0.8 已完成，2027-01-02 M30（安全加固与 fuzz：storage 符号链接防护、serve 入站并发上限 256 与有界入站队列 64、威胁用例与 `fuzz_smoke`、fuzz/ 7 个目标、CI audit/fuzz job、docs/security.md）已完成并通过验收（同上命令 + 本地 cargo audit 因网络无法访问 github.com 拉取 advisory-db 未执行、由 CI audit job 覆盖；2027-01-02 M31（CLI 完善与诊断：`probe`/`download`/`doctor` 的 `--json`、`btd doctor` 环境/端口/网络诊断、`download` `--skip`/`--high` 文件选择与 `--help` 分组、输出约定统一）已完成并通过验收（同上命令）；v0.9 已完成（M27–M31））；后续规划见 §9 路线图（v0.6–v1.0）。
 
 估算假设：熟悉 Rust、每天 4–6 小时、含测试；仅作相对参考。
 
@@ -860,6 +860,30 @@ Have: 0-1
 - 已知限制（权威记录）：Windows 上无特权时无法创建 symlink，相关测试自动跳过（Unix 覆盖）；fuzz 目标本地不跑 libFuzzer（需 nightly + clang），通过 `fuzz_smoke` 与 CI 定时 job 覆盖；`cargo audit` 依赖 RustSec 公告数据库与网络；出站（客户端主动连接 peer/web seed/magnet）无全局并发总连接上限（每 torrent `MAX_CONCURRENT_PEERS` 已限制）；入站并发上限为进程级 256（`btd serve`），engine 自建监听依赖有界队列 + `max_inbound_peers`；HTTP 请求体无总读取超时（依赖反向代理/连接关闭，仅限流）；symlink 检查与创建/打开之间存在 TOCTOU（本地攻击者已在输出目录有写权限时的残余风险）。
 - 验收命令：`cargo fmt --all --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo test --workspace`（含 `fuzz_smoke` 与 `threat_cases`）；`cargo audit`；`cd web && npm run typecheck && npm run build`；`cargo test -p btd --test rqbit_interop -- --ignored --test-threads=1`。
 
+### M31 任务单：CLI 完善与诊断（v0.9）
+
+- 依赖：不新增 Rust crate 或 npm 依赖。
+- 歧义点与裁决：
+  - **`--json` 覆盖范围**：`info`（已有）、`peers`（已有）、`probe`（新增）、`download`（新增）、`doctor`（新增）；`btd serve` 是长驻守护进程，不提供 `--json`（启动/日志走 stderr）。`--json` 时 stdout 只输出一个合法 JSON 文档（`info`/`doctor` 为 pretty；`peers`/`probe`/`download` 为单行 compact）；进度行、日志与错误仍写 stderr（`error: ...`）。
+  - **JSON 字段**：
+    - `probe --json`：`{addr, peer_id, reserved, extensions:{extended, dht, fast}, pieces:{have, total}|null, have:[u32]}`（与人类可读输出同口径；未收到 bitfield 时 `pieces` 为 `null`）。
+    - `download --json`：`{name, info_hash, out_dir, total_bytes, piece_count, resumed_pieces, downloaded_pieces, peers_used, seeding}`（成功时的最终结果；做种模式在下载完成时输出一行 JSON 后继续做种直到 Ctrl-C；失败无 stdout JSON、退出 1）。
+  - **`btd doctor`**：`btd doctor [--json] [--port 3030] [--listen-port 6881] [--dht-bootstrap <HOST:PORT> ...] [--out <DIR>]`。检查项：`env`（版本/OS/架构，恒 ok）、`web_dist`（`web/dist/index.html` 存在 ok 否则 warn）、`cwd_writable`（当前目录写探测）、`out_dir`（仅 `--out` 给出时：存在目录写探测文件；不存在时检查最近已存在祖先目录是否可写；路径是文件或不可写为 fail）、`http_port`（在 `127.0.0.1:<port>` 绑定测试）、`bt_port`（在 `0.0.0.0:<listen-port>` 绑定测试）、`dht_udp`（绑定随机 UDP 端口）、`dht_bootstrap`（默认列表与 `btd serve` 的 `DEFAULT_DHT_BOOTSTRAP` 相同；解析 IPv4 地址后向每个发 DHT `ping`，最多等 1.5 s：≥1 响应 ok、0 响应 warn、解析不到任何 IPv4 地址 warn）。退出码：存在 `fail` 项 → 退出 1（报告仍输出到 stdout，stderr `error: 诊断发现 N 项失败`）；否则退出 0（warn 不影响退出码）；参数错误沿用 clap 退出 2。人类可读输出每行 `[ok|warn|fail] <name>: <detail>`；`--json` 输出 `{ok, version, checks:[{name, status, detail}]}`（pretty）。
+  - **`download` 新参数（选择）与帮助分组**：新增 `--skip <PATH>`（可重复）与 `--high <PATH>`（可重复），路径为 torrent 内相对路径（`FileEntry.path` 用 `/` 连接；单文件为文件名）：`--skip` 不创建/不下载/不写盘，`--high` 优先下载；未知路径或同一路径同时出现在两者 → 退出 1 清晰错误；`--sequential` 仍按引擎语义忽略优先级排序（`Skip` 仍生效）。`--help` 用 `help_heading` 分组为「网络 / 文件与顺序 / 限速 / 输出」，汇总 v0.6–v0.8 新增参数。
+  - **进度输出统一**：`download` 进度行始终写 stderr（每秒 `progress: <done>/<total> pieces, <bytes>/<total> bytes, peers=<n>`），最终结果写 stdout（人类一行或 `--json` 一行 JSON）；`probe`/`peers`/`info`/`doctor` 结果写 stdout、错误与日志写 stderr；退出码约定（0/1/2，§4 第 9 条）不变。
+- 模块与接口：
+  - `btd/src/main.rs`：`Command` 新增 `Doctor(DoctorArgs)`；`ProbeArgs` 新增 `json`；`DownloadArgs` 新增 `skip`/`high`/`json` 与各字段 `help_heading`；`resolve_download_priorities`、`DownloadJson`、`format_download_result`（人类行与 JSON 共用完成结果文本）、`ProbeJson`/`ProbeExtensionsJson`/`ProbePiecesJson`、`DoctorArgs`/`DoctorReport`/`DoctorCheck`/`cmd_doctor`/`probe_dht_bootstrap`/`probe_writable`；模块文档补充 `doctor`。
+  - `btd/src/serve.rs`：`DEFAULT_DHT_BOOTSTRAP` 改为 `pub(crate)` 供 doctor 复用。
+  - `README.md`：子命令列表加 `doctor`；新增 `btd doctor` 用法/检查项/退出码说明；`download` 用法行补 `--skip`/`--high`/`--json` 与帮助分组；说明 `--json` 覆盖全部适用子命令与进度输出约定。
+- 测试（`crates/btd/tests/cli.rs`）：
+  - `help_lists_all_subcommands` 含 `doctor`；`download --help` 含 `--json`/`--skip`/`--high` 与分组标题（「网络」「文件与顺序」「限速」「输出」）。
+  - `probe --json`：有 bitfield 与无 bitfield 两例的 JSON 字段（与人类快照同场景）；人类可读快照不回归。
+  - `download --json`（mock seeder）：stdout 恰为单行 JSON，`name/info_hash/out_dir/total_bytes/piece_count/resumed_pieces/downloaded_pieces/peers_used/seeding` 正确；人类可读输出测试不回归。`download --skip nope` 退出 1 且 stderr 含未知路径；`--skip sample.bin --high sample.bin` 退出 1 冲突；`--high sample.bin` 下载成功；`--skip` 全文件时行为按引擎（不 panic）。
+  - `doctor`：本地 mock UDP 响应 DHT `ping` → `--json` 字段（`ok=true`、checks 含 env/web_dist/cwd_writable/http_port/bt_port/dht_udp/dht_bootstrap；`dht_bootstrap.status=ok`）且退出 0；人类输出每行以 `[ok]`/`[warn]`/`[fail]` 开头且退出 0；端口被占用（`--port` 指向已监听端口）→ `http_port` fail、退出 1、stdout 仍为合法 JSON、stderr `error:`；`--out` 指向已有文件 → `out_dir` fail、退出 1；bootstrap 无响应 → `dht_bootstrap` warn 且退出 0（约 1.5 s 超时）；`doctor --help` 退出 0 并列出 `--port`/`--listen-port`/`--dht-bootstrap`/`--out`/`--json`。
+  - 回归：既有 CLI 快照/退出码测试全部保持；`--json` 时 stdout 仅 JSON（不混入进度/日志）。
+- 已知限制（权威记录）：`doctor` 的 DHT 探测为尽力而为（仅 IPv4、任意合法 KRPC 响应视为可达、1.5 s 超时、默认 bootstrap 需外网）；`--out` 不存在时仅检查最近已存在祖先目录（不创建目录）；`web_dist` 相对当前工作目录检查（与 `btd serve` 默认一致）；`btd serve` 无 `--json`；`download` 路径匹配只认 `/` 连接的相对路径（不支持 torrent 目录名前缀或通配符）；`--sequential` 下 `--high` 不影响请求顺序（`--skip` 仍生效）；`doctor` 的端口测试与实际 `btd serve` 绑定地址在 IPv6/双栈场景可能不同（doctor 用 IPv4 0.0.0.0/127.0.0.1）；`--json` 的精确 schema 稳定性承诺与契约快照在 M32 定稿。
+- 验收命令：`cargo fmt --all --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo test --workspace`；`cd web && npm run typecheck && npm run build`；`cargo test -p btd --test rqbit_interop -- --ignored --test-threads=1`。
+
 ## 7. 主要风险
 
 - `info_hash` 取错字节 → M1 固定向量 + 独立实现交叉核对。
@@ -968,7 +992,7 @@ Have: 0-1
 - **M30 安全加固与 fuzz**（3–5 天，2027-01-02 已完成）
   - 范围：cargo-fuzz 目标（bencode/metainfo/magnet/message/dht/pex/ut_metadata）；威胁用例（路径穿越/symlink/磁盘耗尽/超大分配/慢速攻击/连接泛洪/重复块与恶意 bitfield）；`cargo audit` 进 CI；资源上限审计文档。
   - 验收：fuzz 目标可跑（CI 定时或 smoke）；威胁用例全绿且不 panic；audit 无未处理告警。
-- **M31 CLI 完善与诊断**（2–3 天）
+- **M31 CLI 完善与诊断**（2–3 天，2027-01-02 已完成）
   - 范围：`--json` 覆盖全部子命令；`btd doctor`（环境/端口/网络诊断）；进度输出统一；汇总 `download` 新参数（限速、选择、顺序、ipv4-only、socks5）。
   - 验收：CLI 快照测试更新；退出码约定（§4 第 9 条）保持；`--json` 时 stdout 仅 JSON。
 
