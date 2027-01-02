@@ -1,3 +1,6 @@
+// 数值格式化工具（M7；M28 状态文案移入 i18n）：字节、速率与百分比。
+// 状态标签由 `i18n/index.ts` 的 `t('state.<state>')` 提供。
+
 /** 把字节数格式化为 B / KB / MB / GB（1024 进制，保留一位小数）。 */
 export function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes < 0) return '0 B'
@@ -24,24 +27,18 @@ export function formatPercent(progress: number): string {
   return `${Math.floor(clamped * 100)}%`
 }
 
-/** 状态的中文展示名。 */
-export function stateLabel(state: string): string {
-  switch (state) {
-    case 'queued':
-      return '排队中'
-    case 'verifying':
-      return '校验中'
-    case 'downloading':
-      return '下载中'
-    case 'paused':
-      return '已暂停'
-    case 'done':
-      return '已完成'
-    case 'seeding':
-      return '做种中'
-    case 'error':
-      return '出错'
-    default:
-      return state
-  }
+/** KB/s 输入 → 字节/秒（非法/负数按 0 = 不限处理）。 */
+export function kbpsToBps(value: number): number {
+  return Number.isFinite(value) ? Math.max(0, Math.round(value * 1024)) : 0
+}
+
+/** 字节/秒 → KB/s 数值（编辑框显示用，保留两位小数）。 */
+export function bpsToKbps(bytesPerSecond: number): number {
+  if (!Number.isFinite(bytesPerSecond) || bytesPerSecond <= 0) return 0
+  return Math.round((bytesPerSecond / 1024) * 100) / 100
+}
+
+/** 并发数量输入 → 非负整数（非法/负数按 0 = 不限处理）。 */
+export function countToU64(value: number): number {
+  return Number.isFinite(value) ? Math.max(0, Math.floor(value)) : 0
 }

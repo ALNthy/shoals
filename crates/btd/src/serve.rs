@@ -431,7 +431,7 @@ struct TorrentSummary {
     error: Option<String>,
 }
 
-/// torrent 详情 DTO：摘要素 + 文件列表 + 每 torrent 限速（M14）。
+/// torrent 详情 DTO：摘要素 + 文件列表 + 每 torrent 限速（M14）+ 保存路径/trackers/peers（M28）。
 #[derive(Debug, Clone, PartialEq, Serialize)]
 struct TorrentDetail {
     #[serde(flatten)]
@@ -441,6 +441,14 @@ struct TorrentDetail {
     max_down_bps: u64,
     /// 每 torrent 上传限速（字节/秒；0 = 不单独限制，仅受全局限制）。
     max_up_bps: u64,
+    /// 保存路径（M28：默认下载目录，Web 详情概览显示）。
+    out_dir: String,
+    /// 配置的 tracker 列表（M28：来自 metainfo 的层级结构；`tier` 从 1 开始；不含实时 announce 状态）。
+    trackers: Vec<TrackerDto>,
+    /// 当前活跃 peer 连接（M28：每秒采样一次并计算每 peer 速率）。
+    ///
+    /// 字段名用 `peer_list` 而非 `peers`：摘要中已有 `peers`（连接数），flatten 后不能重名。
+    peer_list: Vec<PeerDto>,
 }
 
 /// 详情 DTO 中的文件条目。
@@ -450,6 +458,64 @@ struct FileDto {
     length: u64,
     /// 文件优先级（M13）：`skip` / `normal` / `high`。
     priority: &'static str,
+}
+
+/// 详情 DTO 中的 tracker 条目（M28）。
+#[derive(Debug, Clone, PartialEq, Serialize)]
+struct TrackerDto {
+    url: String,
+    /// 层级（从 1 开始；`announce-list` 的外层顺序；无层级时全部为 1）。
+    tier: u32,
+}
+
+/// 详情 DTO 中的 peer 条目（M28）。
+#[derive(Debug, Clone, PartialEq, Serialize)]
+struct PeerDto {
+    /// 对端地址（`ip:port`）。
+    addr: String,
+    /// 连接方向：`outbound` / `inbound`。
+    direction: &'static str,
+    /// 传输类型：`tcp` / `utp`。
+    transport: &'static str,
+    /// 消息流是否经 MSE/RC4 加密。
+    encrypted: bool,
+    /// 本连接已下载块字节。
+    down_bytes: u64,
+    /// 本连接已上传块字节。
+    up_bytes: u64,
+    /// 下载速率（字节/秒；按 1 Hz 采样差分计算；新出现的 peer 首秒为 0）。
+    down_bps: u64,
+    /// 上传速率（字节/秒）。
+    up_bps: u64,
+}
+
+/// peer 速率采样状态（M28）：上次采样时刻与各 peer 的累计字节/速率。
+#[derive(Debug, Default)]
+struct PeerRateState {
+    /// 上次采样的时刻（`None` 表示尚未采样）。
+    last_instant: Option<Instant>,
+    /// 上次采样得到的 peer 列表（含速率）。
+    peers: Vec<PeerDto>,
+}
+
+/// 从 metainfo 构建配置的 tracker 列表（M28；`tier` 从 1 开始）。
+fn trackers_from_metainfo(metainfo: &Metainfo) -> Vec<TrackerDto> {
+    let mut tiers: Vec<&Vec<String>> = Vec::new();
+    if !metainfo.tracker_tiers.is_empty() {
+        tiers.extend(metainfo.tracker_tiers.iter());
+    } else if !metainfo.trackers.is_empty() {
+        tiers.push(&metainfo.trackers);
+    }
+    let mut out = Vec::new();
+    for (tier_index, tier) in tiers.iter().enumerate() {
+        for url in tier.iter() {
+            out.push(TrackerDto {
+                url: url.clone(),
+                tier: (tier_index + 1) as u32,
+            });
+        }
+    }
+    out
 }
 
 /// 文件优先级与 API 字符串的互转（M13）。
@@ -507,6 +573,10 @@ struct TorrentHandle {
     /// 每 torrent 下载/上传限速（M14；字节/秒，0 = 不单独限制）。
     max_down_bps: AtomicU64,
     max_up_bps: AtomicU64,
+    /// 配置的 tracker 列表（M28；构造时从 metainfo 计算）。
+    trackers: Vec<TrackerDto>,
+    /// 最近一次 ticker 采样的活跃 peer 列表与速率（M28）。
+    peers: Mutex<PeerRateState>,
 }
 
 impl TorrentHandle {
@@ -527,7 +597,57 @@ impl TorrentHandle {
             up_bps: AtomicU64::new(0),
             max_down_bps: AtomicU64::new(0),
             max_up_bps: AtomicU64::new(0),
+            trackers: trackers_from_metainfo(metainfo),
+            peers: Mutex::new(PeerRateState::default()),
         }
+    }
+
+    /// 用最新 `progress.peer_snapshots()` 刷新每 peer 列表与速率（M28；Session 1 Hz ticker 调用）。
+    ///
+    /// 速率 = 与上次采样累计字节的差分 / 经过秒数；新出现的 peer 首秒速率为 0；对端消失
+    /// （连接断开）后从列表移除；无引擎进度或引擎已断开时列表清空。
+    fn update_peer_stats(&self, now: Instant) {
+        let snapshots = self
+            .current_progress()
+            .map(|progress| progress.peer_snapshots())
+            .unwrap_or_default();
+        let mut state = self
+            .peers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let elapsed = state
+            .last_instant
+            .map(|last| now.duration_since(last).as_secs_f64())
+            .unwrap_or(0.0);
+        let rate = |current: u64, previous: Option<u64>| -> u64 {
+            match previous {
+                Some(previous) if elapsed > 0.0 && current >= previous => {
+                    ((current - previous) as f64 / elapsed).round() as u64
+                }
+                _ => 0,
+            }
+        };
+        let mut peers = Vec::with_capacity(snapshots.len());
+        for snapshot in snapshots {
+            let addr = snapshot.addr.to_string();
+            let direction = snapshot.direction.as_str();
+            let previous = state
+                .peers
+                .iter()
+                .find(|peer| peer.addr == addr && peer.direction == direction);
+            peers.push(PeerDto {
+                addr,
+                direction,
+                transport: snapshot.transport.as_str(),
+                encrypted: snapshot.encrypted,
+                down_bytes: snapshot.down_bytes,
+                up_bytes: snapshot.up_bytes,
+                down_bps: rate(snapshot.down_bytes, previous.map(|peer| peer.down_bytes)),
+                up_bps: rate(snapshot.up_bytes, previous.map(|peer| peer.up_bytes)),
+            });
+        }
+        state.peers = peers;
+        state.last_instant = Some(now);
     }
 
     fn set_state(&self, state: TorrentState) {
@@ -719,6 +839,14 @@ impl TorrentHandle {
                 .collect(),
             max_down_bps: self.max_down_bps.load(Ordering::Relaxed),
             max_up_bps: self.max_up_bps.load(Ordering::Relaxed),
+            out_dir: self.out_dir.display().to_string(),
+            trackers: self.trackers.clone(),
+            peer_list: self
+                .peers
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .peers
+                .clone(),
         }
     }
 }
@@ -2305,6 +2433,8 @@ async fn session_actor(
                     entry.last_bytes = bytes;
                     entry.last_uploaded = uploaded;
                     entry.last_instant = now;
+                    // M28：刷新每 peer 列表与速率（详情 DTO 的 peers 字段）。
+                    entry.handle.update_peer_stats(now);
                 }
                 // 3) 槽位释放/任务出错后兜底提升 queued（ticker 每秒重排一次）。
                 promote_queued(&mut entries, &queue_limits, &router, &events, bt_port);
@@ -5861,6 +5991,298 @@ mod tests {
         .await;
         let done = wait_for_state(&client, &server.base, id, "done").await;
         assert_eq!(done["state"], "done", "重启后应恢复为 done：{done}");
+        server.stop().await;
+    }
+
+    // ---------- M28：详情 DTO 扩展（out_dir / trackers / peers） ----------
+
+    /// 构造带 `announce` 与多层 `announce-list` 的 torrent（M28 tracker 列表测试用）。
+    fn build_torrent_with_announce_list(
+        name: &str,
+        data: &[u8],
+        piece_length: u32,
+        announce: &str,
+        tiers: &[&[&str]],
+    ) -> Vec<u8> {
+        let pieces: Vec<u8> = data
+            .chunks(piece_length as usize)
+            .flat_map(|chunk| <[u8; 20]>::from(Sha1::digest(chunk)))
+            .collect();
+        let info = Node::dict(vec![
+            ("length", Node::integer(data.len() as i64)),
+            ("name", Node::bytes(name)),
+            ("piece length", Node::integer(i64::from(piece_length))),
+            ("pieces", Node::bytes(pieces)),
+        ]);
+        let announce_list = Node::list(
+            tiers
+                .iter()
+                .map(|tier| {
+                    Node::list(tier.iter().map(|url| Node::bytes(*url)).collect::<Vec<_>>())
+                })
+                .collect::<Vec<_>>(),
+        );
+        Node::dict(vec![
+            ("announce", Node::bytes(announce)),
+            ("announce-list", announce_list),
+            ("info", info),
+        ])
+        .encode()
+    }
+
+    /// GET 详情并解析 JSON（测试辅助）。
+    async fn get_detail(client: &reqwest::Client, base: &str, id: u64) -> serde_json::Value {
+        client
+            .get(format!("{base}/api/v1/torrents/{id}"))
+            .send()
+            .await
+            .expect("请求失败")
+            .json()
+            .await
+            .expect("JSON 解析失败")
+    }
+
+    /// 轮询详情直到 `peers` 满足条件（最多 4 秒）；返回最后一次详情 JSON。
+    async fn wait_detail_peers(
+        client: &reqwest::Client,
+        base: &str,
+        id: u64,
+        mut cond: impl FnMut(&[serde_json::Value]) -> bool,
+    ) -> serde_json::Value {
+        let deadline = Instant::now() + Duration::from_secs(4);
+        loop {
+            let detail = get_detail(client, base, id).await;
+            let peers = detail["peer_list"].as_array().cloned().unwrap_or_default();
+            if cond(&peers) || Instant::now() >= deadline {
+                return detail;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn detail_includes_out_dir_and_configured_trackers() {
+        let server = start_test_server().await;
+        let client = reqwest::Client::new();
+        let data = sample_data(40000, 11);
+        let torrent = build_torrent_with_announce_list(
+            "file.bin",
+            &data,
+            16384,
+            "http://tracker-a.example.invalid/announce",
+            &[
+                &[
+                    "http://tracker-a.example.invalid/announce",
+                    "http://tracker-b.example.invalid/announce",
+                ],
+                &["http://tracker-c.example.invalid/announce"],
+            ],
+        );
+        let response = upload(&client, &server.base, &torrent).await;
+        assert_eq!(response.status(), 201);
+        let added: serde_json::Value = response.json().await.expect("JSON 解析失败");
+        let id = added["id"].as_u64().expect("应有 id");
+        let detail = get_detail(&client, &server.base, id).await;
+        assert_eq!(
+            detail["out_dir"],
+            server.out_dir.path().display().to_string().as_str(),
+            "详情应包含保存路径 out_dir"
+        );
+        let trackers = detail["trackers"].as_array().expect("trackers 应为数组");
+        assert_eq!(trackers.len(), 3, "应列出全部配置的 tracker：{trackers:?}");
+        assert_eq!(
+            trackers[0]["url"],
+            "http://tracker-a.example.invalid/announce"
+        );
+        assert_eq!(trackers[0]["tier"], 1);
+        assert_eq!(
+            trackers[1]["url"],
+            "http://tracker-b.example.invalid/announce"
+        );
+        assert_eq!(trackers[1]["tier"], 1);
+        assert_eq!(
+            trackers[2]["url"],
+            "http://tracker-c.example.invalid/announce"
+        );
+        assert_eq!(trackers[2]["tier"], 2);
+        assert!(
+            detail["peer_list"]
+                .as_array()
+                .expect("peer_list 应为数组")
+                .is_empty(),
+            "没有连接时 peer_list 应为空数组"
+        );
+        server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn detail_peers_show_inbound_connection_up_bytes_and_rate() {
+        let server = start_test_server().await;
+        let client = reqwest::Client::new();
+        let data = sample_data(40000, 21);
+        let torrent = build_torrent("file.bin", &data, 16384);
+        let meta = metainfo::from_bytes(&torrent).expect("torrent 应合法");
+        std::fs::write(server.out_dir.path().join("file.bin"), &data).expect("写入失败");
+        let response = upload(&client, &server.base, &torrent).await;
+        assert_eq!(response.status(), 201);
+        let added: serde_json::Value = response.json().await.expect("JSON 解析失败");
+        let id = added["id"].as_u64().expect("应有 id");
+        let seeded = wait_for_state(&client, &server.base, id, "seeding").await;
+        assert_eq!(seeded["state"], "seeding");
+
+        // 明文 leecher：握手 → interested → unchoke → 请求块并保持连接。
+        let peer_id = [0x44u8; 20];
+        let mut stream = bt_connect(server.bt_port, meta.info_hash, peer_id).await;
+        read_server_handshake(&mut stream, meta.info_hash, peer_id).await;
+        message::write_message(&mut stream, &Message::Interested)
+            .await
+            .expect("发送 interested 失败");
+        loop {
+            let msg =
+                tokio::time::timeout(Duration::from_secs(5), message::read_message(&mut stream))
+                    .await
+                    .expect("等待 unchoke 超时")
+                    .expect("读取消息失败");
+            if matches!(msg, Message::Unchoke) {
+                break;
+            }
+        }
+        message::write_message(
+            &mut stream,
+            &Message::Request {
+                index: 0,
+                begin: 0,
+                length: 16_384,
+            },
+        )
+        .await
+        .expect("发送 request 失败");
+        loop {
+            let msg =
+                tokio::time::timeout(Duration::from_secs(5), message::read_message(&mut stream))
+                    .await
+                    .expect("等待 piece 超时")
+                    .expect("读取消息失败");
+            if let Message::Piece { block, .. } = msg {
+                assert_eq!(block.len(), 16_384);
+                break;
+            }
+        }
+
+        // ticker 每秒采样一次：等待 detail 的 peers 出现该入站连接。
+        let detail = wait_detail_peers(&client, &server.base, id, |peers| {
+            peers.iter().any(|peer| {
+                peer["direction"] == "inbound" && peer["up_bytes"].as_u64().unwrap_or(0) >= 16_384
+            })
+        })
+        .await;
+        let peers = detail["peer_list"].as_array().expect("peer_list 应为数组");
+        assert_eq!(peers.len(), 1, "应只有一个活跃 peer：{peers:?}");
+        let peer = &peers[0];
+        assert_eq!(peer["direction"], "inbound");
+        assert_eq!(peer["transport"], "tcp");
+        assert_eq!(peer["encrypted"], false);
+        assert!(
+            peer["addr"]
+                .as_str()
+                .is_some_and(|addr| addr.starts_with("127.0.0.1:")),
+            "addr 应为对端地址：{peer:?}"
+        );
+        assert_eq!(peer["down_bytes"], 0, "入站做种连接不计下载字节");
+        assert!(
+            peer["up_bytes"].as_u64().unwrap_or(0) >= 16_384,
+            "应累计上传块字节：{peer:?}"
+        );
+
+        // 再请求一个块后等待下一次采样：up_bps 应大于 0（差分速率）。
+        message::write_message(
+            &mut stream,
+            &Message::Request {
+                index: 1,
+                begin: 0,
+                length: 16_384,
+            },
+        )
+        .await
+        .expect("发送第二个 request 失败");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut up_bps = 0u64;
+        while Instant::now() < deadline {
+            let detail = get_detail(&client, &server.base, id).await;
+            let peers = detail["peer_list"].as_array().cloned().unwrap_or_default();
+            if let Some(peer) = peers.first() {
+                up_bps = peer["up_bps"].as_u64().unwrap_or(0);
+                if up_bps > 0 {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(up_bps > 0, "持续上传时每秒采样的 up_bps 应大于 0");
+
+        // 断开连接：ticker 下一次采样后 peers 清空。
+        drop(stream);
+        let detail = wait_detail_peers(&client, &server.base, id, |peers| peers.is_empty()).await;
+        assert!(
+            detail["peer_list"].as_array().is_some_and(Vec::is_empty),
+            "连接断开后 peer_list 应清空：{detail}"
+        );
+        server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn detail_peers_mark_mse_encrypted_inbound_connection() {
+        let server = start_test_server().await;
+        let client = reqwest::Client::new();
+        let data = sample_data(20000, 31);
+        let torrent = build_torrent("file.bin", &data, 16384);
+        let meta = metainfo::from_bytes(&torrent).expect("torrent 应合法");
+        std::fs::write(server.out_dir.path().join("file.bin"), &data).expect("写入失败");
+        let response = upload(&client, &server.base, &torrent).await;
+        assert_eq!(response.status(), 201);
+        let added: serde_json::Value = response.json().await.expect("JSON 解析失败");
+        let id = added["id"].as_u64().expect("应有 id");
+        assert_eq!(
+            wait_for_state(&client, &server.base, id, "seeding").await["state"],
+            "seeding"
+        );
+
+        let peer_id = [0x45u8; 20];
+        let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, server.bt_port))
+            .await
+            .expect("连接共享 BT 端口失败");
+        let local = Handshake::new(meta.info_hash, peer_id).encode();
+        let negotiated = tokio::time::timeout(
+            Duration::from_secs(5),
+            btd_core::mse::initiate(
+                &mut stream,
+                &meta.info_hash,
+                &local,
+                &peer_id,
+                btd_core::mse::EncryptionPolicy::Forced,
+            ),
+        )
+        .await
+        .expect("MSE 握手超时")
+        .expect("MSE 握手应成功");
+        assert_eq!(negotiated.mode, btd_core::mse::CryptoMode::Rc4);
+
+        let detail = wait_detail_peers(&client, &server.base, id, |peers| {
+            peers.iter().any(|peer| peer["encrypted"] == true)
+        })
+        .await;
+        let peers = detail["peer_list"].as_array().expect("peer_list 应为数组");
+        assert_eq!(peers.len(), 1, "应观察到加密入站 peer：{peers:?}");
+        assert_eq!(peers[0]["direction"], "inbound");
+        assert_eq!(peers[0]["transport"], "tcp");
+        assert_eq!(peers[0]["encrypted"], true, "MSE/RC4 流应标记为加密");
+
+        drop(stream);
+        let detail = wait_detail_peers(&client, &server.base, id, |peers| peers.is_empty()).await;
+        assert!(
+            detail["peer_list"].as_array().is_some_and(Vec::is_empty),
+            "连接断开后 peer_list 应清空"
+        );
         server.stop().await;
     }
 }

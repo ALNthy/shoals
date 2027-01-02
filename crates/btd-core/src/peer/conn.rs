@@ -30,6 +30,7 @@ use crate::mse::{self, EncryptionPolicy, MseError, Negotiated, Rc4Reader, Rc4Wri
 use crate::peer::bitfield::{Bitfield, BitfieldError};
 use crate::peer::handshake::{self, Handshake, HandshakeError};
 use crate::peer::message::{self, Message, MessageError};
+use crate::peer::stats::{PeerDirection, PeerRegistry, PeerTransport};
 use crate::piece::{BlockRequest, PeerId};
 use crate::storage::Storage;
 use crate::utp::UtpEndpoint;
@@ -116,6 +117,13 @@ impl From<TcpStream> for PeerIo {
 impl From<crate::utp::UtpStream> for PeerIo {
     fn from(stream: crate::utp::UtpStream) -> Self {
         Self::Utp(stream)
+    }
+}
+
+impl PeerIo {
+    /// 是否为 uTP 传输（M28：供 peer 统计的 `transport` 字段使用）。
+    pub(crate) fn is_utp(&self) -> bool {
+        matches!(self, Self::Utp(_))
     }
 }
 
@@ -316,6 +324,7 @@ pub(crate) async fn run_peer_task(
     have_rx: broadcast::Receiver<u32>,
     directive_rx: mpsc::UnboundedReceiver<PeerDirective>,
     event_tx: mpsc::UnboundedSender<PeerEvent>,
+    peer_registry: PeerRegistry,
     cancel: CancellationToken,
 ) {
     let kind = run_peer_session(
@@ -329,6 +338,7 @@ pub(crate) async fn run_peer_task(
         have_rx,
         directive_rx,
         &event_tx,
+        &peer_registry,
         &cancel,
     )
     .await;
@@ -348,6 +358,7 @@ async fn run_peer_session(
     mut have_rx: broadcast::Receiver<u32>,
     mut directive_rx: mpsc::UnboundedReceiver<PeerDirective>,
     event_tx: &mpsc::UnboundedSender<PeerEvent>,
+    peer_registry: &PeerRegistry,
     cancel: &CancellationToken,
 ) -> PeerCloseKind {
     // 1. 连接与握手（失败计入连接退避，不发 Connected 事件）。
@@ -440,7 +451,15 @@ async fn run_peer_session(
         ..
     } = negotiated;
     let remote_fast = remote_handshake.supports_fast();
+    // M28：记录 peer 连接统计（方向/传输/加密/块字节）；任务结束或取消时句柄 drop 自动注销。
+    let encrypted = negotiated.mode == crate::mse::CryptoMode::Rc4;
+    let transport = if stream.is_utp() {
+        PeerTransport::Utp
+    } else {
+        PeerTransport::Tcp
+    };
     let (read_half, write_half) = tokio::io::split(stream);
+    let peer_stats = peer_registry.register(addr, PeerDirection::Outbound, transport, encrypted);
     let reader = Rc4Reader::new(read_half, recv, leftover);
     let mut writer = Rc4Writer::new(write_half, send);
 
@@ -728,6 +747,8 @@ async fn run_peer_session(
                         if let Some(request) = request {
                             in_flight.remove(&request);
                             consecutive_timeouts = 0;
+                            // M28：被接受的下载块字节计入该 peer 统计。
+                            peer_stats.add_down(block.len() as u64);
                             if piece_cmd_tx
                                 .send(PieceCommand::BlockReceived { peer, request, data: block })
                                 .await
@@ -883,7 +904,18 @@ pub(crate) async fn run_inbound_task(
         ..
     } = negotiated;
     let remote_fast = remote_handshake.supports_fast();
+    // M28：记录入站 peer 连接统计（握手已完成；任务结束或取消时句柄 drop 自动注销）。
+    let encrypted = negotiated.mode == crate::mse::CryptoMode::Rc4;
+    let transport = if stream.is_utp() {
+        PeerTransport::Utp
+    } else {
+        PeerTransport::Tcp
+    };
     let (read_half, write_half) = tokio::io::split(stream);
+    let peer_stats =
+        progress
+            .peer_registry()
+            .register(addr, PeerDirection::Inbound, transport, encrypted);
     let reader = Rc4Reader::new(read_half, recv, leftover);
     let mut writer = Rc4Writer::new(write_half, send);
 
@@ -1045,6 +1077,8 @@ pub(crate) async fn run_inbound_task(
                                 break;
                             }
                             progress.add_uploaded_bytes(block.len() as u64);
+                            // M28：发出的上传块字节计入该入站 peer 统计。
+                            peer_stats.add_up(block.len() as u64);
                             let piece_message = Message::Piece { index, begin, block };
                             if send_peer_message(&mut writer, &piece_message, write_timeout).await.is_err() {
                                 break;

@@ -2,7 +2,7 @@
 
 > 状态：定稿（2027-01-01）。后续所有实现（人工或 AI）以本文件为准。
 > 规范有歧义时：先列问题，不要自行假设。
-> 变更记录：2027-01-01 初版（M0–M3 详细任务单；M4+ 先列验收标准）；2027-01-01 项目名定为 shoals（同步目录树根名）；2027-01-01 v0.5 验收：M0–M10 全部实现并通过验收（fmt/clippy/test/前端类型检查与构建/rqbit 互通 6 项）；2027-01-01 新增 §9 后续路线图（v0.6–v1.0，M11–M35，规划）；2027-01-02 补 M26 详细任务单（磁盘批处理/读缓存、SHA-1 移出主循环、消息解析减拷贝、criterion 基准与 soak，新增 dev 依赖 criterion）；2027-01-02 M26 完成（基准对比与 soak 记录见 docs/benchmarks.md）；2027-01-02 补 M27 详细任务单（serve 状态目录、可选 TOML 配置文件、重启恢复与 fastresume 统一到状态目录，新增 toml 依赖）；2027-01-02 M27 完成。
+> 变更记录：2027-01-01 初版（M0–M3 详细任务单；M4+ 先列验收标准）；2027-01-01 项目名定为 shoals（同步目录树根名）；2027-01-01 v0.5 验收：M0–M10 全部实现并通过验收（fmt/clippy/test/前端类型检查与构建/rqbit 互通 6 项）；2027-01-01 新增 §9 后续路线图（v0.6–v1.0，M11–M35，规划）；2027-01-02 补 M26 详细任务单（磁盘批处理/读缓存、SHA-1 移出主循环、消息解析减拷贝、criterion 基准与 soak，新增 dev 依赖 criterion）；2027-01-02 M26 完成（基准对比与 soak 记录见 docs/benchmarks.md）；2027-01-02 补 M27 详细任务单（serve 状态目录、可选 TOML 配置文件、重启恢复与 fastresume 统一到状态目录，新增 toml 依赖）；2027-01-02 M27 完成；2027-01-02 补 M28 详细任务单（qBittorrent 风格 Web UI、深色主题、zh/en i18n、Playwright E2E 与详情 peers/trackers DTO 扩展；按用户要求放开前端 UI 组件库/状态管理库约束，选用 naive-ui + pinia；新增 dev 依赖 @playwright/test）；2027-01-02 M28 完成。
 
 ## 0. 一页概览
 
@@ -22,7 +22,7 @@
 | 产品形态 | 本地守护进程 + 网页端 |
 | Web 顺序 | v0.3（M6–M7）在入站/做种（M8）之前 |
 | API | REST + SSE，仅监听 `127.0.0.1:3030`（`--port` 可改） |
-| 前端 | Vue 3 + Vite + TypeScript；不引 UI 组件库 |
+| 前端 | Vue 3 + Vite + TypeScript；M28 起使用 naive-ui（UI 组件库）与 pinia（状态管理库）；图标用内联 SVG |
 | pause / resume | v0.3 之后，不进 M6/M7 |
 | bencode | 自写解析器，节点带原始字节区间；不用 bencode 库 |
 | 首个 tracker | HTTP/HTTPS，BEP 3 + compact（BEP 23） |
@@ -71,7 +71,7 @@
 | M9 | magnet（BEP 9/10） | 2–3 天 | 仅验收标准 |
 | M10 | DHT + UDP tracker + PEX | 4–6 天 | 仅验收标准 |
 
-> 实现状态（2027-01-02）：M0–M10 已全部实现并通过 v0.5 验收（`cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`、`web` 的 `vue-tsc --noEmit` + `npm run build`、ignored 的 rqbit 互通测试 6 项全部通过）；2027-01-01 M11（pause/resume）、M12（守护进程做种，含 `--no-seed`）、M13（文件选择/优先级/顺序下载）、M14（限速）、M15（队列与并发上限）、M16（多 tracker tier）、M17（断点缓存 fastresume）、M18（IPv6 与通告地址）、M19（Fast 扩展）、M20（LSD 与端口映射）、M21（web seed）、2027-01-02 M22（SOCKS5 代理）、M23（BEP 52 v2/hybrid）、M24（MSE 加密）、M25（uTP）、M26（性能与磁盘 I/O）、2027-01-02 M27（配置与会话持久化）已完成并通过验收（同上命令 + rqbit 互通 8 项 + M26 基准对比记录于 `docs/benchmarks.md` 与 ignored 大种/并发/soak 压测；v0.6、v0.7 与 v0.8 已完成，v0.9 进行中（M27 已完成））；后续规划见 §9 路线图（v0.6–v1.0）。
+> 实现状态（2027-01-02）：M0–M10 已全部实现并通过 v0.5 验收（`cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`、`web` 的 `vue-tsc --noEmit` + `npm run build`、ignored 的 rqbit 互通测试 6 项全部通过）；2027-01-01 M11（pause/resume）、M12（守护进程做种，含 `--no-seed`）、M13（文件选择/优先级/顺序下载）、M14（限速）、M15（队列与并发上限）、M16（多 tracker tier）、M17（断点缓存 fastresume）、M18（IPv6 与通告地址）、M19（Fast 扩展）、M20（LSD 与端口映射）、M21（web seed）、2027-01-02 M22（SOCKS5 代理）、M23（BEP 52 v2/hybrid）、M24（MSE 加密）、M25（uTP）、M26（性能与磁盘 I/O）、2027-01-02 M27（配置与会话持久化）、M28（Web UI 完善：qBittorrent 风格、naive-ui + pinia、深色主题、中文/English i18n、Playwright E2E）已完成并通过验收（同上命令 + rqbit 互通 8 项 + M26 基准对比记录于 `docs/benchmarks.md` 与 ignored 大种/并发/soak 压测 + `web` 的 `npm run e2e`；v0.6、v0.7 与 v0.8 已完成，v0.9 进行中（M27、M28 已完成））；后续规划见 §9 路线图（v0.6–v1.0）。
 
 估算假设：熟悉 Rust、每天 4–6 小时、含测试；仅作相对参考。
 
@@ -174,7 +174,7 @@ shoals/
 ### 3.6 Web 前端（M7）
 
 - 页面：列表页（名称、进度条、速度、状态、错误；添加按钮 + 拖拽 `.torrent`；删除确认）；详情页（进度、速率、peer 数、文件列表）；空/加载/断线重试状态。
-- 数据：`fetch` 封装；SSE 订阅（重连 + 指数退避）；1 Hz 快照重渲染，不引状态库。
+- 数据：`fetch` 封装；SSE 订阅（重连 + 指数退避）；1 Hz 快照重渲染。M28 起使用 Pinia 管理会话/列表/偏好状态，Naive UI 组件库（放开原「不引组件库/状态库」约束，见 §6 M28）。
 - 开发：Vite 代理 `/api` → `127.0.0.1:3030`；生产：`btd serve` 托管 `web/dist`，SPA 回退 `index.html`，hash 资源长缓存。
 - CI：`npm ci && vue-tsc --noEmit && npm run build`。
 
@@ -768,6 +768,41 @@ Have: 0-1
 - 已知限制（权威记录）：状态只在列出的变更点原子写（未列出的瞬时状态变化重启后由引擎重新推导）；恢复使用本次启动的 `--out`，改变输出目录会使文件快照不匹配并回退完整重校验；不保存 error 信息与瞬时统计；状态文件损坏/版本不符时忽略（仅 warn 日志，旧文件被下一次保存覆盖）；状态文件未知字段被忽略（配置文件未知键被拒绝）；配置文件 `encrypt` 大小写敏感；不提供默认状态目录/默认配置文件路径（必须显式指定）；`delete_files=false` 删除 torrent 不触碰输出文件（只清理状态目录内的 `.torrent` 与 fastresume）；不持久化 LSD/端口映射（serve 未暴露对应参数）；未做多进程并发访问同一状态目录的加锁保护。
 - 验收命令：`cargo fmt --all --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo test --workspace`；`cd web && npm ci && npm run typecheck && npm run build`；`cargo test -p btd --test rqbit_interop -- --ignored --test-threads=1`。
 
+### M28 任务单：Web UI 完善（qBittorrent 风格，v0.9）
+
+- 依赖（按用户 2027-01-02 要求放开 M7 的「不引 UI 组件库与状态管理库」约束，`CLAUDE.md`/§1/§3.6/§9.4 同步更新）：
+  - 前端运行时新增 `naive-ui`（UI 组件库，Vue 3 原生，内置深浅主题与 zh/en locale）与 `pinia`（状态管理库）；不引图标库（内联 SVG）。
+  - 前端开发依赖新增 `@playwright/test`（E2E；浏览器 Chromium）。
+  - 后端（`btd-core`/`btd`）不新增 crate 依赖。
+- 范围与歧义点裁决（对齐 qBittorrent Web UI 的**功能形态**，非像素级复刻）：
+  - **布局**：qbt 式「顶部工具栏 + 左侧状态筛选栏 + 主列表 + 右侧详情抽屉」。工具栏：添加 torrent（文件选择/全窗口拖拽）、暂停/恢复/删除（对选中项，支持多选）、设置、主题切换（浅/深/跟随系统）、语言切换（中文/English）、连接状态与全局上下行速度摘要。左栏：状态筛选（全部/下载中/做种中/已完成/暂停/排队中/校验中/出错）带计数。主区：搜索框（按名称/info_hash 大小写不敏感过滤）+ 可排序表格（列：选择框、名称、大小、进度条+百分比、状态、peer 数、下载速度、上传速度、已下载；列头点击切换升降序，默认 id 升序；行内快捷暂停/恢复/删除按钮）；点击行打开详情抽屉（保留 hash 路由 `#/torrent/<id>` 以支持直达链接）。
+  - **详情抽屉**（qbt 详情面板的标签页）：概览（名称、info_hash、状态、进度、大小、已下载、上下行速度、peers、保存路径 `out_dir`、限速、错误）、文件（path/size/优先级选择 `skip`/`normal`/`high`，修改即 PATCH files 提交完整列表）、Peers（地址/方向/传输/加密/下载速率/上传速率/已下载/已上传；抽屉打开时 1 s 刷新详情）、Trackers（层级/URL）、限速（每 torrent 上下行 KB/s + 保存）。删除确认（含「同时删除已下载文件」）。
+  - **设置对话框**（qbt 选项对话框）：下载（默认下载目录，只读）、速度（全局上下行限速 KB/s）、队列（最大同时下载/做种数）、Web UI（主题：浅色/深色/跟随系统；语言：中文/English）；保存走 `PATCH /session`；主题/语言偏好持久化 `localStorage`（`shoals.theme`/`shoals.locale`），主题同时写 `document.documentElement.dataset.theme`（供样式与 E2E）。
+  - **深色主题**：`NConfigProvider` 使用 `darkTheme` + 自定义 `themeOverrides`（主色/圆角近似 qbt 蓝）；`data-theme` 驱动自有 CSS 变量；跟随系统时监听 `prefers-color-scheme`；`prefers-reduced-motion` 时关闭过渡。
+  - **i18n（zh/en）**：轻量字典 `src/i18n/index.ts`（不引 vue-i18n），全部界面文案（工具栏/筛选/列头/状态/按钮/对话框/详情/通知/错误回退）走 `t()`；Naive UI 组件用内置 `zhCN`/`enUS`；切换即时生效并更新 `document.documentElement.lang`。
+  - **可访问性**：图标按钮带 `aria-label`/`title`；侧栏筛选可键盘聚焦并带计数；表格列头 `aria-sort`、行可键盘（Enter）打开详情；抽屉/对话框内标签栏用自写 `TabsBar`（`role=tablist`/`role=tab`/`aria-selected`，替代无 tab role 的 NTabs）；抽屉/对话框使用 Naive UI 焦点圈定与 Esc 关闭；可见焦点样式；操作结果用 `useMessage`（aria-live）；搜索框带可访问名称。
+  - **后端 DTO 扩展（只增字段，向后兼容）**：`GET /api/v1/torrents/{id}` 新增：
+    - `out_dir: String`（保存路径）；
+    - `trackers: [{url, tier}]`（来自 metainfo `tracker_tiers`/`trackers`，`tier` 从 1 开始；无实时 announce 状态）；
+    - `peer_list: [{addr, direction, transport, encrypted, down_bytes, up_bytes, down_bps, up_bps}]`（字段名用 `peer_list`：摘要已有 `peers`（连接数），flatten 后不能重名；`direction` 为 `inbound`/`outbound`；`transport` 为 `tcp`/`utp`；`encrypted` 为 MSE/RC4 消息流）。
+  - **core peer 统计**：新增 `btd-core/src/peer/stats.rs`：`PeerRegistry`（共享计数注册表：`register(addr, direction, transport, encrypted)` 返回 RAII `PeerHandle`，drop 注销；`add_down`/`add_up` 累加接受的块字节；`snapshots()`）；`Progress` 内嵌 registry 并新增 `pub fn peer_snapshots(&self)`。出站 `run_peer_session` 握手成功后注册（transport 由 `PeerIo::is_utp()`、encrypted 由 `Negotiated.mode == CryptoMode::Rc4`；收到被接受的 `Piece` 块时 `add_down`）；入站 `run_inbound_task` 握手成功后注册（发出 `Piece` 时 `add_up`）。
+  - **serve peers 速率**：`TorrentHandle` 保存 `trackers`（构造时从 metainfo 计算）与 `peers: Mutex<Vec<PeerInfo>>`；Session 1 Hz ticker 对每个条目用 `progress.peer_snapshots()` 与上次累计字节差分计算每 peer 速率（新出现的 peer 首秒速率为 0；对端消失后从列表移除）。
+  - **多选批量操作**：前端对选中项按顺序逐项调用既有单条 pause/resume/delete API，汇总错误（后端不新增批量端点）。
+  - **E2E（Playwright）**：`web/e2e/` + `playwright.config.ts`（Chromium、单 worker、离线）；fixture 启动真实 `btd serve`（`BTD_BIN` 或 `../target/debug/btd`，`--port 0 --listen-port 0 --out <tmp>`，cwd 为仓库根以托管 `web/dist`，从 stderr 解析 `listening on http://`），测试内生成真实 `.torrent`（Node `crypto` SHA-1）并预置完整数据使其上传后进入 `seeding`。用例：空状态→上传→列表显示（SSE 更新）；详情抽屉（概览 out_dir、文件优先级改为 high/skip 并验证、Peers/Trackers 标签、限速保存）；搜索/筛选/排序；暂停/恢复/删除确认（含多选）；设置对话框改全局限速与队列上限生效；主题切换 `data-theme=dark`；语言切换为英文并刷新后保持；图标按钮 `aria-label`、Esc 关闭抽屉等可访问性基础。
+  - **CI**：新增 `e2e` job（ubuntu-latest：`cargo build -p btd`、Node 22、`npm ci`、`npx playwright install --with-deps chromium`、`npm run build`、`npm run e2e`）；`web` job 保持 `npm ci && npm run typecheck && npm run build`。
+- 模块与接口：
+  - `btd-core/src/peer/stats.rs`（新）：`PeerRegistry`/`PeerHandle`/`PeerDirection`/`PeerTransport`/`PeerSnapshot`；`peer/mod.rs` 导出；`engine.rs` `Progress` 增加 registry 与 `peer_snapshots()`、conn 任务传入 registry；`conn.rs` 出/入站注册与块字节累加、`PeerIo::is_utp()`。
+  - `btd/src/serve.rs`：`TorrentDetail` 新增 `out_dir`/`trackers`/`peer_list` 与 `PeerDto`/`TrackerDto`；`TorrentHandle` 保存 trackers/peers；`session_actor` ticker 更新 peers 与速率。
+  - `web/`：`package.json`（`naive-ui`、`pinia`、dev `@playwright/test`、`scripts.e2e`）；`src/api.ts`（新增类型与字段）、`src/format.ts`、`src/i18n/index.ts`、`src/stores/{session,torrents,ui}.ts`、`src/components/{TopBar,SideBar,TorrentTable,DetailDrawer,SettingsModal,DeleteModal,AppShell,TabsBar,Icon}.vue`、`src/App.vue`、`src/style.css`、`src/main.ts`、`playwright.config.ts`、`e2e/*.spec.ts`、`e2e/fixtures.ts`、`e2e/torrent.ts`。
+  - 文档：`CLAUDE.md`、`docs/plan.md`（§1/§3.6/§9.2/§9.4 约束更新与本任务单）、`README.md` Web 章节与已知限制。
+- 测试：
+  - core：`peer::stats` 单测（注册/drop 注销/累加/快照/多克隆共享）；`Progress::peer_snapshots`；engine 测试：出站下载快照出现 outbound（tcp、down_bytes > 0）、入站做种快照出现 inbound（up_bytes > 0）、MSE 加密连接 `encrypted == true`、uTP 连接 `transport == utp`、连接断开后快照清空。
+  - serve：详情 JSON 含 `out_dir`/`trackers`（tier 从 1 起）/`peer_list`；做种接受 leecher 请求后 detail 的 `peer_list` 出现 inbound 条目且 `up_bytes > 0`、加密连接 `encrypted == true`、持续上传时 `up_bps > 0`、断开后清空；既有详情断言不回归。
+  - web：`vue-tsc --noEmit`、`npm run build`、`npm run e2e` 全绿。
+  - 回归：既有 serve/CLI/core 测试与 rqbit 互通。
+- 已知限制（权威记录）：为 qBittorrent Web UI 的**功能形态参考**而非像素级复刻；不支持按 URL/magnet 添加（沿用 `.torrent` 文件上传与拖拽）；文件表不显示每文件进度（后端无每文件进度）；peers 表不显示客户端名/版本与扩展状态（后端未暴露）；trackers 表仅列出配置的 tracker（URL/层级），不显示实时 announce 状态/消息/peers 数；每 peer 速率按 1 Hz 采样、首次出现的 peer 首秒速率为 0；`encrypted` 仅表示 MSE/RC4 消息流（MSE 明文选择不算加密）；多选批量操作为前端逐项串行调用既有单条 API（非原子批处理）；E2E 仅 Chromium 单机离线，不覆盖 SSE 断线重连弱网场景与移动端；无图标库（内联 SVG）；移动端仅基本响应式（抽屉全屏、侧栏可收起），未做触控专门优化。
+- 验收命令：`cargo fmt --all --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo test --workspace`；`cd web && npm ci && npm run typecheck && npm run build && npm run e2e`；`cargo test -p btd --test rqbit_interop -- --ignored --test-threads=1`。
+
 ## 7. 主要风险
 
 - `info_hash` 取错字节 → M1 固定向量 + 独立实现交叉核对。
@@ -867,9 +902,9 @@ Have: 0-1
 - **M27 配置与会话持久化**（3–5 天，2027-01-02 已完成）
   - 范围：daemon 状态目录（torrent 列表、文件选择、限速、暂停/排队状态、fastresume 缓存）；可选 TOML 配置文件（新增 `toml` 依赖；优先级 CLI > 配置文件 > 默认，无配置文件行为不变）；启动恢复任务列表与状态；原子写保证崩溃一致性。
   - 验收：强杀后重启恢复列表/选择并跳过已校验 piece 的重校验；配置非法值报错清晰；无状态目录时行为与 v0.5 等价。
-- **M28 Web UI 完善**（4–6 天）
-  - 范围：文件选择与优先级、排序/搜索、暂停/恢复/限速/设置页、详情 peer/tracker 列表、深色主题、i18n（至少中/英）、可访问性；Playwright E2E（npm dev 依赖，CI 增加 e2e job 或本地跑）。
-  - 验收：`vue-tsc --noEmit`、build、E2E 全绿；保持不引 UI 组件库/状态库；1 Hz 更新与断线重连不回归。
+- **M28 Web UI 完善**（4–6 天，2027-01-02 已完成）
+  - 范围：文件选择与优先级、排序/搜索、暂停/恢复/限速/设置页、详情 peer/tracker 列表、深色主题、i18n（至少中/英）、可访问性；Playwright E2E（npm dev 依赖，CI 增加 e2e job 或本地跑）；按用户要求对齐 qBittorrent Web UI 功能形态并放开 UI 组件库/状态管理库约束（naive-ui + pinia，见 §6 M28 任务单）。
+  - 验收：`vue-tsc --noEmit`、build、E2E 全绿；1 Hz 更新与断线重连不回归。
 - **M29 远程访问与鉴权**（2–4 天）
   - 范围：显式 `--bind` 才允许非 loopback（默认仍 `127.0.0.1`）；API token 鉴权（含 SSE 与静态资源）；Origin/CSRF 与请求限流；安全文档（推荐反向代理 TLS）。
   - 验收：默认行为不变；开启鉴权后无 token 返回 401（含 SSE）；鉴权与 Origin 测试；文档安全须知。
@@ -908,6 +943,7 @@ Have: 0-1
 - §0「至少到 v0.5 不做」的 pause/resume、限速、UPnP/NAT-PMP、v2/hybrid、MSE、uTP、web seed、远程访问：在 v0.6–v0.9 依次纳入。
 - §1「配置：CLI 参数为主；无配置文件」→ M27 引入可选配置文件，CLI 优先级最高，无配置文件时行为不变。
 - §1「API 只监听 127.0.0.1」→ M29 提供显式 `--bind` 与鉴权，默认仍只绑 loopback。
-- 仍不做：桌面端（Tauri/Electron）、移动端、多用户/账号体系、插件系统、前端 UI 组件库与状态管理库。
+- 仍不做：桌面端（Tauri/Electron）、移动端、多用户/账号体系、插件系统、图标库。
+- 2027-01-02（M28，按用户要求）：放开前端「不引 UI 组件库与状态管理库」约束，选用 naive-ui + pinia。
 
 总估算约 70–110 天（口径同 §2，仅作相对参考）。

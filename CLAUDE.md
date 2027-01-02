@@ -28,7 +28,7 @@ npm ci && vue-tsc --noEmit && npm run build
 - 日志：`tracing` 写 stderr，字段带 `info_hash`、`peer`、`piece` 等；core 只发事件，由 `btd` 初始化 subscriber。
 - 平台：Linux + Windows 双平台（含 CI）；存储 I/O 与路径校验按 plan §3.7 覆盖 Windows 规则。
 - 配置与接口：以 CLI 参数为主，无配置文件；HTTP API 只监听 `127.0.0.1:3030`（`--port` 可改），REST + SSE。
-- 前端（M7 起）：不引 UI 组件库与状态管理库。
+- 前端（M7 起；M28 起按用户要求放开）：允许 UI 组件库（naive-ui）与状态管理库（pinia）；图标用内联 SVG（不引图标库）。
 - 范围外（至少到 v0.5）：v2/hybrid、MSE 加密、uTP、web seed、限速、UPnP/NAT-PMP、暂停/恢复、远程访问、桌面端（Tauri/Electron）。
 
 ## 测试

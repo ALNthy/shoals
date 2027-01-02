@@ -231,6 +231,8 @@ pub struct Progress {
     received_bytes: AtomicU64,
     uploaded_bytes: AtomicU64,
     peers_connected: AtomicUsize,
+    /// 活跃 peer 连接统计注册表（M28；供 serve 读取每 peer 列表与速率）。
+    peer_registry: crate::peer::stats::PeerRegistry,
 }
 
 impl Progress {
@@ -267,6 +269,16 @@ impl Progress {
     /// 当前已连接的 peer 数（含出站下载连接与入站做种连接）。
     pub fn peers_connected(&self) -> usize {
         self.peers_connected.load(Ordering::Relaxed)
+    }
+
+    /// 当前活跃 peer 连接的累计计数快照（M28；按注册顺序，速率由调用方按采样间隔差分计算）。
+    pub fn peer_snapshots(&self) -> Vec<crate::peer::stats::PeerSnapshot> {
+        self.peer_registry.snapshots()
+    }
+
+    /// 活跃 peer 统计注册表（M28）：连接任务注册/注销并累加块字节。
+    pub(crate) fn peer_registry(&self) -> crate::peer::stats::PeerRegistry {
+        self.peer_registry.clone()
     }
 
     /// 连接建立：已连接 peer 计数 +1（供 peer 任务内部使用）。
@@ -835,6 +847,7 @@ impl TorrentEngine {
             received_bytes: AtomicU64::new(0),
             uploaded_bytes: AtomicU64::new(0),
             peers_connected: AtomicUsize::new(0),
+            peer_registry: crate::peer::stats::PeerRegistry::new(),
         });
         Ok(Self {
             metainfo,
@@ -1100,6 +1113,8 @@ impl TorrentEngine {
         }
 
         // ---- 通道与任务 ----
+        // M28：peer 连接统计注册表（所有出/入站连接任务注册并累加块字节）。
+        let peer_registry = self.progress.peer_registry();
         let (piece_cmd_tx, piece_cmd_rx) = mpsc::channel::<PieceCommand>(256);
         let (piece_event_tx, mut piece_event_rx) = mpsc::unbounded_channel::<PieceEvent>();
         let (have_tx, _) = broadcast::channel::<u32>(1024);
@@ -1253,6 +1268,7 @@ impl TorrentEngine {
                     let event_tx = peer_event_tx.clone();
                     let cancel = cancel.clone();
                     let utp_endpoint = utp_endpoint.clone();
+                    let peer_registry = peer_registry.clone();
                     tokio::spawn(async move {
                         crate::peer::conn::run_peer_task(
                             peer,
@@ -1265,6 +1281,7 @@ impl TorrentEngine {
                             have_rx,
                             directive_rx,
                             event_tx,
+                            peer_registry,
                             cancel,
                         )
                         .await;
@@ -6280,5 +6297,305 @@ mod tests {
                 mib(tail_max)
             );
         }
+    }
+
+    // ---------- M28：peer 连接统计（peer_snapshots） ----------
+
+    /// 轮询等待满足条件的 peer 快照（最多 5 秒）；超时返回 `None`。
+    async fn wait_for_snapshot(
+        progress: &Progress,
+        mut matches: impl FnMut(&crate::peer::stats::PeerSnapshot) -> bool,
+    ) -> Option<crate::peer::stats::PeerSnapshot> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(snapshot) = progress
+                .peer_snapshots()
+                .into_iter()
+                .find(|snapshot| matches(snapshot))
+            {
+                return Some(snapshot);
+            }
+            if Instant::now() >= deadline {
+                return None;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn peer_snapshots_track_outbound_download_and_clear_on_disconnect() {
+        use crate::peer::stats::{PeerDirection, PeerTransport};
+        let data = sample_data(40000); // 3 个 piece
+        let meta = make_metainfo(16384, &data);
+        let (addr, _stats) = spawn_mock_seeder(
+            meta.clone(),
+            Arc::new(data.clone()),
+            MockBehavior {
+                response_delay: Duration::from_millis(40),
+                ..MockBehavior::default()
+            },
+        )
+        .await;
+        let dir = tempfile::tempdir().expect("创建临时目录失败");
+        let engine = TorrentEngine::new(meta, dir.path(), test_config(vec![addr]))
+            .await
+            .expect("创建引擎失败");
+        let progress = engine.progress();
+        let run_task = tokio::spawn(async move { engine.run(CancellationToken::new()).await });
+
+        let snapshot = wait_for_snapshot(&progress, |snapshot| snapshot.down_bytes > 0)
+            .await
+            .expect("应观察到出站 peer 的下载块计数");
+        assert_eq!(snapshot.addr, addr);
+        assert_eq!(snapshot.direction, PeerDirection::Outbound);
+        assert_eq!(snapshot.transport, PeerTransport::Tcp);
+        assert!(!snapshot.encrypted, "明文连接不应标记为加密");
+        assert_eq!(snapshot.up_bytes, 0, "出站连接不统计上传块");
+
+        let result = tokio::time::timeout(Duration::from_secs(10), run_task)
+            .await
+            .expect("下载超时")
+            .expect("任务不应 panic")
+            .expect("下载应成功");
+        assert_eq!(result.downloaded_pieces, 3);
+        // 连接断开（任务结束）后句柄 drop 注销：轮询等待快照清空。
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && !progress.peer_snapshots().is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(progress.peer_snapshots().is_empty(), "连接断开后快照应清空");
+    }
+
+    #[tokio::test]
+    async fn peer_snapshots_track_inbound_seeder_connection_and_up_bytes() {
+        use crate::peer::stats::{PeerDirection, PeerTransport};
+        let data = sample_data(40000);
+        let meta = make_metainfo(16384, &data);
+        let dir = tempfile::tempdir().expect("创建临时目录失败");
+        std::fs::write(dir.path().join("file.bin"), &data).expect("写入预置文件失败");
+        let port = pick_free_port();
+        let mut config = test_config(Vec::new());
+        config.listen_port = Some(port);
+        config.seed_after_complete = true;
+        let engine = TorrentEngine::new(meta.clone(), dir.path(), config)
+            .await
+            .expect("创建引擎失败");
+        let progress = engine.progress();
+        let cancel = CancellationToken::new();
+        let run_cancel = cancel.clone();
+        let run_task = tokio::spawn(async move { engine.run(run_cancel).await });
+        let addr: SocketAddr = ([127, 0, 0, 1], port).into();
+        wait_port_ready(addr).await;
+
+        let (close_tx, close_rx) = tokio::sync::oneshot::channel::<()>();
+        let leecher_meta = meta.clone();
+        let leecher = tokio::spawn(async move {
+            let mut stream = TcpStream::connect(addr).await.expect("连接做种端失败");
+            let own_peer_id = [0x77u8; 20];
+            stream
+                .write_all(&Handshake::new(leecher_meta.info_hash, own_peer_id).encode())
+                .await
+                .expect("发送握手失败");
+            stream.flush().await.expect("flush 失败");
+            handshake::read_handshake(&mut stream, &leecher_meta.info_hash, &own_peer_id)
+                .await
+                .expect("读取握手失败");
+            message::write_message(&mut stream, &Message::Interested)
+                .await
+                .expect("发送 interested 失败");
+            loop {
+                let msg = tokio::time::timeout(
+                    Duration::from_secs(3),
+                    message::read_message(&mut stream),
+                )
+                .await
+                .expect("等待 unchoke 超时")
+                .expect("读取消息失败");
+                if matches!(msg, Message::Unchoke) {
+                    break;
+                }
+            }
+            message::write_message(
+                &mut stream,
+                &Message::Request {
+                    index: 0,
+                    begin: 0,
+                    length: 16_384,
+                },
+            )
+            .await
+            .expect("发送 request 失败");
+            loop {
+                let msg = tokio::time::timeout(
+                    Duration::from_secs(3),
+                    message::read_message(&mut stream),
+                )
+                .await
+                .expect("等待 piece 超时")
+                .expect("读取消息失败");
+                if let Message::Piece { block, .. } = msg {
+                    assert_eq!(block.len(), 16_384);
+                    break;
+                }
+            }
+            // 保持连接直到测试通知关闭。
+            let _ = close_rx.await;
+        });
+
+        let snapshot = wait_for_snapshot(&progress, |snapshot| snapshot.up_bytes >= 16_384)
+            .await
+            .expect("应观察到入站 peer 的上传块计数");
+        assert_eq!(snapshot.direction, PeerDirection::Inbound);
+        assert_eq!(snapshot.transport, PeerTransport::Tcp);
+        assert!(!snapshot.encrypted);
+        assert_eq!(snapshot.down_bytes, 0, "入站做种连接不统计下载块");
+
+        let _ = close_tx.send(());
+        leecher.await.expect("leecher 任务不应 panic");
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && !progress.peer_snapshots().is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            progress.peer_snapshots().is_empty(),
+            "入站连接关闭后快照应清空"
+        );
+        cancel.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(5), run_task)
+            .await
+            .expect("做种退出超时")
+            .expect("任务不应 panic")
+            .expect("做种取消应返回 Ok");
+    }
+
+    #[tokio::test]
+    async fn peer_snapshots_mark_mse_encrypted_inbound_connection() {
+        use crate::peer::stats::{PeerDirection, PeerTransport};
+        let data = sample_data(40000);
+        let meta = make_metainfo(16384, &data);
+        let dir = tempfile::tempdir().expect("创建临时目录失败");
+        std::fs::write(dir.path().join("file.bin"), &data).expect("写入预置文件失败");
+        let port = pick_free_port();
+        let mut config = test_config(Vec::new());
+        config.listen_port = Some(port);
+        config.seed_after_complete = true;
+        let engine = TorrentEngine::new(meta.clone(), dir.path(), config)
+            .await
+            .expect("创建引擎失败");
+        let progress = engine.progress();
+        let cancel = CancellationToken::new();
+        let run_cancel = cancel.clone();
+        let run_task = tokio::spawn(async move { engine.run(run_cancel).await });
+        let addr: SocketAddr = ([127, 0, 0, 1], port).into();
+        wait_port_ready(addr).await;
+
+        let mut stream = TcpStream::connect(addr).await.expect("连接做种端失败");
+        let peer_id = [0x55u8; 20];
+        let own_bytes = Handshake::new(meta.info_hash, peer_id).encode();
+        crate::mse::initiate(
+            &mut stream,
+            &meta.info_hash,
+            &own_bytes,
+            &peer_id,
+            crate::mse::EncryptionPolicy::Forced,
+        )
+        .await
+        .expect("MSE 握手应成功");
+
+        let snapshot = wait_for_snapshot(&progress, |snapshot| snapshot.encrypted)
+            .await
+            .expect("应观察到加密的入站 peer");
+        assert_eq!(snapshot.direction, PeerDirection::Inbound);
+        assert_eq!(snapshot.transport, PeerTransport::Tcp);
+        assert!(snapshot.encrypted);
+
+        drop(stream);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && !progress.peer_snapshots().is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(progress.peer_snapshots().is_empty());
+        cancel.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(5), run_task)
+            .await
+            .expect("做种退出超时")
+            .expect("任务不应 panic")
+            .expect("做种取消应返回 Ok");
+    }
+
+    #[tokio::test]
+    async fn peer_snapshots_track_utp_outbound_connection() {
+        use crate::peer::stats::{PeerDirection, PeerTransport};
+        let data = sample_data(1000);
+        let meta = make_metainfo(16384, &data);
+        let endpoint = crate::utp::UtpEndpoint::bind_with_config(
+            SocketAddr::from(([127, 0, 0, 1], 0)),
+            utp_test_config(),
+        )
+        .await
+        .expect("绑定 uTP 端点失败");
+        let seeder_addr = endpoint.local_addr();
+        let seeder_meta = meta.clone();
+        let seeder = tokio::spawn(async move {
+            let Ok(mut stream) = endpoint.accept().await else {
+                return;
+            };
+            let mut handshake_bytes = [0u8; HANDSHAKE_LEN];
+            if stream.read_exact(&mut handshake_bytes).await.is_err() {
+                return;
+            }
+            let own = Handshake::new(seeder_meta.info_hash, [0x66u8; 20]).encode();
+            if stream.write_all(&own).await.is_err() {
+                return;
+            }
+            // 空 bitfield：不提供任何 piece，连接保持空闲以便断言快照。
+            let bits = vec![0u8; Bitfield::byte_len(seeder_meta.piece_count)];
+            if message::write_message(&mut stream, &Message::Bitfield(bits))
+                .await
+                .is_err()
+            {
+                return;
+            }
+            let mut discard = [0u8; 64];
+            loop {
+                match stream.read(&mut discard).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+            }
+        });
+
+        let dir = tempfile::tempdir().expect("创建临时目录失败");
+        let mut config = test_config(vec![seeder_addr]);
+        config.utp_enabled = true;
+        config.utp_config = utp_test_config();
+        let engine = TorrentEngine::new(meta, dir.path(), config)
+            .await
+            .expect("创建引擎失败");
+        let progress = engine.progress();
+        let cancel = CancellationToken::new();
+        let run_cancel = cancel.clone();
+        let run_task = tokio::spawn(async move { engine.run(run_cancel).await });
+
+        let snapshot = wait_for_snapshot(&progress, |snapshot| {
+            snapshot.transport == PeerTransport::Utp
+        })
+        .await
+        .expect("应观察到 uTP 出站连接");
+        assert_eq!(snapshot.addr, seeder_addr);
+        assert_eq!(snapshot.direction, PeerDirection::Outbound);
+        assert_eq!(snapshot.transport, PeerTransport::Utp);
+        assert!(!snapshot.encrypted);
+
+        cancel.cancel();
+        let result = tokio::time::timeout(Duration::from_secs(5), run_task)
+            .await
+            .expect("退出超时")
+            .expect("任务不应 panic");
+        assert!(
+            matches!(result, Err(EngineError::Cancelled)),
+            "实际：{result:?}"
+        );
+        seeder.abort();
     }
 }

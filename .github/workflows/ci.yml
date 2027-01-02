@@ -57,3 +57,38 @@ jobs:
 
       - name: Build
         run: npm run build
+
+  e2e:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      # E2E 用例会启动真实的 `target/debug/btd serve` 并托管已构建的 `web/dist`。
+      - name: Build btd
+        run: cargo build -p btd
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Install frontend dependencies
+        working-directory: web
+        run: npm ci
+
+      - name: Install Playwright Chromium
+        working-directory: web
+        run: npx playwright install --with-deps chromium
+
+      - name: Build web
+        working-directory: web
+        run: npm run build
+
+      - name: E2E
+        working-directory: web
+        run: npm run e2e

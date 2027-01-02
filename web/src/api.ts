@@ -37,13 +37,37 @@ export interface TorrentFile {
   priority: FilePriority
 }
 
-/** 详情 DTO：摘要 + 文件列表 + 每 torrent 限速（M14）。 */
+/** 详情中的 tracker 条目（M28）：来自 metainfo 配置的 tracker（`tier` 从 1 开始）。 */
+export interface TrackerInfo {
+  url: string
+  tier: number
+}
+
+/** 详情中的 peer 条目（M28）：当前活跃连接与每秒采样的速率。 */
+export interface PeerInfo {
+  addr: string
+  direction: 'inbound' | 'outbound'
+  transport: 'tcp' | 'utp'
+  encrypted: boolean
+  down_bytes: number
+  up_bytes: number
+  down_bps: number
+  up_bps: number
+}
+
+/** 详情 DTO：摘要 + 文件列表 + 每 torrent 限速（M14）+ 保存路径/trackers/peers（M28）。 */
 export interface TorrentDetail extends TorrentSummary {
   files: TorrentFile[]
   /** 每 torrent 下载限速（字节/秒；0 = 不单独限制）。 */
   max_down_bps: number
   /** 每 torrent 上传限速（字节/秒；0 = 不单独限制）。 */
   max_up_bps: number
+  /** 保存路径（默认下载目录；M28）。 */
+  out_dir: string
+  /** 配置的 tracker 列表（M28；无实时 announce 状态）。 */
+  trackers: TrackerInfo[]
+  /** 当前活跃 peer 连接（M28；Session 每秒采样刷新；与摘要的 `peers`（连接数）区分，避免重名）。 */
+  peer_list: PeerInfo[]
 }
 
 /** `GET /api/v1/session` 响应。 */

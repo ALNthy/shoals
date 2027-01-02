@@ -84,7 +84,7 @@ cargo run -p btd -- serve --port 3030 --listen-port 6881 --out <dir> [--state-di
 
 ## Web 前端（web）
 
-- 技术栈：Vue 3 + Vite + TypeScript；不引 UI 组件库与状态管理库。依赖源在 `web/.npmrc` 中设为 npmmirror 镜像。
+- 技术栈（M28）：Vue 3 + Vite + TypeScript + **Naive UI**（UI 组件库）+ **Pinia**（状态管理）；图标用内联 SVG（不引图标库）；i18n 为轻量自写字典（中文 / English）；按用户要求 M28 起放开 M7 的「不引 UI 组件库与状态管理库」约束。依赖源在 `web/.npmrc` 中设为 npmmirror 镜像。
 - 开发：先在一个终端运行 `cargo run -p btd -- serve --port 3030 --out <dir>`，再在另一个终端：
 
 ```bash
@@ -93,8 +93,15 @@ npm install
 npm run dev   # Vite 把 /api（含 SSE）代理到 127.0.0.1:3030
 ```
 
-- 构建与校验：`cd web && npm ci && npx vue-tsc --noEmit && npm run build`（产物在 `web/dist`，已 gitignore）；生产环境由 `btd serve` 托管 `web/dist`（SPA 回退 `index.html`；`/assets/` 下 hash 资源长缓存，HTML `no-cache`）。
-- 功能：列表页（进度条、速度、状态、错误；添加按钮与拖拽上传 `.torrent`；暂停/恢复按钮（下载中与做种中可暂停）；带确认的删除，可选同时删除文件）；详情页（进度、速率、peer 数、文件列表与勾选（M13：取消勾选即 `skip`，调用 PATCH 更新选择并重启任务）；每 torrent 限速输入（M14，KB/s，0 = 不单独限制）；暂停/恢复按钮）；顶栏「全局设置」面板（M14/M15：全局限速 KB/s、最大同时下载/做种数，0 = 不限）；1 Hz SSE 快照实时更新；断线时提示并以指数退避自动重连（期间回退轮询）。
+- 构建与校验：`cd web && npm ci && npm run typecheck && npm run build`（产物在 `web/dist`，已 gitignore）；生产环境由 `btd serve` 托管 `web/dist`（SPA 回退 `index.html`；`/assets/` 下 hash 资源长缓存，HTML `no-cache`）。
+- E2E（Playwright + Chromium，离线）：先 `cargo build -p btd`，再 `cd web && npm run build && npx playwright install chromium && npm run e2e`；测试 fixture 为每个用例启动真实 `btd serve`（随机端口、独立 `--out` 目录）并生成真实 `.torrent`/预置数据；CI 有独立 `e2e` job。
+- 功能（M28，qBittorrent 风格）：
+  - 顶部工具栏：添加 Torrent（文件选择 / 全窗口拖拽 `.torrent`）、对选中项的暂停/恢复/删除（支持多选）、设置、主题切换（浅色/深色/跟随系统）、语言切换（中文/English）、连接状态点与全局上/下行速度摘要；
+  - 左侧状态筛选（全部/下载中/做种中/校验中/排队中/已暂停/已完成/出错，带计数）与全局限速摘要；
+  - 主表格：搜索（名称/info_hash 大小写不敏感）、点击列头排序（`aria-sort`）、表头全选与行多选；列含大小、进度条+百分比、状态、peer 数、下载/上传速度、已下载、行内暂停/恢复/删除；空/加载/无匹配状态；
+  - 详情抽屉（点击行或键盘 Enter/Space 打开，hash 路由 `#/torrent/<id>`，Esc 关闭）：概览（名称、info_hash、状态、进度、大小、速度、peers、保存路径 `out_dir`、限速、错误）、文件（优先级 `skip`/`normal`/`high` 下拉即提交）、Peers（地址/方向/传输/加密/上下行速率与字节，打开时每秒刷新）、Trackers（层级/URL）、限速（每 torrent KB/s）；头部有暂停/恢复/删除；
+  - 设置对话框：默认下载目录（只读）、全局限速、队列并发上限、外观（浅色/深色/跟随系统）与语言（中文/English）；主题与语言立即生效并持久化 `localStorage`（`shoals.theme`/`shoals.locale`），主题写入 `<html data-theme>`；
+  - 删除确认（可选同时删除已下载文件）；1 Hz SSE 快照实时更新；断线提示并以指数退避自动重连（期间回退轮询）；基础可访问性（图标按钮 `aria-label`、标签栏 `role=tab`、键盘可打开详情与操作控件、`prefers-reduced-motion` 关闭过渡）。
 
 ## 生成测试夹具（fixturegen）
 
@@ -154,7 +161,8 @@ cargo test -p btd-core --release soak -- --ignored --nocapture --test-threads=1
 - **uTP**：仅 IPv4（IPv6 仍走 TCP）；`btd serve` 共享监听未接入 uTP 且未暴露 `--utp`；magnet 元数据获取、`probe`、`peers`、tracker 仍走 TCP；启用 `--utp` 时对 TCP-only 对端需等待 uTP 连接超时（默认约 3s）后回退 TCP；SOCKS5 模式下禁用 uTP；uTP 与 DHT 各自使用独立 UDP 套接字（同端口会绑定失败）；固定 MTU 1200（超时后 150 不恢复）、无 Nagle/延迟 ACK、SACK 最多 512 包位、无 CUBIC/AES 扩展；可叠加 MSE 加密但未与真实第三方 uTP 客户端互通测试；未做 UDP 端口映射；收发缓冲各 1 MiB。
 - **协议细节**：多 tracker tier 层内为顺序轮换（非随机洗牌），`--tracker` 每项为独立新层，周期阶段全部失败会退避重试而非退出；DHT 仅 IPv4（BEP 32 后置）、默认通告 `127.0.0.1`（用 `--announce-ip` 覆盖）、节点状态不持久化；PEX 仅 IPv4；LSD 未发下线通告且组播 6771 未设 `SO_REUSEADDR`（同机多实例可能冲突，仅日志）；NAT-PMP 不查外部地址且仅 TCP，UPnP 为简化实现（仅 IPv4 IGD 基本映射，未在真实路由器验证）；Fast 的 `SuggestPiece`/`AllowedFast` 仅解码忽略、`reject` 记录随租约到期清除；magnet 支持 v1 `btih` 与 v2 `btmh`（hybrid 仅给 `btmh` 时需同时提供 `btih`）；不支持非 UTF-8 `encoding`、`total_length == 0` 拒绝；Windows 长路径（>260）为已知限制。
 - **性能与磁盘 I/O（M26）**：写盘按批处理（最多 4 个 piece 或 2 ms 窗口，可能引入最多 2 ms 的 have 广播/完成事件延迟）；批量写中途 I/O 失败不对已写片段回滚（引擎以 fatal 结束）；读缓存每 Storage 实例上限 8 MiB（写盘成功后失效对应条目），每连接读缓冲上限 64 KiB（初始 8 KiB）；消息读取不做零拷贝（块数据进组装缓冲仍需一次拷贝），超过 64 KiB 的帧直接读取；未做 io_uring/mmap/合并相邻段 writev、fastresume 保存节流或跨 torrent 共享缓存池；基准为单机数据、不进 CI，soak 为 `#[ignore]` 手动测试（RSS 采样依赖 Linux `/proc` 或 Windows PowerShell）；`btd serve`/CLI/API/Web 无新增参数与字段。
-- **Web 与测试**：Web 无浏览器 E2E（仅 `vue-tsc` + build 与 serve API 测试），无 `high` 优先级控件、搜索/排序、peers/trackers 详情、深色主题/i18n；`web/dist` 未内嵌进二进制（需从工作目录托管）；rqbit 互通 8 项为 `#[ignore]` 手动测试；尚无 fuzz、`cargo audit` 与 24h soak（性能基准与 30–180 s 手动 soak 见 `docs/benchmarks.md`）。
+- **Web UI（M28）**：为 qBittorrent Web UI 的**功能形态参考**而非像素级复刻；不支持按 URL/magnet 添加（沿用 `.torrent` 文件上传与拖拽）；文件表不显示每文件进度（后端无每文件进度）；Peers 表不显示客户端名/版本与扩展状态，每 peer 速率按 1 Hz 采样、首次出现的 peer 首秒速率为 0，`encrypted` 仅表示 MSE/RC4 消息流（MSE 明文选择不算加密）；Trackers 表仅列出配置的 tracker（层级/URL），不显示实时 announce 状态/消息/peers 数；多选批量操作为前端逐项串行调用既有单条 API（非原子批处理）；E2E 仅 Chromium 单机离线（4 个用例），不覆盖 SSE 断线重连弱网场景与移动端；图标为内联 SVG（不引图标库）；移动端仅基本响应式（窄屏侧栏横向筛选条、按钮隐藏文字、抽屉全屏）；构建产物因 Naive UI 约 565 KB（gzip 约 163 KB，未做代码分割）。
+- **Web 与测试**：Web 有 Playwright E2E（Chromium，4 个用例，CI `e2e` job）与 `vue-tsc` + build；`web/dist` 未内嵌进二进制（需从工作目录托管）；rqbit 互通 8 项为 `#[ignore]` 手动测试；尚无 fuzz、`cargo audit` 与 24h soak（性能基准与 30–180 s 手动 soak 见 `docs/benchmarks.md`）。
 
 ## 许可证
 
