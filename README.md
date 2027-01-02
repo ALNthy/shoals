@@ -34,7 +34,7 @@ cargo run -p btd -- --help
 下载（M5：多 peer、多文件、续传；M8：入站监听与做种；M9：magnet；M10：DHT/UDP tracker/PEX；M12：多 tracker tier（BEP 12）、`--tracker` 追加；M13：`--sequential` 顺序下载）：
 
 ```bash
-cargo run -p btd -- download <torrent|magnet> --out <dir> [--peer 127.0.0.1:6881 ...] [--port 6881] [--seed] [--sequential] [--max-down <B/s>] [--max-up <B/s>] [--tracker <URL> ...] [--ipv4-only] [--announce-ip <IP>] [--announce-port <PORT>] [--dht-port <port>] [--dht-bootstrap <addr> ...]
+cargo run -p btd -- download <torrent|magnet> --out <dir> [--peer 127.0.0.1:6881 ...] [--port 6881] [--seed] [--sequential] [--max-down <B/s>] [--max-up <B/s>] [--tracker <URL> ...] [--ipv4-only] [--announce-ip <IP>] [--announce-port <PORT>] [--lsd] [--portmap] [--portmap-gateway <ADDR>] [--dht-port <port>] [--dht-bootstrap <addr> ...]
 ```
 
 - `<torrent>` 也可以是 `magnet:?xt=urn:btih:<40 位 hex 或 32 位 base32>[&tr=...][&dn=...]`（M9）：先通过 BEP 10 扩展握手 + BEP 9 `ut_metadata` 从 `--peer` 或 tracker 返回的 peer 拉取 info 原始字节（16 KiB 分块；拼接后 SHA-1 必须等于 `btih`，错误 metadata 被拒绝并尝试下一个 peer），成功后把重建的 `.torrent` 保存到 `<out>/<name>.torrent`，再走与普通 `.torrent` 相同的下载/做种流程；`dn` 仅作展示，v2（`btmh`）不支持；
@@ -47,6 +47,8 @@ cargo run -p btd -- download <torrent|magnet> --out <dir> [--peer 127.0.0.1:6881
 - `--sequential`（M13）：顺序下载，按 piece index 从小到大请求（忽略优先级与 rarest-first）；
 - 限速（M14）：`--max-down <字节/秒>`、`--max-up <字节/秒>`（0/省略 = 不限）用令牌桶限制本 torrent 的下载/上传吞吐（本地回环下载与做种上传同样受限，取消时立即退出等待）；
 - 多 tracker 层级（M16，BEP 12）：按 `announce-list` 的层顺序尝试 tracker、层内按顺序轮换；当前 tracker 失败时切换到层内下一个、再切后续层；每个 tracker 独立指数退避（30s 起、上限 30min，成功后清零）；周期阶段全部 tracker 退避时等待最早到期再试（可恢复）；`--tracker <URL>` 可重复，每项作为新层追加在末尾（重复 URL 忽略）；
+- LSD（M20，BEP 14）：`--lsd` 启用本地服务发现（组播 239.192.152.143:6771，默认关闭）：周期发送 `NOTIFY ssdp:alive`，按 info_hash 发现局域网 peer，并响应 `BT-SEARCH`（单播回复 alive）；加入组播失败只记日志；
+- 端口映射（M20）：`--portmap` 启用 NAT-PMP（`--portmap-gateway` 默认 `192.168.1.1:5351`）与 UPnP IGD 的 TCP 映射（获取、半租期续期、退出/取消时释放/删除）；默认关闭，失败不影响下载；
 - DHT（M10，BEP 5）：`--dht-port <port>`（`0` 随机）或 `--dht-bootstrap <addr>`（可重复）任一给出即启用；UDP 监听端口记录在日志字段 `dht_port` 中；自动周期 `get_peers`/`announce_peer`，发现的 peer 加入候选（启用 DHT 时即使 tracker 都失败也不会因无候选立即报 `NoPeers`）；简化实现：仅 IPv4，通告地址为本机 BT 监听端口的 `127.0.0.1`（面向本机/局域网验证，公网 NAT 需另行配置）；
 - UDP tracker（M10，BEP 15）：tracker URL 支持 `udp://host:port/announce`（connect + announce，超时重试 3 次，错误包按失败处理）；
 - Fast 扩展（M19，BEP 6）：握手声明 fast 位；支持 `HaveAll`/`HaveNone`（全拥有/全无时替代 bitfield）、`SuggestPiece`/`AllowedFast` 解码忽略、`RejectRequest`（被拒绝的块退回重排，租约到期前不再向同一 peer 重试同一块，避免死循环）；

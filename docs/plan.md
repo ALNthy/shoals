@@ -71,7 +71,7 @@
 | M9 | magnet（BEP 9/10） | 2–3 天 | 仅验收标准 |
 | M10 | DHT + UDP tracker + PEX | 4–6 天 | 仅验收标准 |
 
-> 实现状态（2027-01-01）：M0–M10 已全部实现并通过 v0.5 验收（`cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`、`web` 的 `vue-tsc --noEmit` + `npm run build`、ignored 的 rqbit 互通测试 6 项全部通过）；2027-01-01 M11（pause/resume）、M12（守护进程做种，含 `--no-seed`）、M13（文件选择/优先级/顺序下载）、M14（限速）、M15（队列与并发上限）、M16（多 tracker tier）、M17（断点缓存 fastresume）、M18（IPv6 与通告地址）、M19（Fast 扩展）已完成并通过验收（同上命令 + rqbit 互通 7 项；v0.6 进行中）；后续规划见 §9 路线图（v0.6–v1.0）。
+> 实现状态（2027-01-01）：M0–M10 已全部实现并通过 v0.5 验收（`cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`、`web` 的 `vue-tsc --noEmit` + `npm run build`、ignored 的 rqbit 互通测试 6 项全部通过）；2027-01-01 M11（pause/resume）、M12（守护进程做种，含 `--no-seed`）、M13（文件选择/优先级/顺序下载）、M14（限速）、M15（队列与并发上限）、M16（多 tracker tier）、M17（断点缓存 fastresume）、M18（IPv6 与通告地址）、M19（Fast 扩展）、M20（LSD 与端口映射）已完成并通过验收（同上命令 + rqbit 互通 7 项；v0.6 进行中）；后续规划见 §9 路线图（v0.6–v1.0）。
 
 估算假设：熟悉 Rust、每天 4–6 小时、含测试；仅作相对参考。
 
@@ -626,6 +626,15 @@ Have: 0-1
 - 测试：消息编解码往返（新 5 种消息）；PieceManager reject 后同一 peer 不立即重试、租约到期后另一 peer 可接手；engine mock seeder 对首个请求回复 reject，客户端在租约到期后重新请求并完成下载；rqbit 互通不回归。
 - 验收命令：`cargo fmt --all --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo test --workspace`；`cd web && npm ci && npm run typecheck && npm run build`；`cargo test -p btd --test rqbit_interop -- --ignored --test-threads=1`。
 
+### M20 任务单：LSD 与端口映射（v0.7）
+
+- 新增 `btd_core::lsd`（BEP 14）：`LsdConfig`（默认关闭；`internal_port=0` 由引擎填实际端口，默认组播 `239.192.152.143:6771`、周期 300s；`group/bind_addr/announce_ip` 可覆盖以便回环测试）；`spawn_lsd` 周期发送 `NOTIFY ssdp:alive`（Location 为 `http://ip:port/<percent-encoded info_hash>`），收到同 info_hash 的 alive 通告即上报候选 peer，收到 `BT-SEARCH`（匹配 `Infohash`）上报来源 `ip:port` 并单播回复 alive；无关/不同 info_hash/畸形报文忽略；绑定/加入组播失败只记日志。
+- 新增 `btd_core::portmap`：`PortMapConfig`（默认关闭；`internal_port=0` 由引擎填实际端口）；NAT-PMP（RFC 6886）：TCP 映射请求 12 字节布局、响应解析（版本/opcode/result/内部端口校验）、按租期一半续期、取消时发送 lifetime=0 释放、失败按 `retry_interval` 重试；UPnP IGD：SSDP 发现 → HTTP 设备描述解析 `WANIPConnection`/`WANPPPConnection` 的 `controlURL` → SOAP `AddPortMapping`/`DeletePortMapping`（半租期续期、取消删除）；失败仅日志。
+- 引擎：`EngineConfig.lsd`/`port_mapping`（`None` = 关闭，零副作用）；`run` 启动后按 `claimed_port` 填充端口并派生 `aux_cancel` 子令牌，用 `CancelOnDrop` 保证 `run` 结束/丢弃时取消辅助任务（含端口映射释放）；LSD 发现的 peer 经 `allowed_peers` 过滤（遵循 `--ipv4-only`）加入拨号候选。
+- CLI：`btd download` 新增 `--lsd`、`--portmap`、`--portmap-gateway <ADDR>`（默认 `192.168.1.1:5351`）；`btd serve` 本里程碑未暴露开关（默认关闭）。
+- 测试：LSD 回环 mock 收发（alive 通告格式、同 info_hash 发现 peer、不同 info_hash 忽略、BT-SEARCH 来源与单播回复、畸形报文忽略）；NAT-PMP mock 网关（请求字节布局、响应解析、续期至少一次、取消发送 lifetime=0 释放）；UPnP `controlURL` 解析与 SOAP 请求体；关闭开关时既有测试零回归；CLI `--help` 列出新参数。
+- 验收命令：`cargo fmt --all --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo test --workspace`；`cd web && npm ci && npm run typecheck && npm run build`；`cargo test -p btd --test rqbit_interop -- --ignored --test-threads=1`。
+
 ## 7. 主要风险
 
 - `info_hash` 取错字节 → M1 固定向量 + 独立实现交叉核对。
@@ -694,7 +703,7 @@ Have: 0-1
 - **M19 Fast 扩展（BEP 6）**（2–3 天，2027-01-01 已完成）
   - 范围：握手保留位、have all/have none、suggest/allow deny/reject；reject 后重新排队且避免死循环；兼容现有 bitfield/have 流。
   - 验收：mock 对端协议单测；reject 不丢任务、无无限重试；rqbit 互通不回归。
-- **M20 LSD 与端口映射**（3–5 天）
+- **M20 LSD 与端口映射**（3–5 天，2027-01-01 已完成）
   - 范围：LSD（BEP 14）与 UPnP/NAT-PMP 端口映射（获取、续期、释放），均可开关；映射失败不影响下载。
   - 验收：本机/回环 mock 测试（LSD 收发、NAT 报文与续期）；关闭开关零副作用。
 - **M21 web seed（BEP 19）**（3–5 天）

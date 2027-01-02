@@ -1032,6 +1032,9 @@ fn download_help_lists_rate_limit_flags() {
         "--ipv4-only",
         "--announce-ip",
         "--announce-port",
+        "--lsd",
+        "--portmap",
+        "--portmap-gateway",
     ] {
         assert!(
             stdout.contains(flag),

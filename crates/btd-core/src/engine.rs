@@ -117,6 +117,10 @@ pub struct EngineConfig {
     pub announce_ip: Option<IpAddr>,
     /// 向 tracker/DHT 通告的本端端口（M18；`None` 使用实际监听端口）。
     pub announce_port: Option<u16>,
+    /// 本地服务发现 LSD（M20，BEP 14）；`None` = 关闭。
+    pub lsd: Option<crate::lsd::LsdConfig>,
+    /// NAT-PMP/UPnP 端口映射（M20）；`None` = 关闭。
+    pub port_mapping: Option<crate::portmap::PortMapConfig>,
     /// DHT（BEP 5，M10）配置；`None` 表示不启用 DHT。
     pub dht: Option<crate::dht::DhtConfig>,
     /// 是否启用 PEX（BEP 11 `ut_pex`，M10）：出站连接声明并收发 PEX，主循环周期分享已知 peer。
@@ -165,6 +169,8 @@ impl Default for EngineConfig {
             ipv4_only: false,
             announce_ip: None,
             announce_port: None,
+            lsd: None,
+            port_mapping: None,
             dht: None,
             pex_enabled: true,
             pex_interval: Duration::from_secs(60),
@@ -298,6 +304,16 @@ pub enum EngineError {
         /// 传入的优先级数量。
         actual: usize,
     },
+}
+
+/// 运行期辅助任务（LSD/端口映射）的取消守卫（M20）：`TorrentEngine::run` 返回或 future 被
+/// 丢弃时取消子令牌，确保辅助任务不会在引擎结束后残留（取消时端口映射任务会释放映射）。
+struct CancelOnDrop(CancellationToken);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
 }
 
 /// 入站监听（M18）：可能同时持有 IPv4 与 IPv6 两个监听套接字（Windows 的 `[::]` 默认 `V6ONLY`；
@@ -792,6 +808,8 @@ impl TorrentEngine {
     /// - 非做种状态下被取消（或出错）时向所有 peer 发送断开指令并尽力 announce `stopped`，
     ///   已落盘的 piece 保留，下一次 `new` 会重校验并跳过它们（续传）。
     pub async fn run(&self, cancel: CancellationToken) -> Result<DownloadStats, EngineError> {
+        let aux_cancel = cancel.child_token();
+        let _aux_guard = CancelOnDrop(aux_cancel.clone());
         let needed_pieces = self.needed.count();
         let all_owned = self.initial_owned.count() == needed_pieces;
         if all_owned && !self.config.seed_after_complete {
@@ -869,6 +887,33 @@ impl TorrentEngine {
                     (inbound_rx, None, false, tracker::DEFAULT_PORT)
                 }
             };
+
+        // ---- LSD 与端口映射（M20，默认关闭）：失败不影响下载 ----
+        let mut lsd_peers_rx: Option<mpsc::UnboundedReceiver<Vec<SocketAddr>>> = None;
+        if let Some(mut lsd_config) = self.config.lsd.clone() {
+            if lsd_config.internal_port == 0 {
+                lsd_config.internal_port = claimed_port;
+            }
+            let (peers_tx, peers_rx) = mpsc::unbounded_channel::<Vec<SocketAddr>>();
+            match crate::lsd::spawn_lsd(
+                self.metainfo.info_hash,
+                lsd_config,
+                peers_tx,
+                aux_cancel.clone(),
+            ) {
+                Ok(_handle) => lsd_peers_rx = Some(peers_rx),
+                Err(err) => tracing::debug!(error = %err, "LSD 启动失败（忽略）"),
+            }
+        }
+        if let Some(mut map_config) = self.config.port_mapping.clone() {
+            if map_config.internal_port == 0 {
+                map_config.internal_port = claimed_port;
+            }
+            drop(crate::portmap::spawn_port_mapping(
+                map_config,
+                aux_cancel.clone(),
+            ));
+        }
 
         // ---- DHT（可选，BEP 5，M10）：UDP 服务 + 周期 lookup / announce ----
         // 通告给 DHT 的 peer 地址使用本机 BT 监听端口（127.0.0.1 仅适用于本机验证）。
@@ -1280,6 +1325,17 @@ impl TorrentEngine {
                         None => dht_peers_rx = None,
                     }
                 }
+                found = recv_lsd_peers(&mut lsd_peers_rx) => {
+                    match found {
+                        Some(found) if !seeding && !found.is_empty() => {
+                            tracing::debug!(info_hash = %info_hash_hex, count = found.len(), "LSD 发现 peer");
+                            manager.add_peers(allowed_peers(&self.config, found));
+                        }
+                        Some(_) => {}
+                        // 通道关闭（LSD 任务已退出）：之后该分支永远挂起。
+                        None => lsd_peers_rx = None,
+                    }
+                }
                 _ = pex_ticker.tick(), if self.config.pex_enabled && !seeding && !peers.is_empty() => {
                     // 周期把已知候选（排除对端自身）通过 PEX 分享给每个出站 peer。
                     let known = manager.known_addresses();
@@ -1396,6 +1452,16 @@ fn stop_dht(cancel: &Option<CancellationToken>) {
 
 /// 等待 DHT 发现的 peer 列表；未启用 DHT（`rx` 为 `None`）时永远挂起。
 async fn recv_dht_peers(
+    rx: &mut Option<mpsc::UnboundedReceiver<Vec<SocketAddr>>>,
+) -> Option<Vec<SocketAddr>> {
+    match rx.as_mut() {
+        Some(rx) => rx.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
+/// 等待 LSD 发现的 peer 列表；未启用 LSD（`rx` 为 `None`）时永远挂起。
+async fn recv_lsd_peers(
     rx: &mut Option<mpsc::UnboundedReceiver<Vec<SocketAddr>>>,
 ) -> Option<Vec<SocketAddr>> {
     match rx.as_mut() {
